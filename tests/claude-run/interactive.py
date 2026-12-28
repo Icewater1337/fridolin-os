@@ -18,6 +18,7 @@ pid, fd = pty.fork()
 if pid == 0:
     os.chdir(WORK)
     os.execvpe(cmd[0], cmd, env)
+from_start = time.time()
 def size(rows, cols): fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 size(40, 120)
 raw = b""; mark = 0
@@ -26,7 +27,9 @@ def text():
     t = re.sub(r"\x1b\[(\d*)C", " ", t)
     t = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", t)
     t = re.sub(r"\x1b[\[(][0-9;?<>=]*[ -/]*[@-~]", "", t)
-    return re.sub(r"\s+", "", t)   # the screen is drawn piecemeal: compare without spaces
+    # The screen is drawn piecemeal, and the logo moves while one types:
+    # compare without spaces and without line and block characters.
+    return re.sub(r"[\s\u2500-\u259f]+", "", t)
 def pump(t):
     global raw
     r, _, _ = select.select([fd], [], [], t)
@@ -69,4 +72,4 @@ else:
 print("exit", os.waitstatus_to_exitcode(st))
 log = subprocess.run(["git", "-C", WORK, "log", "--oneline"], capture_output=True, text=True).stdout
 print("ok   git log:", log.strip()) if log.strip().endswith(" x") else (print("FAIL no commit"), sys.exit(1))
-print("INTERACTIVE PASS")
+print("INTERACTIVE PASS in %.1f s" % (time.time() - from_start))

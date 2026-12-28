@@ -121,6 +121,7 @@ pub struct Thread {
     pub restart: Var<Option<Errno>>,
     pub restarted: Var<bool>,
     pub last_call: Var<usize>,
+    pub last_args: Var<[usize; 6]>,
     pub death_signal: Var<i32>,
     pub no_new_privs: Var<bool>,
 }
@@ -354,6 +355,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         restart: Var::new(None),
         restarted: Var::new(false),
         last_call: Var::new(0),
+        last_args: Var::new([0; 6]),
         death_signal: Var::new(0),
         no_new_privs: Var::new(like.is_some_and(|t| t.no_new_privs.get())),
     })

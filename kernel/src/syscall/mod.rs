@@ -67,6 +67,7 @@ pub fn handle(f: &mut TrapFrame) {
     let raw = f.call();
     t.last_call.set(raw);
     let a = f.args();
+    t.last_args.set(a);
     let nr = arch::call_number(raw);
     let trace = TRACE.get();
     if trace > 1 {

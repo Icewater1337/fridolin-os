@@ -129,6 +129,12 @@ fn pick() {
         let t1 = time::now();
         IDLE.set(IDLE.get() + (t1 - t0));
         me.started.set(t1);
+        // The interrupt may have woken this thread and others. All of them
+        // are candidates: if another goes first, this one must be in the queue.
+        if me.state.get() == State::Running && !me.queued.get() {
+            me.vrun.set(me.vrun.get().max(MIN.get().saturating_sub(BONUS)));
+            enqueue(&me);
+        }
     };
     let now = time::now();
     SLICE_END.set(now + SLICE);

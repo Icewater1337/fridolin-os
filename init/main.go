@@ -1,11 +1,13 @@
 // init is the first program. In milestone 0 it runs one job, prints how it
 // ended and switches the machine off:
 //
-//	init=/sbin/init args=run,/tests/check.sh     run a job
+//	init=/sbin/init args=run,/tests/check.sh     run a program
+//	init=/sbin/init args=job,ZWNobyBoaQo=        run a shell command, in base64
 //	init=/sbin/init                              a shell on the console
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/signal"
@@ -15,8 +17,15 @@ import (
 func main() {
 	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root", "LANG=C.UTF-8", "TERM=xterm-256color"}
 	args := os.Args[1:]
-	run := len(args) > 1 && args[0] == "run"
-	if run {
+	run := len(args) > 1
+	if run && args[0] == "job" {
+		b, err := base64.StdEncoding.DecodeString(args[1])
+		if err != nil {
+			fmt.Println("init: job:", err)
+			off(1)
+		}
+		args = []string{"/bin/bash", "-c", string(b)}
+	} else if run {
 		args = args[1:]
 	} else {
 		args = []string{"/bin/bash", "-l"}

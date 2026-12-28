@@ -1,0 +1,145 @@
+// vm boots the system in QEMU and ends with the result of its job.
+//
+//	vm                          a shell on this terminal
+//	vm -job 'command' -time 60  runs a command, 124 when time is up
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func main() {
+	arch := flag.String("arch", "amd64", "amd64 or arm64")
+	job := flag.String("job", "", "shell command to run instead of a login shell")
+	limit := flag.Int("time", 0, "seconds until the machine is stopped, 0 for never")
+	mem := flag.String("mem", "3G", "memory of the machine")
+	out := flag.String("out", "out", "folder with the kernel and the program image")
+	more := flag.String("append", "", "more options for the kernel")
+	slow := flag.Bool("emulate", false, "do not use the processor's own support for virtual machines")
+	raw := flag.Bool("raw", false, "show the firmware's messages too")
+	flag.Parse()
+
+	line := "init=/sbin/init"
+	if *job != "" {
+		line += " args=job," + base64.StdEncoding.EncodeToString([]byte(*job))
+	} else if w, h, ok := termSize(); ok {
+		line += fmt.Sprintf(" term=%dx%d", w, h)
+	}
+	if *more != "" {
+		line += " " + *more
+	}
+	accel, cpu := "tcg,thread=multi", "max"
+	if !*slow && *arch == runtime.GOARCH {
+		if runtime.GOOS == "darwin" {
+			accel, cpu = "hvf", "host"
+		} else if f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
+			f.Close()
+			accel, cpu = "kvm", "host"
+		}
+	}
+	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-kernel", *out + "/kernel-" + *arch, "-initrd", *out + "/root-" + *arch + ".img",
+		"-append", line, "-no-reboot", "-display", "none", "-monitor", "none", "-nic", "none"}
+	bin := "qemu-system-x86_64"
+	if *arch == "arm64" {
+		bin = "qemu-system-aarch64"
+		args = append(args, "-M", "virt,gic-version=max", "-semihosting-config", "enable=on,target=native")
+	} else {
+		// The firmware's network boot would only cost time.
+		args = append(args, "-M", "q35", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04")
+	}
+	if *job == "" {
+		args = append(args, "-chardev", "stdio,id=s,signal=off", "-serial", "chardev:s")
+	} else {
+		args = append(args, "-serial", "stdio")
+	}
+	c := exec.Command(bin, args...)
+	c.Stderr = os.Stderr
+	if *job == "" {
+		c.Stdin = os.Stdin
+		signal.Ignore(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP)
+	}
+	pipe, err := c.StdoutPipe()
+	if err != nil {
+		fail(err)
+	}
+	if err := c.Start(); err != nil {
+		fail(err)
+	}
+	expired := false
+	if *limit > 0 {
+		time.AfterFunc(time.Duration(*limit)*time.Second, func() {
+			expired = true
+			c.Process.Kill()
+		})
+	}
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGTERM, syscall.SIGHUP)
+	if *job != "" {
+		signal.Notify(quit, syscall.SIGINT)
+	}
+	go func() { <-quit; c.Process.Kill() }()
+
+	r := bufio.NewReader(pipe)
+	if *arch == "amd64" && !*raw {
+		// Everything up to the kernel's first line is the firmware's.
+		var head bytes.Buffer
+		for !bytes.Contains(head.Bytes(), []byte("fridolin-os kernel")) {
+			b, err := r.ReadByte()
+			if err != nil {
+				os.Stdout.Write(head.Bytes())
+				break
+			}
+			head.WriteByte(b)
+		}
+		fmt.Print("fridolin-os kernel")
+	}
+	io.Copy(os.Stdout, r)
+	err = c.Wait()
+	if expired {
+		fmt.Printf("\nvm: stopped after %d seconds\n", *limit)
+		os.Exit(124)
+	}
+	var e *exec.ExitError
+	if errors.As(err, &e) {
+		code := e.ExitCode()
+		if *arch == "amd64" && code > 0 {
+			code >>= 1 // the debug port reports twice the value plus one
+		}
+		os.Exit(code)
+	}
+	if err != nil {
+		fail(err)
+	}
+}
+
+func termSize() (int, int, bool) {
+	c := exec.Command("stty", "size")
+	c.Stdin = os.Stdin
+	b, err := c.Output()
+	var h, w int
+	if err != nil {
+		return 0, 0, false
+	}
+	if n, _ := fmt.Sscan(strings.TrimSpace(string(b)), &h, &w); n != 2 || h == 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "vm:", err)
+	os.Exit(125)
+}

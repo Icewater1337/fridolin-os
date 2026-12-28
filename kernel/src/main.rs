@@ -45,7 +45,34 @@ pub fn start(boot: Boot) -> ! {
         syscall::TRACE.set(t.parse().unwrap_or(1));
     }
     fs::init(boot.image);
+    if let Some(n) = option("dump").and_then(|n| n.parse::<u64>().ok()) {
+        time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Dump(n))));
+    }
     sched::run_init();
+}
+
+/// `dump=N`: every N seconds, print what each thread is doing.
+struct Dump(u64);
+impl time::Alarm for Dump {
+    fn ring(self: alloc::sync::Arc<Self>) {
+        println!("--- threads at {} s", time::now() / 1_000_000_000);
+        for p in proc::all() {
+            let threads = p.threads.lock().clone();
+            for t in threads {
+                let a = t.last_args.get();
+                println!(
+                    "{:5} {:5} {:15} {:?} {:?}({:#x}, {:#x}, {:#x}, {:#x})",
+                    p.pid,
+                    t.tid.get(),
+                    alloc::string::String::from_utf8_lossy(&t.name.get()),
+                    t.state.get(),
+                    arch::call_number(t.last_call.get()),
+                    a[0], a[1], a[2], a[3]
+                );
+            }
+        }
+        time::add(time::now() + self.0 * 1_000_000_000, time::What::Ring(self));
+    }
 }
 
 #[panic_handler]
