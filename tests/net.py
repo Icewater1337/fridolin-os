@@ -250,5 +250,6 @@ for p in parts:
     elif p.startswith("noise"): noise(int(p[5:] or 20), seed)
     elif p == "speed": speed()
 # Last, because the kernel remembers for a while that no longer ones fit.
-if "habits" in parts: many("packets of 1400 at most", "mtu=1400 tell=1", 30, 1e6, seed=seed)
+# QEMU's TCP does not listen to such words.
+if "habits" in parts and not WORLD: many("packets of 1400 at most", "mtu=1400 tell=1", 30, 1e6, seed=seed)
 print(f"NET PASS, {time.monotonic() - start:.0f} s")
