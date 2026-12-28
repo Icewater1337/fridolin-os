@@ -1,0 +1,738 @@
+//! /proc and /sys: the parts that programs read.
+use super::file::*;
+use super::*;
+use crate::mm::{frame, space, PAGE};
+use crate::proc::{self, Process, Thread};
+use crate::sched;
+use crate::time;
+use alloc::string::String;
+use alloc::sync::Weak;
+use core::fmt::Write;
+
+type Text = fn(&Arc<Process>, &Arc<Thread>) -> Res<Vec<u8>>;
+type Target = fn(&Arc<Process>) -> Res<Arc<Dentry>>;
+enum Node {
+    Root,
+    Folder(&'static [(&'static str, Fixed)]),
+    File(fn() -> String),
+    Pid(Weak<Process>, bool), // and: is it a thread's folder
+    Task(Weak<Process>),
+    Text(Weak<Process>, Weak<Thread>, Text),
+    Write(Weak<Process>, &'static str),
+    Jump(Weak<Process>, Target),
+    Fds(Weak<Thread>),
+    Fd(Weak<Thread>, i32),
+    FdInfos(Weak<Thread>),
+    FdInfo(Weak<Thread>, i32),
+    Link(String),
+}
+#[derive(Clone, Copy)]
+enum Fixed {
+    Dir(&'static [(&'static str, Fixed)]),
+    Gen(fn() -> String),
+    Str(&'static str),
+}
+struct P {
+    node: Node,
+    ino: u64,
+}
+fn node(n: Node, ino: u64) -> Arc<dyn Inode> {
+    Arc::new(P { node: n, ino })
+}
+pub fn root() -> Arc<dyn Inode> {
+    node(Node::Root, 1)
+}
+pub fn sys() -> Arc<dyn Inode> {
+    node(Node::Folder(SYS), 2)
+}
+
+const SYS: &[(&str, Fixed)] = &[
+    ("devices", Fixed::Dir(&[("system", Fixed::Dir(&[("cpu", Fixed::Dir(&[
+        ("online", Fixed::Str("0\n")),
+        ("possible", Fixed::Str("0\n")),
+        ("present", Fixed::Str("0\n")),
+        ("cpu0", Fixed::Dir(&[])),
+    ]))]))])),
+    ("fs", Fixed::Dir(&[])),
+    ("class", Fixed::Dir(&[("net", Fixed::Dir(&[("lo", Fixed::Dir(&[("address", Fixed::Str("00:00:00:00:00:00\n"))]))]))])),
+    ("kernel", Fixed::Dir(&[("mm", Fixed::Dir(&[("transparent_hugepage", Fixed::Dir(&[("enabled", Fixed::Str("always madvise [never]\n"))]))]))])),
+];
+const ROOT: &[(&str, Fixed)] = &[
+    ("cmdline", Fixed::Gen(|| crate::CMDLINE.get().clone() + "\n")),
+    ("cpuinfo", Fixed::Gen(crate::arch::cpuinfo)),
+    ("filesystems", Fixed::Str("nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n")),
+    ("loadavg", Fixed::Gen(|| format!("0.00 0.00 0.00 {}/{} {}\n", sched::running(), proc::thread_count(), proc::FORKS.get()))),
+    ("meminfo", Fixed::Gen(meminfo)),
+    ("stat", Fixed::Gen(stat)),
+    ("uptime", Fixed::Gen(|| {
+        let (u, i) = (time::now() / 10_000_000, sched::IDLE.get() / 10_000_000);
+        format!("{}.{:02} {}.{:02}\n", u / 100, u % 100, i / 100, i % 100)
+    })),
+    ("version", Fixed::Gen(|| format!("Linux version {} (fridolin-os) #1 {}\n", crate::syscall::RELEASE, crate::arch::NAME))),
+    ("devices", Fixed::Str("Character devices:\n  1 mem\n  5 /dev/tty\n136 pts\n")),
+    ("interrupts", Fixed::Str("           CPU0\n")),
+    ("swaps", Fixed::Str("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")),
+    ("vmstat", Fixed::Gen(|| format!("nr_free_pages {}\npgfault 0\n", frame::free_pages()))),
+    ("net", Fixed::Dir(NET)),
+    ("sys", Fixed::Dir(&[
+        ("kernel", Fixed::Dir(&[
+            ("arch", Fixed::Str(if cfg!(target_arch = "x86_64") { "x86_64\n" } else { "aarch64\n" })),
+            ("cap_last_cap", Fixed::Str("40\n")),
+            ("core_pattern", Fixed::Str("core\n")),
+            ("hostname", Fixed::Gen(|| crate::syscall::HOSTNAME.lock().clone() + "\n")),
+            ("ngroups_max", Fixed::Str("65536\n")),
+            ("osrelease", Fixed::Gen(|| format!("{}\n", crate::syscall::RELEASE))),
+            ("ostype", Fixed::Str("Linux\n")),
+            ("overflowuid", Fixed::Str("65534\n")),
+            ("overflowgid", Fixed::Str("65534\n")),
+            ("pid_max", Fixed::Str("4194304\n")),
+            ("threads-max", Fixed::Str("30000\n")),
+            ("version", Fixed::Str("#1\n")),
+            ("yama", Fixed::Dir(&[("ptrace_scope", Fixed::Str("1\n"))])),
+            ("random", Fixed::Dir(&[
+                ("boot_id", Fixed::Gen(|| { static ID: Mutex<Option<String>> = Mutex::new(None); ID.lock().get_or_insert_with(uuid).clone() })),
+                ("uuid", Fixed::Gen(uuid)),
+                ("entropy_avail", Fixed::Str("256\n")),
+            ])),
+            ("seccomp", Fixed::Dir(&[("actions_avail", Fixed::Str("\n"))])),
+        ])),
+        ("vm", Fixed::Dir(&[
+            ("overcommit_memory", Fixed::Str("1\n")),
+            ("max_map_count", Fixed::Str("1048576\n")),
+            ("mmap_min_addr", Fixed::Str("65536\n")),
+            ("swappiness", Fixed::Str("0\n")),
+        ])),
+        ("fs", Fixed::Dir(&[
+            ("file-max", Fixed::Str("1048576\n")),
+            ("nr_open", Fixed::Str("1048576\n")),
+            ("pipe-max-size", Fixed::Str("1048576\n")),
+            ("inotify", Fixed::Dir(&[
+                ("max_queued_events", Fixed::Str("16384\n")),
+                ("max_user_instances", Fixed::Str("8192\n")),
+                ("max_user_watches", Fixed::Str("1048576\n")),
+            ])),
+        ])),
+        ("net", Fixed::Dir(&[
+            ("core", Fixed::Dir(&[("somaxconn", Fixed::Str("4096\n"))])),
+            ("ipv4", Fixed::Dir(&[("ip_local_port_range", Fixed::Str("32768\t60999\n")), ("tcp_keepalive_time", Fixed::Str("7200\n"))])),
+            ("ipv6", Fixed::Dir(&[("conf", Fixed::Dir(&[("all", Fixed::Dir(&[("disable_ipv6", Fixed::Str("0\n"))]))]))])),
+        ])),
+    ])),
+];
+const NET: &[(&str, Fixed)] = &[
+    ("dev", Fixed::Str("Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n")),
+    ("if_inet6", Fixed::Str("00000000000000000000000000000001 01 80 10 80       lo\n")),
+    ("route", Fixed::Str("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n")),
+    ("tcp", Fixed::Str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")),
+    ("tcp6", Fixed::Str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")),
+    ("udp", Fixed::Str("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n")),
+    ("unix", Fixed::Str("Num       RefCount Protocol Flags    Type St Inode Path\n")),
+];
+fn uuid() -> String {
+    let (a, b) = (crate::arch::random(), crate::arch::random());
+    format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}\n", a as u32, a >> 32 & 0xffff, a >> 48 & 0xfff, b & 0x3fff | 0x8000, b >> 16)
+}
+fn meminfo() -> String {
+    let (t, f) = (frame::total_pages() * 4, frame::free_pages() * 4);
+    let mut s = String::new();
+    for (n, v) in [
+        ("MemTotal", t),
+        ("MemFree", f),
+        ("MemAvailable", f),
+        ("Buffers", 0),
+        ("Cached", 0),
+        ("SwapCached", 0),
+        ("Active", t - f),
+        ("Inactive", 0),
+        ("SwapTotal", 0),
+        ("SwapFree", 0),
+        ("Dirty", 0),
+        ("Shmem", 0),
+        ("Slab", *crate::mm::heap::USED.get() / 1024),
+        ("CommitLimit", t),
+        ("Committed_AS", 0),
+        ("HugePages_Total", 0),
+        ("Hugepagesize", 2048),
+    ] {
+        let unit = if n == "HugePages_Total" { "" } else { " kB" };
+        let _ = writeln!(s, "{:<15} {:>8}{}", format!("{}:", n), v, unit);
+    }
+    s
+}
+fn stat() -> String {
+    let idle = sched::IDLE.get() / 10_000_000;
+    let busy = (time::now() / 10_000_000).saturating_sub(idle);
+    let line = format!("{} 0 0 {} 0 0 0 0 0 0", busy, idle);
+    format!(
+        "cpu  {}\ncpu0 {}\nintr 0\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
+        line,
+        line,
+        sched::SWITCHES.get(),
+        time::offset() / 1_000_000_000,
+        proc::FORKS.get() + 1,
+        sched::running()
+    )
+}
+
+// ---- one process ----
+const TEXTS: &[(&str, Text)] = &[
+    ("cmdline", |p, _| Ok(memory(p, |l| l.args))),
+    ("environ", |p, _| Ok(memory(p, |l| l.env))),
+    ("auxv", |p, _| Ok(p.space().map_or(Vec::new(), |s| s.inner.lock().auxv.clone()))),
+    ("comm", |_, t| Ok([&t.name.get()[..], b"\n"].concat())),
+    ("maps", |p, _| Ok(maps(p, false))),
+    ("smaps", |p, _| Ok(maps(p, true))),
+    ("smaps_rollup", |p, _| Ok(rollup(p))),
+    ("stat", |p, t| Ok(pid_stat(p, t).into_bytes())),
+    ("statm", |p, _| Ok(statm(p).into_bytes())),
+    ("status", |p, t| Ok(status(p, t).into_bytes())),
+    ("limits", |p, _| Ok(limits(p).into_bytes())),
+    ("cgroup", |_, _| Ok(b"0::/\n".to_vec())),
+    ("mounts", |_, _| Ok(mounts(false).into_bytes())),
+    ("mountinfo", |_, _| Ok(mounts(true).into_bytes())),
+    ("uid_map", |_, _| Ok(b"         0          0 4294967295\n".to_vec())),
+    ("gid_map", |_, _| Ok(b"         0          0 4294967295\n".to_vec())),
+    ("setgroups", |_, _| Ok(b"allow\n".to_vec())),
+    ("personality", |_, _| Ok(b"00000000\n".to_vec())),
+    ("wchan", |_, _| Ok(b"0".to_vec())),
+    ("io", |_, _| Ok(b"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n".to_vec())),
+    ("sessionid", |_, _| Ok(b"4294967295".to_vec())),
+    ("loginuid", |_, _| Ok(b"4294967295".to_vec())),
+];
+const WRITES: &[&str] = &["oom_score_adj", "oom_adj", "coredump_filter", "oom_score", "clear_refs"];
+const JUMPS: &[(&str, Target)] = &[
+    ("exe", |p| p.exe.lock().clone().ok_or(ENOENT)),
+    ("cwd", |p| p.leader().map(|t| t.place().cwd).ok_or(ENOENT)),
+    ("root", |p| p.leader().map(|t| t.place().root).ok_or(ENOENT)),
+];
+const NAMESPACES: &[&str] = &["cgroup", "ipc", "mnt", "net", "pid", "user", "uts"];
+
+fn memory(p: &Arc<Process>, which: fn(&space::Layout) -> (usize, usize)) -> Vec<u8> {
+    let Some(s) = p.space() else { return Vec::new() };
+    let (a, b) = which(&s.inner.lock().layout);
+    let mut v = vec![0u8; (b - a).min(1 << 20)];
+    let n = s.peek(a, &mut v);
+    v.truncate(n);
+    v
+}
+fn maps(p: &Arc<Process>, detail: bool) -> Vec<u8> {
+    let Some(s) = p.space() else { return Vec::new() };
+    let rows: Vec<(usize, space::Area, usize)> = {
+        let i = s.inner.lock();
+        let mut v = Vec::new();
+        for (a, x) in i.areas.iter() {
+            let mut n = 0;
+            if detail {
+                i.pt.each(*a, x.end, |_, _| n += 1);
+            }
+            v.push((*a, x.clone(), n));
+        }
+        v
+    };
+    let root = root_place().root;
+    let mut out = Vec::new();
+    for (start, a, pages) in rows {
+        let f = |b: u8, c: char| if a.prot & b != 0 { c } else { '-' };
+        let (off, dev, ino, name) = match &a.back {
+            Some(b) => {
+                let s = b.dentry.inode.stat();
+                (b.off, s.dev, s.ino, b.dentry.path(&root))
+            }
+            None => (
+                0,
+                0,
+                0,
+                match a.tag {
+                    space::Tag::Heap => b"[heap]".to_vec(),
+                    space::Tag::Stack => b"[stack]".to_vec(),
+                    space::Tag::None => Vec::new(),
+                },
+            ),
+        };
+        let mut l = format!(
+            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
+            start,
+            a.end,
+            f(1, 'r'),
+            f(2, 'w'),
+            f(4, 'x'),
+            if a.shared { 's' } else { 'p' },
+            off,
+            dev >> 8,
+            dev & 255,
+            ino
+        );
+        if !name.is_empty() {
+            while l.len() < 73 {
+                l.push(' ');
+            }
+        }
+        out.extend_from_slice(l.as_bytes());
+        out.extend_from_slice(&name);
+        out.push(b'\n');
+        if detail {
+            let kb = |n: usize| n * 4;
+            let l = format!(
+                "Size:           {:>8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {:>8} kB\nPss:            {:>8} kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:  {:>8} kB\nAnonymous:      {:>8} kB\nSwap:                  0 kB\nVmFlags: rd\n",
+                (a.end - start) / 1024, kb(pages), kb(pages), kb(pages), if a.back.is_none() { kb(pages) } else { 0 }
+            );
+            out.extend_from_slice(l.as_bytes());
+        }
+    }
+    out
+}
+fn rollup(p: &Arc<Process>) -> Vec<u8> {
+    let rss = p.space().map_or(0, |s| s.inner.lock().rss) * 4;
+    format!("00000000-7fffffffffff ---p 00000000 00:00 0                          [rollup]\nRss:            {:>8} kB\nPss:            {:>8} kB\nPrivate_Dirty:  {:>8} kB\nSwap:                  0 kB\n", rss, rss, rss).into_bytes()
+}
+fn letter(p: &Process, t: &Thread) -> char {
+    if p.status.get().is_some() {
+        'Z'
+    } else if p.stopped.get().is_some() {
+        'T'
+    } else if t.state.get() == sched::State::Sleeping {
+        'S'
+    } else {
+        'R'
+    }
+}
+struct Numbers {
+    size: usize,
+    rss: usize,
+    peak: usize,
+    l: space::Layout,
+    brk: usize,
+    data: usize,
+}
+fn numbers(p: &Process) -> Numbers {
+    p.space().map_or(Numbers { size: 0, rss: 0, peak: 0, l: Default::default(), brk: 0, data: 0 }, |s| {
+        let i = s.inner.lock();
+        let data = i.areas.iter().filter(|(_, a)| a.prot & 2 != 0 && !a.shared).map(|(s, a)| a.end - s).sum();
+        Numbers { size: i.mapped_bytes(), rss: i.rss, peak: i.peak, l: i.layout, brk: i.brk_start, data }
+    })
+}
+fn pid_stat(p: &Arc<Process>, t: &Arc<Thread>) -> String {
+    let n = numbers(p);
+    let (tty, group) = p.tty.lock().as_ref().map_or((0, -1), |t| (t.device(), t.group()));
+    let cpu = p.cpu_ns() / 10_000_000;
+    let kids = p.used_children.get() / 10_000_000;
+    let threads = p.threads.lock().len();
+    let (mask, pend) = (t.sig.lock().mask, crate::signal::pending_set(t));
+    format!(
+        "{} ({}) {} {} {} {} {} {} 4194304 0 0 0 0 {} 0 {} 0 20 0 {} 0 {} {} {} 18446744073709551615 {} {} {} 0 0 {} {} 0 0 0 0 0 {} 0 0 0 0 0 0 {} {} {} {} {} {} {} 0\n",
+        t.tid.get(),
+        String::from_utf8_lossy(&t.name.get()),
+        letter(p, t),
+        p.parent_pid(),
+        p.pgid.get(),
+        p.sid.get(),
+        tty,
+        group,
+        cpu,
+        kids,
+        threads,
+        p.start / 10_000_000,
+        n.size,
+        n.rss,
+        n.l.code.0,
+        n.l.code.1,
+        n.l.stack,
+        pend as u32,
+        mask as u32,
+        p.exit_signal.get(),
+        n.l.data.0,
+        n.l.data.1,
+        n.brk,
+        n.l.args.0,
+        n.l.args.1,
+        n.l.env.0,
+        n.l.env.1,
+    )
+}
+fn statm(p: &Arc<Process>) -> String {
+    let n = numbers(p);
+    format!("{} {} {} {} 0 {} 0\n", n.size / PAGE, n.rss, n.rss / 4, (n.l.code.1 - n.l.code.0).div_ceil(PAGE), n.data / PAGE)
+}
+fn status(p: &Arc<Process>, t: &Arc<Thread>) -> String {
+    let n = numbers(p);
+    let c = t.cred.lock().clone();
+    let (mask, own) = {
+        let s = t.sig.lock();
+        (s.mask, s.pending.set)
+    };
+    let shared = p.pending.lock().set;
+    let h = t.hand.lock().clone();
+    let (mut ign, mut cat) = (0u64, 0u64);
+    for s in 1..=64 {
+        match h.lock().get(s).handler {
+            0 => {}
+            1 => ign |= crate::signal::bit(s),
+            _ => cat |= crate::signal::bit(s),
+        }
+    }
+    let l = letter(p, t);
+    let word = match l {
+        'R' => "running",
+        'S' => "sleeping",
+        'T' => "stopped",
+        _ => "zombie",
+    };
+    let groups: Vec<String> = c.groups.iter().map(|g| format!("{} ", g)).collect();
+    let caps = if c.euid == 0 { c.caps } else { 0 };
+    format!(
+        "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, p.pid, t.tid.get(), p.parent_pid(),
+        c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid, groups.concat(), p.pid, t.tid.get(), p.pgid.get(), p.sid.get(),
+        n.size / 1024, n.size / 1024, n.peak * 4, n.rss * 4, n.rss * 4, n.data / 1024, (n.l.code.1 - n.l.code.0) / 1024,
+        p.threads.lock().len(), own, shared, mask, ign, cat, caps, caps, c.bounding, t.no_new_privs.get() as u8
+    )
+}
+fn limits(p: &Arc<Process>) -> String {
+    let l = *p.limits.lock();
+    let mut s = String::from("Limit                     Soft Limit           Hard Limit           Units     \n");
+    for (i, n, u) in [
+        (0, "Max cpu time", "seconds"),
+        (1, "Max file size", "bytes"),
+        (2, "Max data size", "bytes"),
+        (3, "Max stack size", "bytes"),
+        (4, "Max core file size", "bytes"),
+        (5, "Max resident set", "bytes"),
+        (6, "Max processes", "processes"),
+        (7, "Max open files", "files"),
+        (8, "Max locked memory", "bytes"),
+        (9, "Max address space", "bytes"),
+        (10, "Max file locks", "locks"),
+        (11, "Max pending signals", "signals"),
+        (12, "Max msgqueue size", "bytes"),
+        (13, "Max nice priority", ""),
+        (14, "Max realtime priority", ""),
+        (15, "Max realtime timeout", "us"),
+    ] {
+        let t = |v: u64| if v == u64::MAX { String::from("unlimited") } else { format!("{}", v) };
+        let _ = writeln!(s, "{:<25} {:<20} {:<20} {:<10}", n, t(l[i].0), t(l[i].1), u);
+    }
+    s
+}
+fn mounts(info: bool) -> String {
+    let root = root_place().root;
+    let mut s = String::new();
+    let all: Vec<Arc<Dentry>> = core::iter::once(root.clone()).chain(MOUNTS.lock().iter().cloned()).collect();
+    for (i, m) in all.iter().enumerate() {
+        let kind = match m.inode.fs_type() {
+            0x9fa0 if i > 0 && m.path(&root) == b"/sys" => "sysfs",
+            0x9fa0 => "proc",
+            0x1cd1 => "devpts",
+            _ => "tmpfs",
+        };
+        let path = String::from_utf8_lossy(&m.path(&root)).into_owned();
+        let _ = if info {
+            writeln!(s, "{} {} 0:{} / {} rw,relatime - {} {} rw", 20 + i, if i == 0 { 1 } else { 20 }, m.inode.stat().dev, path, kind, kind)
+        } else {
+            writeln!(s, "{} {} {} rw,relatime 0 0", kind, path, kind)
+        };
+    }
+    s
+}
+
+impl P {
+    fn child_ino(&self, i: usize) -> u64 {
+        self.ino * 1000 + i as u64 + 10
+    }
+    fn fixed(&self, l: &'static [(&'static str, Fixed)], name: &[u8]) -> Res<Arc<dyn Inode>> {
+        let i = l.iter().position(|e| e.0.as_bytes() == name).ok_or(ENOENT)?;
+        let ino = self.child_ino(i);
+        Ok(match l[i].1 {
+            Fixed::Dir(d) => node(Node::Folder(d), ino),
+            Fixed::Gen(g) => node(Node::File(g), ino),
+            Fixed::Str(s) => Arc::new(Static(s, ino)),
+        })
+    }
+}
+struct Static(&'static str, u64);
+impl Inode for Static {
+    fn stat(&self) -> Stat {
+        Stat { dev: 15, ino: self.1, mode: S_IFREG | 0o444, nlink: 1, ..now() }
+    }
+    fn open(&self, _: &Arc<Dentry>, _: u32) -> Res<Option<Arc<dyn Ops>>> {
+        Ok(Some(Arc::new(Snapshot(self.0.as_bytes().to_vec(), None))))
+    }
+    fn truncate(&self, _: u64) -> Res<()> {
+        Ok(())
+    }
+    fn fs_type(&self) -> u32 {
+        0x9fa0
+    }
+}
+fn now() -> Stat {
+    let t = time::real();
+    Stat { atime: t, mtime: t, ctime: t, ..Default::default() }
+}
+fn number(name: &[u8]) -> Res<i32> {
+    core::str::from_utf8(name).ok().and_then(|s| s.parse().ok()).filter(|n| *n >= 0).ok_or(ENOENT)
+}
+fn fd_file(t: &Weak<Thread>, fd: i32) -> Res<Arc<File>> {
+    let t = t.upgrade().ok_or(ENOENT)?;
+    let f = t.files.lock().clone().ok_or(ENOENT)?;
+    let r = f.lock().get(fd).cloned().map_err(|_| ENOENT);
+    r
+}
+fn fd_numbers(t: &Weak<Thread>) -> Vec<i32> {
+    let f = t.upgrade().and_then(|t| t.files.lock().clone());
+    f.map_or(Vec::new(), |f| f.lock().numbers())
+}
+impl Inode for P {
+    fn stat(&self) -> Stat {
+        let (mode, nlink) = match &self.node {
+            Node::Root | Node::Folder(_) | Node::Pid(..) | Node::Task(_) => (S_IFDIR | 0o555, 2),
+            Node::Fds(_) | Node::FdInfos(_) => (S_IFDIR | 0o500, 2),
+            Node::Jump(..) | Node::Link(_) => (S_IFLNK | 0o777, 1),
+            Node::Fd(t, fd) => {
+                let m = fd_file(t, *fd).map_or(0, |f| f.flags.get() & O_ACCMODE);
+                (S_IFLNK | if m != 1 { 0o500 } else { 0 } | if m != 0 { 0o300 } else { 0 }, 1)
+            }
+            Node::Write(..) => (S_IFREG | 0o644, 1),
+            _ => (S_IFREG | 0o444, 1),
+        };
+        let owner = match &self.node {
+            Node::Pid(p, _) | Node::Text(p, ..) | Node::Write(p, _) | Node::Task(p) => {
+                p.upgrade().and_then(|p| p.leader()).map(|t| t.cred.lock().clone())
+            }
+            Node::Fds(t) | Node::Fd(t, _) => t.upgrade().map(|t| t.cred.lock().clone()),
+            _ => None,
+        };
+        let (uid, gid) = owner.map_or((0, 0), |c| (c.euid, c.egid));
+        Stat { dev: 15, ino: self.ino, mode, nlink, uid, gid, ..now() }
+    }
+    fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
+        match &self.node {
+            Node::Root => match name {
+                b"self" => Ok(node(Node::Link(format!("{}", sched::current().proc.pid)), 3)),
+                b"thread-self" => {
+                    let t = sched::current();
+                    Ok(node(Node::Link(format!("{}/task/{}", t.proc.pid, t.tid.get())), 4))
+                }
+                b"mounts" => Ok(node(Node::Link("self/mounts".into()), 5)),
+                _ => match number(name) {
+                    Ok(n) => {
+                        let p = proc::process(n).or_else(|| proc::thread(n).map(|t| t.proc.clone())).ok_or(ENOENT)?;
+                        Ok(node(Node::Pid(Arc::downgrade(&p), false), n as u64 * 100_000))
+                    }
+                    Err(_) => self.fixed(ROOT, name),
+                },
+            },
+            Node::Folder(l) => self.fixed(l, name),
+            Node::Pid(w, _) => {
+                let p = w.upgrade().ok_or(ENOENT)?;
+                let t = p.leader();
+                let tw = t.as_ref().map_or(Weak::new(), Arc::downgrade);
+                if let Some(i) = TEXTS.iter().position(|e| e.0.as_bytes() == name) {
+                    return Ok(node(Node::Text(w.clone(), tw, TEXTS[i].1), self.ino + 100 + i as u64));
+                }
+                if let Some(i) = JUMPS.iter().position(|e| e.0.as_bytes() == name) {
+                    return Ok(node(Node::Jump(w.clone(), JUMPS[i].1), self.ino + 200 + i as u64));
+                }
+                if let Some(i) = WRITES.iter().position(|e| e.as_bytes() == name) {
+                    return Ok(node(Node::Write(w.clone(), WRITES[i]), self.ino + 300 + i as u64));
+                }
+                match name {
+                    b"fd" => Ok(node(Node::Fds(tw), self.ino + 1)),
+                    b"fdinfo" => Ok(node(Node::FdInfos(tw), self.ino + 2)),
+                    b"task" => Ok(node(Node::Task(w.clone()), self.ino + 3)),
+                    b"net" => Ok(node(Node::Folder(NET), self.ino + 4)),
+                    b"ns" => Ok(Arc::new(Ns(self.ino + 5))),
+                    _ => Err(ENOENT),
+                }
+            }
+            Node::Task(w) => {
+                let p = w.upgrade().ok_or(ENOENT)?;
+                let n = number(name)?;
+                let t = proc::thread(n).filter(|t| Arc::ptr_eq(&t.proc, &p)).ok_or(ENOENT)?;
+                Ok(Arc::new(ThreadFolder(Arc::downgrade(&p), Arc::downgrade(&t), n as u64 * 100_000 + 50_000)))
+            }
+            Node::Fds(t) => {
+                let n = number(name)?;
+                fd_file(t, n)?;
+                Ok(node(Node::Fd(t.clone(), n), self.ino * 100 + n as u64))
+            }
+            Node::FdInfos(t) => {
+                let n = number(name)?;
+                fd_file(t, n)?;
+                Ok(node(Node::FdInfo(t.clone(), n), self.ino * 100 + n as u64))
+            }
+            _ => Err(ENOTDIR),
+        }
+    }
+    fn list(&self) -> Res<Vec<Entry>> {
+        let e = |name: &str, mode: u32, i: usize| Entry { name: name.as_bytes().to_vec(), ino: self.child_ino(i), mode };
+        let fixed = |l: &'static [(&'static str, Fixed)]| -> Vec<Entry> {
+            l.iter().enumerate().map(|(i, x)| e(x.0, if matches!(x.1, Fixed::Dir(_)) { S_IFDIR } else { S_IFREG }, i)).collect()
+        };
+        Ok(match &self.node {
+            Node::Root => {
+                let mut v = fixed(ROOT);
+                v.push(e("self", S_IFLNK, 900));
+                v.push(e("thread-self", S_IFLNK, 901));
+                v.push(e("mounts", S_IFLNK, 902));
+                for p in proc::all() {
+                    v.push(Entry { name: format!("{}", p.pid).into_bytes(), ino: p.pid as u64 * 100_000, mode: S_IFDIR });
+                }
+                v
+            }
+            Node::Folder(l) => fixed(l),
+            Node::Pid(..) => pid_entries(self.ino),
+            Node::Task(w) => {
+                let p = w.upgrade().ok_or(ENOENT)?;
+                let v: Vec<i32> = p.threads.lock().iter().map(|t| t.tid.get()).collect();
+                v.iter().map(|t| Entry { name: format!("{}", t).into_bytes(), ino: *t as u64 * 100_000 + 50_000, mode: S_IFDIR }).collect()
+            }
+            Node::Fds(t) | Node::FdInfos(t) => {
+                let mode = if matches!(self.node, Node::Fds(_)) { S_IFLNK } else { S_IFREG };
+                fd_numbers(t).iter().map(|n| Entry { name: format!("{}", n).into_bytes(), ino: self.ino * 100 + *n as u64, mode }).collect()
+            }
+            _ => return Err(ENOTDIR),
+        })
+    }
+    fn readlink(&self) -> Res<Vec<u8>> {
+        match &self.node {
+            Node::Link(s) => Ok(s.clone().into_bytes()),
+            Node::Jump(..) | Node::Fd(..) => {
+                let d = self.jump().unwrap()?;
+                Ok(d.path(&sched::current().place().root))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+    fn jump(&self) -> Option<Res<Arc<Dentry>>> {
+        match &self.node {
+            Node::Jump(p, f) => Some(p.upgrade().ok_or(ENOENT).and_then(|p| f(&p))),
+            Node::Fd(t, n) => Some(fd_file(t, *n).map(|f| f.dentry.clone())),
+            _ => None,
+        }
+    }
+    fn open(&self, _: &Arc<Dentry>, _: u32) -> Res<Option<Arc<dyn Ops>>> {
+        let (text, w) = match &self.node {
+            Node::File(g) => (g().into_bytes(), None),
+            Node::Text(p, t, g) => {
+                let p = p.upgrade().ok_or(ESRCH)?;
+                let t = t.upgrade().or_else(|| p.leader());
+                match t {
+                    Some(t) => (g(&p, &t)?, None),
+                    None if self.ino % 100_000 == 100 + 7 => (zombie_stat(&p), None),
+                    None => (Vec::new(), None),
+                }
+            }
+            Node::Write(p, n) => {
+                let q = p.upgrade().ok_or(ESRCH)?;
+                let v = match *n {
+                    "oom_score_adj" | "oom_adj" => format!("{}\n", q.oom_adj.get()),
+                    "coredump_filter" => String::from("00000033\n"),
+                    _ => String::from("0\n"),
+                };
+                (v.into_bytes(), Some((p.clone(), *n)))
+            }
+            Node::FdInfo(t, n) => {
+                let f = fd_file(t, *n)?;
+                (format!("pos:\t{}\nflags:\t{:07o}\nmnt_id:\t20\nino:\t{}\n", f.pos.get(), f.flags.get(), f.dentry.inode.stat().ino).into_bytes(), None)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Arc::new(Snapshot(text, w))))
+    }
+    fn truncate(&self, _: u64) -> Res<()> {
+        Ok(())
+    }
+    fn changing(&self) -> bool {
+        true
+    }
+    fn fs_type(&self) -> u32 {
+        0x9fa0
+    }
+}
+fn zombie_stat(p: &Arc<Process>) -> Vec<u8> {
+    format!("{} (?) Z {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", p.pid, p.parent_pid(), p.pgid.get(), p.sid.get(), p.start / 10_000_000)
+        .into_bytes()
+}
+fn pid_entries(ino: u64) -> Vec<Entry> {
+    let mut v = Vec::new();
+    for (i, t) in TEXTS.iter().enumerate() {
+        v.push(Entry { name: t.0.as_bytes().to_vec(), ino: ino + 100 + i as u64, mode: S_IFREG });
+    }
+    for (i, t) in JUMPS.iter().enumerate() {
+        v.push(Entry { name: t.0.as_bytes().to_vec(), ino: ino + 200 + i as u64, mode: S_IFLNK });
+    }
+    for (i, t) in WRITES.iter().enumerate() {
+        v.push(Entry { name: t.as_bytes().to_vec(), ino: ino + 300 + i as u64, mode: S_IFREG });
+    }
+    for (i, t) in ["fd", "fdinfo", "task", "net", "ns"].iter().enumerate() {
+        v.push(Entry { name: t.as_bytes().to_vec(), ino: ino + 1 + i as u64, mode: S_IFDIR });
+    }
+    v
+}
+/// /proc/PID/task/TID: like the process's folder, but of this thread.
+struct ThreadFolder(Weak<Process>, Weak<Thread>, u64);
+impl Inode for ThreadFolder {
+    fn stat(&self) -> Stat {
+        Stat { dev: 15, ino: self.2, mode: S_IFDIR | 0o555, nlink: 2, ..now() }
+    }
+    fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
+        if let Some(i) = TEXTS.iter().position(|e| e.0.as_bytes() == name) {
+            return Ok(node(Node::Text(self.0.clone(), self.1.clone(), TEXTS[i].1), self.2 + 100 + i as u64));
+        }
+        if name == b"fd" {
+            return Ok(node(Node::Fds(self.1.clone()), self.2 + 1));
+        }
+        if name == b"task" {
+            return Err(ENOENT);
+        }
+        P { node: Node::Pid(self.0.clone(), true), ino: self.2 }.lookup(name)
+    }
+    fn list(&self) -> Res<Vec<Entry>> {
+        Ok(pid_entries(self.2))
+    }
+    fn changing(&self) -> bool {
+        true
+    }
+    fn fs_type(&self) -> u32 {
+        0x9fa0
+    }
+}
+/// The name spaces of a process: everybody shares the only ones.
+struct Ns(u64);
+impl Inode for Ns {
+    fn stat(&self) -> Stat {
+        Stat { dev: 15, ino: self.0, mode: S_IFDIR | 0o511, nlink: 2, ..now() }
+    }
+    fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
+        let i = NAMESPACES.iter().position(|n| n.as_bytes() == name).ok_or(ENOENT)?;
+        Ok(node(Node::Link(format!("{}:[{}]", NAMESPACES[i], 4_026_531_835u64 + i as u64)), 6 + i as u64))
+    }
+    fn list(&self) -> Res<Vec<Entry>> {
+        Ok(NAMESPACES.iter().enumerate().map(|(i, n)| Entry { name: n.as_bytes().to_vec(), ino: 6 + i as u64, mode: S_IFLNK }).collect())
+    }
+    fn fs_type(&self) -> u32 {
+        0x9fa0
+    }
+}
+/// The text of a generated file, taken when it was opened.
+struct Snapshot(Vec<u8>, Option<(Weak<Process>, &'static str)>);
+impl Ops for Snapshot {
+    fn read(&self, _: &File, buf: &mut Buf, off: u64) -> Res {
+        let at = (off as usize).min(self.0.len());
+        buf.put(&self.0[at..])
+    }
+    fn write(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
+        let Some((p, name)) = &self.1 else { return Err(EACCES) };
+        let b = buf.take_all()?;
+        if name.starts_with("oom") {
+            let v = core::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<i32>().ok()).ok_or(EINVAL)?;
+            p.upgrade().ok_or(ESRCH)?.oom_adj.set(v);
+        }
+        Ok(b.len())
+    }
+    fn seekable(&self) -> bool {
+        true
+    }
+    fn any(&self) -> &dyn core::any::Any {
+        self
+    }
+}

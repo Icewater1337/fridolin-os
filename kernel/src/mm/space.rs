@@ -1,0 +1,617 @@
+//! The address space of a program: what is mapped where, and page faults.
+//! Reserving costs nothing; memory is handed out on first touch.
+use super::frame::{refs, Frame};
+use super::pagetable::PageTable;
+use super::{page_down, page_up, PAGE};
+use crate::arch::{self, pte, USER_TOP};
+use crate::errno::*;
+use crate::fs::Dentry;
+use crate::sync::{Global, Mutex, Var};
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+pub const R: u8 = 1;
+pub const W: u8 = 2;
+pub const X: u8 = 4;
+
+#[derive(Clone)]
+pub struct Back {
+    pub dentry: Arc<Dentry>,
+    pub off: u64,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tag {
+    None,
+    Heap,
+    Stack,
+}
+#[derive(Clone)]
+pub struct Area {
+    pub end: usize,
+    pub prot: u8,
+    pub shared: bool,
+    pub no_fork: bool,
+    pub wipe: bool,
+    pub tag: Tag,
+    pub back: Option<Back>,
+}
+impl Area {
+    pub fn anon(end: usize, prot: u8) -> Area {
+        Area { end, prot, shared: false, no_fork: false, wipe: false, tag: Tag::None, back: None }
+    }
+    fn page_index(&self, start: usize, va: usize) -> u64 {
+        (self.back.as_ref().map_or(0, |b| b.off) + (va - start) as u64) / PAGE as u64
+    }
+    fn joins(&self, start: usize, next: &Area) -> bool {
+        self.prot == next.prot
+            && self.shared == next.shared
+            && self.no_fork == next.no_fork
+            && self.wipe == next.wipe
+            && self.tag == next.tag
+            && match (&self.back, &next.back) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.dentry, &b.dentry) && a.off + (self.end - start) as u64 == b.off,
+                _ => false,
+            }
+    }
+}
+/// Where the program's own data lies, for /proc.
+#[derive(Clone, Copy, Default)]
+pub struct Layout {
+    pub args: (usize, usize),
+    pub env: (usize, usize),
+    pub stack: usize,
+    pub code: (usize, usize),
+    pub data: (usize, usize),
+}
+pub struct Inner {
+    pub pt: PageTable,
+    pub areas: BTreeMap<usize, Area>,
+    pub brk_start: usize,
+    pub brk: usize,
+    pub map_top: usize,
+    pub rss: usize,
+    pub peak: usize,
+    pub layout: Layout,
+    pub auxv: Vec<u8>,
+}
+pub struct Space {
+    pub id: u64,
+    pub root: usize,
+    pub asid: Var<u64>,
+    pub inner: Mutex<Inner>,
+}
+/// Why a fault could not be served.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fault {
+    NotMapped,
+    Denied,
+    PastEnd,
+    NoMemory,
+}
+
+static ALL: Mutex<BTreeMap<u64, Weak<Space>>> = Mutex::new(BTreeMap::new());
+static NEXT: Global<u64> = Global::new(1);
+static ZERO: Global<usize> = Global::new(0);
+const AROUND: usize = 16;
+
+pub fn init() {
+    let z = Frame::zeroed().expect("memory");
+    *ZERO.get() = z.into_raw();
+}
+
+impl Inner {
+    pub fn area_at(&self, va: usize) -> Option<(usize, &Area)> {
+        self.areas.range(..=va).next_back().filter(|(_, a)| a.end > va).map(|(s, a)| (*s, a))
+    }
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.areas.range(..end).next_back().is_some_and(|(_, a)| a.end > start)
+    }
+    /// Cuts areas so that none crosses `va`.
+    fn split(&mut self, va: usize) {
+        let Some((s, a)) = self.area_at(va) else { return };
+        if s == va {
+            return;
+        }
+        let mut right = a.clone();
+        if let Some(b) = &mut right.back {
+            b.off += (va - s) as u64;
+        }
+        self.areas.get_mut(&s).unwrap().end = va;
+        self.areas.insert(va, right);
+    }
+    fn insert(&mut self, mut start: usize, mut area: Area) {
+        if let Some((s, p)) = self.areas.range(..start).next_back() {
+            if p.end == start && p.joins(*s, &area) {
+                let (s, p) = (*s, p.clone());
+                self.areas.remove(&s);
+                area = Area { end: area.end, ..p };
+                start = s;
+            }
+        }
+        if let Some(n) = self.areas.get(&area.end) {
+            if area.joins(start, n) {
+                let e = n.end;
+                self.areas.remove(&area.end);
+                area.end = e;
+            }
+        }
+        self.areas.insert(start, area);
+    }
+    fn free_pages(&mut self, start: usize, end: usize) {
+        let mut n = 0;
+        let mut any = false;
+        let zero = *ZERO.get();
+        self.pt.each(start, end, |_, e| {
+            let pa = pte::addr(*e);
+            *e = 0;
+            any = true;
+            if pa != zero {
+                n += 1;
+            }
+            drop(unsafe { Frame::from_raw(pa) });
+        });
+        self.rss -= n;
+        if any {
+            arch::tlb_flush(self.pt.root, start, end);
+        }
+    }
+    pub fn unmap(&mut self, start: usize, end: usize) {
+        if !self.overlaps(start, end) {
+            return;
+        }
+        self.split(start);
+        self.split(end);
+        let gone: Vec<usize> = self.areas.range(start..end).map(|(s, _)| *s).collect();
+        for s in gone {
+            let a = self.areas.remove(&s).unwrap();
+            self.free_pages(s, a.end);
+        }
+    }
+    /// The highest free gap below `top`.
+    fn gap(&self, len: usize, top: usize) -> Res<usize> {
+        let mut hi = top;
+        for (s, a) in self.areas.range(..top).rev() {
+            if a.end <= hi && hi - a.end >= len {
+                return Ok(hi - len);
+            }
+            hi = hi.min(*s);
+        }
+        if hi >= len + 0x10000 {
+            Ok(hi - len)
+        } else {
+            Err(ENOMEM)
+        }
+    }
+    fn count(&mut self) {
+        self.rss += 1;
+        self.peak = self.peak.max(self.rss);
+    }
+    /// Serves one page. `want` is what the program tried to do there.
+    pub fn fault(&mut self, va: usize, want: u8) -> Result<(), Fault> {
+        let va = page_down(va);
+        let Some((start, area)) = self.area_at(va) else { return Err(Fault::NotMapped) };
+        if area.prot & want == 0 && !(want == R && area.prot != 0) {
+            return Err(Fault::Denied);
+        }
+        let (prot, shared, end) = (area.prot, area.shared, area.end);
+        let write = want == W;
+        let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
+        if pte::present(*e) {
+            let pa = pte::addr(*e);
+            if !write {
+                *e = pte::user(pa, prot, pte::writable(*e));
+                arch::tlb_flush(self.pt.root, va, va + PAGE);
+                return Ok(());
+            }
+            if shared || refs(pa) == 1 {
+                *e = pte::user(pa, prot, true);
+            } else {
+                let f = Frame::copy_of(pa).ok_or(Fault::NoMemory)?;
+                if prot & X != 0 {
+                    arch::sync_code(f.pa());
+                }
+                *e = pte::user(f.into_raw(), prot, true);
+                drop(unsafe { Frame::from_raw(pa) });
+                if pa == *ZERO.get() {
+                    self.count();
+                }
+            }
+            arch::tlb_flush(self.pt.root, va, va + PAGE);
+            return Ok(());
+        }
+        let Some(back) = &area.back else {
+            if write {
+                *e = pte::user(Frame::zeroed().ok_or(Fault::NoMemory)?.into_raw(), prot, true);
+                arch::tlb_added();
+                self.count();
+            } else {
+                *e = pte::user(Frame::share(*ZERO.get()).into_raw(), prot, false);
+                arch::tlb_added();
+            }
+            return Ok(());
+        };
+        let inode = back.dentry.inode.clone();
+        let idx = area.page_index(start, va);
+        let page = inode.page(idx, shared && prot & W != 0).map_err(|e| if e == ENOMEM { Fault::NoMemory } else { Fault::PastEnd })?;
+        if write && !shared {
+            let f = Frame::copy_of(page.pa()).ok_or(Fault::NoMemory)?;
+            *e = pte::user(f.into_raw(), prot, true);
+            arch::tlb_added();
+            self.count();
+            return Ok(());
+        }
+        if prot & X != 0 {
+            arch::sync_code(page.pa());
+        }
+        *e = pte::user(page.into_raw(), prot, shared && prot & W != 0);
+        self.count();
+        // Neighbours of a file page usually follow: map those that are there.
+        if !shared {
+            let lo = start.max(va & !(AROUND * PAGE - 1));
+            let hi = end.min((va & !(AROUND * PAGE - 1)) + AROUND * PAGE);
+            let mut v = lo;
+            while v < hi {
+                let e = self.pt.entry(v).ok_or(Fault::NoMemory)?;
+                if !pte::present(*e) {
+                    let Some(p) = inode.cached_page(idx + (v as u64 / PAGE as u64) - (va as u64 / PAGE as u64)) else { break };
+                    if prot & X != 0 {
+                        arch::sync_code(p.pa());
+                    }
+                    *e = pte::user(p.into_raw(), prot, false);
+                    self.count();
+                }
+                v += PAGE;
+            }
+        }
+        arch::tlb_added();
+        Ok(())
+    }
+    pub fn mapped_bytes(&self) -> usize {
+        self.areas.iter().map(|(s, a)| a.end - s).sum()
+    }
+}
+
+pub struct MapRequest {
+    pub addr: usize,
+    pub len: usize,
+    pub prot: u8,
+    pub shared: bool,
+    pub fixed: bool,
+    pub no_replace: bool,
+    pub low: bool,
+    pub back: Option<Back>,
+    pub tag: Tag,
+}
+
+impl Space {
+    pub fn new() -> Res<Arc<Space>> {
+        let pt = PageTable::new().ok_or(ENOMEM)?;
+        let id = *NEXT.get();
+        *NEXT.get() += 1;
+        let s = Arc::new(Space {
+            id,
+            root: pt.root,
+            asid: Var::new(0),
+            inner: Mutex::new(Inner {
+                pt,
+                areas: BTreeMap::new(),
+                brk_start: 0,
+                brk: 0,
+                map_top: USER_TOP,
+                rss: 0,
+                peak: 0,
+                layout: Layout::default(),
+                auxv: Vec::new(),
+            }),
+        });
+        ALL.lock().insert(id, Arc::downgrade(&s));
+        Ok(s)
+    }
+    pub fn map(&self, r: MapRequest) -> Res<usize> {
+        let len = page_up(r.len);
+        if len == 0 {
+            return Err(EINVAL);
+        }
+        if len > USER_TOP {
+            return Err(ENOMEM);
+        }
+        let mut i = self.inner.lock();
+        let start = if r.fixed {
+            if r.addr % PAGE != 0 || r.addr > USER_TOP - len {
+                return Err(if r.addr % PAGE != 0 { EINVAL } else { ENOMEM });
+            }
+            if r.no_replace && i.overlaps(r.addr, r.addr + len) {
+                return Err(EEXIST);
+            }
+            i.unmap(r.addr, r.addr + len);
+            r.addr
+        } else {
+            let hint = page_up(r.addr);
+            if hint >= 0x10000 && hint <= USER_TOP - len && !i.overlaps(hint, hint + len) {
+                hint
+            } else {
+                let top = if r.low { 1 << 31 } else { i.map_top };
+                i.gap(len, top)?
+            }
+        };
+        i.insert(start, Area { end: start + len, prot: r.prot, shared: r.shared, no_fork: false, wipe: false, tag: r.tag, back: r.back });
+        Ok(start)
+    }
+    pub fn unmap(&self, addr: usize, len: usize) -> Res {
+        let len = page_up(len);
+        if addr % PAGE != 0 || len == 0 || len > USER_TOP || addr > USER_TOP - len {
+            return Err(EINVAL);
+        }
+        self.inner.lock().unmap(addr, addr + len);
+        Ok(0)
+    }
+    /// Runs `f` for the areas in a range, cut to its borders. ENOMEM if the
+    /// range has holes; the areas before the hole are changed all the same.
+    fn change(&self, addr: usize, len: usize, mut f: impl FnMut(&mut Inner, usize, usize) -> Res<()>) -> Res {
+        if addr % PAGE != 0 {
+            return Err(EINVAL);
+        }
+        let len = page_up(len);
+        if len == 0 {
+            return Ok(0);
+        }
+        if len > USER_TOP || addr > USER_TOP - len {
+            return Err(ENOMEM);
+        }
+        let end = addr + len;
+        let mut i = self.inner.lock();
+        i.split(addr);
+        i.split(end);
+        let parts: Vec<(usize, usize)> = i.areas.range(addr..end).map(|(s, a)| (*s, a.end)).collect();
+        let mut at = addr;
+        let mut hole = false;
+        for (s, e) in parts {
+            hole |= s != at;
+            f(&mut i, s, e)?;
+            at = e;
+        }
+        // Join what is equal again.
+        let starts: Vec<usize> = i.areas.range(addr..=end).map(|(s, _)| *s).collect();
+        for s in starts {
+            if let Some(a) = i.areas.remove(&s) {
+                i.insert(s, a);
+            }
+        }
+        if hole || at != end {
+            Err(ENOMEM)
+        } else {
+            Ok(0)
+        }
+    }
+    pub fn protect(&self, addr: usize, len: usize, prot: u8) -> Res {
+        self.change(addr, len, |i, s, e| {
+            let a = i.areas.get_mut(&s).unwrap();
+            if a.prot == prot {
+                return Ok(());
+            }
+            if a.shared && prot & W != 0 && a.back.as_ref().is_some_and(|b| b.dentry.read_only()) {
+                return Err(EACCES);
+            }
+            a.prot = prot;
+            let shared = a.shared;
+            let zero = *ZERO.get();
+            i.pt.each(s, e, |_, p| {
+                let pa = pte::addr(*p);
+                let w = prot & W != 0 && (shared || (pa != zero && refs(pa) == 1));
+                if prot & X != 0 {
+                    arch::sync_code(pa);
+                }
+                *p = pte::user(pa, prot, w);
+            });
+            arch::tlb_flush(i.pt.root, s, e);
+            Ok(())
+        })
+    }
+    pub fn discard(&self, addr: usize, len: usize) -> Res {
+        self.change(addr, len, |i, s, e| {
+            i.free_pages(s, e);
+            Ok(())
+        })
+    }
+    pub fn mark(&self, addr: usize, len: usize, f: impl Fn(&mut Area)) -> Res {
+        self.change(addr, len, |i, s, _| {
+            f(i.areas.get_mut(&s).unwrap());
+            Ok(())
+        })
+    }
+    /// Touches every page of the range.
+    pub fn populate(&self, addr: usize, len: usize, want: u8) -> Res {
+        let mut va = page_down(addr);
+        let end = addr.checked_add(len).ok_or(EINVAL)?;
+        let mut i = self.inner.lock();
+        while va < end {
+            let done = i.pt.find(va).is_some_and(|e| pte::present(*e) && (want != W || pte::writable(*e)));
+            if !done {
+                i.fault(va, want).map_err(|f| match f {
+                    Fault::NotMapped | Fault::NoMemory => ENOMEM,
+                    _ => EFAULT,
+                })?;
+            }
+            va += PAGE;
+        }
+        Ok(0)
+    }
+    pub fn remap(&self, old: usize, old_len: usize, new_len: usize, may_move: bool, fixed: Option<usize>) -> Res<usize> {
+        let (old_len, new_len) = (page_up(old_len), page_up(new_len));
+        if old % PAGE != 0 || new_len == 0 || new_len > USER_TOP || old > USER_TOP - old_len {
+            return Err(EINVAL);
+        }
+        let mut i = self.inner.lock();
+        let (s, a) = i.area_at(old).ok_or(EFAULT)?;
+        if a.end < old + old_len {
+            return Err(EFAULT);
+        }
+        let _ = s;
+        if fixed.is_none() {
+            if new_len <= old_len {
+                i.unmap(old + new_len, old + old_len);
+                return Ok(old);
+            }
+            let (os, oe) = (old + old_len, old + new_len);
+            if a.end == os && oe <= USER_TOP && !i.overlaps(os, oe) {
+                i.split(old);
+                let mut a = i.areas.remove(&old).unwrap();
+                a.end = oe;
+                i.insert(old, a);
+                return Ok(old);
+            }
+            if !may_move {
+                return Err(ENOMEM);
+            }
+        }
+        let new = match fixed {
+            Some(n) => {
+                if n % PAGE != 0 || n > USER_TOP - new_len || (n < old + old_len && old < n + new_len) {
+                    return Err(EINVAL);
+                }
+                i.unmap(n, n + new_len);
+                n
+            }
+            None => {
+                let top = i.map_top;
+                i.gap(new_len, top)?
+            }
+        };
+        i.split(old);
+        i.split(old + old_len);
+        let mut a = i.areas.get(&old).unwrap().clone();
+        let keep = old_len.min(new_len);
+        let mut moved = Vec::new();
+        i.pt.each(old, old + keep, |va, e| {
+            moved.push((va - old + new, *e));
+            *e = 0;
+        });
+        arch::tlb_flush(i.pt.root, old, old + keep);
+        for (va, e) in moved {
+            *i.pt.entry(va).ok_or(ENOMEM)? = e;
+        }
+        if old_len > 0 {
+            i.unmap(old, old + old_len);
+        }
+        a.end = new + new_len;
+        i.insert(new, a);
+        arch::tlb_added();
+        Ok(new)
+    }
+    pub fn set_brk(&self, to: usize) -> usize {
+        let mut i = self.inner.lock();
+        if to < i.brk_start || to > i.brk_start + (1 << 36) {
+            return i.brk;
+        }
+        let (old, new) = (page_up(i.brk), page_up(to));
+        if new > old {
+            if i.overlaps(old, new) {
+                return i.brk;
+            }
+            i.insert(old, Area { tag: Tag::Heap, ..Area::anon(new, R | W) });
+        } else if new < old {
+            i.unmap(new, old);
+        }
+        i.brk = to;
+        to
+    }
+    /// A copy for a new process. Private pages are shared until one side writes.
+    pub fn fork(&self) -> Res<Arc<Space>> {
+        let new = Space::new()?;
+        {
+            let mut n = new.inner.lock();
+            let i = self.inner.lock();
+            n.brk_start = i.brk_start;
+            n.brk = i.brk;
+            n.map_top = i.map_top;
+            n.layout = i.layout;
+            n.auxv = i.auxv.clone();
+            let zero = *ZERO.get();
+            for (s, a) in i.areas.iter() {
+                if a.no_fork {
+                    continue;
+                }
+                n.areas.insert(*s, a.clone());
+                if a.wipe {
+                    continue;
+                }
+                let mut failed = false;
+                let mut rss = 0;
+                i.pt.each(*s, a.end, |va, e| {
+                    let pa = pte::addr(*e);
+                    if !a.shared && pte::writable(*e) {
+                        *e = pte::user(pa, a.prot, false);
+                    }
+                    match n.pt.entry(va) {
+                        Some(t) => {
+                            *t = *e;
+                            Frame::share(pa).into_raw();
+                            if pa != zero {
+                                rss += 1;
+                            }
+                        }
+                        None => failed = true,
+                    }
+                });
+                n.rss += rss;
+                if failed {
+                    return Err(ENOMEM);
+                }
+            }
+            n.peak = n.rss;
+            arch::tlb_flush(i.pt.root, 0, USER_TOP);
+        }
+        Ok(new)
+    }
+    /// Reads another program's memory, for /proc.
+    pub fn peek(&self, mut va: usize, buf: &mut [u8]) -> usize {
+        let mut done = 0;
+        let mut i = self.inner.lock();
+        while done < buf.len() && va < USER_TOP {
+            let ok = i.pt.find(va).is_some_and(|e| pte::present(*e));
+            if !ok && i.fault(va, R).is_err() {
+                break;
+            }
+            let pa = pte::addr(*i.pt.find(va).unwrap()) + va % PAGE;
+            let n = (PAGE - va % PAGE).min(buf.len() - done);
+            unsafe { core::ptr::copy_nonoverlapping(arch::phys_to_virt(pa) as *const u8, buf[done..].as_mut_ptr(), n) };
+            done += n;
+            va += n;
+        }
+        done
+    }
+}
+impl Drop for Space {
+    fn drop(&mut self) {
+        ALL.lock().remove(&self.id);
+        let mut i = self.inner.lock();
+        let areas = core::mem::take(&mut i.areas);
+        for (s, a) in areas.iter() {
+            i.free_pages(*s, a.end);
+        }
+        drop(i);
+        drop(areas);
+    }
+}
+/// A file became shorter: pages past its new end leave every address space.
+pub fn file_cut(dentry_inode: &Arc<dyn crate::fs::Inode>, first_gone: u64) {
+    let all: Vec<Arc<Space>> = ALL.lock().values().filter_map(|w| w.upgrade()).collect();
+    for s in all {
+        let mut i = s.inner.lock();
+        let hits: Vec<(usize, usize)> = i
+            .areas
+            .iter()
+            .filter(|(_, a)| a.back.as_ref().is_some_and(|b| crate::fs::same_inode(&b.dentry.inode, dentry_inode)))
+            .filter_map(|(s, a)| {
+                let first = a.page_index(*s, *s);
+                let from = s + first_gone.saturating_sub(first) as usize * PAGE;
+                (from < a.end).then_some((from, a.end))
+            })
+            .collect();
+        for (s, e) in hits {
+            i.free_pages(s, e);
+        }
+    }
+}

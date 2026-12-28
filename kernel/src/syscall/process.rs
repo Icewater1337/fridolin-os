@@ -1,0 +1,506 @@
+//! Calls about processes, users and the system.
+use super::*;
+use crate::fs;
+use crate::proc::{self, Clone, Process, Who, ALL_CAPS};
+use crate::signal;
+use alloc::vec::Vec;
+
+fn strings(at: usize) -> Res<Vec<Vec<u8>>> {
+    let mut v = Vec::new();
+    if at == 0 {
+        return Ok(v);
+    }
+    let mut size = 0;
+    loop {
+        let p: usize = user::get(at + v.len() * 8)?;
+        if p == 0 {
+            return Ok(v);
+        }
+        let s = user::string(p, 128 << 10).map_err(|e| if e == ENAMETOOLONG { E2BIG } else { e })?;
+        size += s.len() + 9;
+        if size > 6 << 20 {
+            return Err(E2BIG);
+        }
+        v.push(s);
+    }
+}
+pub fn execve(f: &mut TrapFrame, dir: i32, path: usize, argv: usize, envp: usize, flags: u32) -> Res<()> {
+    let name = user::path(path)?;
+    let t = sched::current();
+    let place = t.place();
+    let d = if name.is_empty() && flags & 0x1000 != 0 {
+        file(dir as usize)?.dentry.clone()
+    } else {
+        let start = if dir == AT_FDCWD || name.first() == Some(&b'/') { place.cwd.clone() } else { file(dir as usize)?.dentry.clone() };
+        fs::follow(&place, start, &name, flags & 0x100 == 0)?.get()?
+    };
+    let shown = if name.is_empty() { format!("/dev/fd/{}", dir).into_bytes() } else { name };
+    crate::exec::exec(f, d, shown, strings(argv)?, strings(envp)?).map(|_| ())
+}
+pub fn clone(f: &TrapFrame, n: Nr, a: [usize; 6]) -> Res {
+    let c = match n {
+        Nr::fork => Clone { signal: signal::SIGCHLD, ..Default::default() },
+        Nr::vfork => Clone { flags: proc::CLONE_VM | proc::CLONE_VFORK, signal: signal::SIGCHLD, ..Default::default() },
+        Nr::clone => {
+            let fl = a[0] as u32 as u64;
+            // The order of the last two arguments differs between processors.
+            let (tls, ctid) = if cfg!(target_arch = "x86_64") { (a[4], a[3]) } else { (a[3], a[4]) };
+            Clone { flags: fl & !0xff, signal: (fl & 0xff) as i32, stack: a[1], parent_tid: a[2], child_tid: ctid, tls, pidfd: a[2] }
+        }
+        _ => {
+            if a[1] < 64 {
+                return Err(EINVAL);
+            }
+            let [flags, pidfd, ctid, ptid, sig, stack, size, tls] = user::get::<[u64; 8]>(a[0])?;
+            if a[1] >= 80 && user::get::<u64>(a[0] + 72)? != 0 {
+                return Err(EINVAL); // choosing the process number
+            }
+            if sig > 64 || (stack == 0) != (size == 0) {
+                return Err(EINVAL);
+            }
+            Clone {
+                flags,
+                signal: sig as i32,
+                stack: (stack + size) as usize,
+                parent_tid: ptid as usize,
+                child_tid: ctid as usize,
+                tls: tls as usize,
+                pidfd: pidfd as usize,
+            }
+        }
+    };
+    proc::clone(f, c)
+}
+fn usage(cpu: u64, peak: usize) -> [i64; 18] {
+    let mut r = [0; 18];
+    // Our clock does not tell the two kinds of time apart; most is the program's.
+    r[0] = (cpu / 1_000_000_000) as i64;
+    r[1] = (cpu % 1_000_000_000 / 1000) as i64;
+    r[4] = peak as i64 * 4;
+    r
+}
+pub fn wait4(pid: i32, status: usize, options: u32, ru: usize) -> Res {
+    if options & !0xe000_000b != 0 {
+        return Err(EINVAL);
+    }
+    let who = match pid {
+        -1 => Who::Any,
+        0 => Who::Group(sched::current().proc.pgid.get()),
+        p if p < 0 => Who::Group(-p),
+        p => Who::Pid(p),
+    };
+    let Some(n) = proc::wait_child(who, options & 11 | proc::WEXITED)? else { return Ok(0) };
+    if status != 0 {
+        user::put(status, n.status)?;
+    }
+    if ru != 0 {
+        user::put(ru, usage(n.cpu, n.peak))?;
+    }
+    Ok(n.pid as usize)
+}
+pub fn waitid(kind: i32, id: i32, info: usize, options: u32, ru: usize) -> Res {
+    if options & (proc::WEXITED | proc::WUNTRACED | proc::WCONTINUED) == 0 {
+        return Err(EINVAL);
+    }
+    let who = match kind {
+        0 => Who::Any,
+        1 => Who::Pid(id),
+        2 => Who::Group(if id == 0 { sched::current().proc.pgid.get() } else { id }),
+        3 => {
+            let f = file(id as usize)?;
+            let p = fs::events::pidfd_process(&f)?;
+            if f.nonblock() && p.status.get().is_none() {
+                return Err(EAGAIN);
+            }
+            Who::Pid(p.pid)
+        }
+        _ => return Err(EINVAL),
+    };
+    let n = proc::wait_child(who, options)?;
+    if info != 0 {
+        let mut b = [0u8; 128];
+        if let Some(n) = &n {
+            let (code, st) = match n.status {
+                0xffff => (6, 18),
+                s if s & 0xff == 0x7f => (5, s >> 8),
+                s if s & 0x7f == 0 => (1, s >> 8 & 0xff),
+                s => (2, s & 0x7f),
+            };
+            for (o, v) in [(0, 17), (8, code), (16, n.pid), (24, st)] {
+                b[o..o + 4].copy_from_slice(&i32::to_le_bytes(v));
+            }
+        }
+        user::write(info, &b)?;
+    }
+    if let (Some(n), true) = (&n, ru != 0) {
+        user::put(ru, usage(n.cpu, n.peak))?;
+    }
+    Ok(0)
+}
+pub fn futex(a: [usize; 6]) -> Res {
+    use crate::futex as fx;
+    let [addr, op, val, timeout, addr2, val3] = a;
+    let private = op & 128 != 0;
+    let clock = if op & 256 != 0 { 0 } else { 1 };
+    match op & 127 {
+        0 => fx::wait(addr, private, val as u32, u32::MAX, time::opt_deadline(timeout)?),
+        9 => {
+            let d = if timeout != 0 { Some(time::to_mono(clock, time::get_spec(timeout)?)) } else { None };
+            fx::wait(addr, private, val as u32, val3 as u32, d)
+        }
+        1 => fx::wake(addr, private, val as u32 as usize, u32::MAX),
+        10 => fx::wake(addr, private, val as u32 as usize, val3 as u32),
+        3 => fx::requeue(addr, addr2, private, val as u32 as usize, timeout as u32 as usize, None),
+        4 => fx::requeue(addr, addr2, private, val as u32 as usize, timeout as u32 as usize, Some(val3 as u32)),
+        5 => fx::wake_op(addr, addr2, private, val as u32 as usize, timeout as u32 as usize, val3 as u32),
+        _ => Err(ENOSYS),
+    }
+}
+pub fn rseq(at: usize, len: u32, flags: u32, _sig: u32) -> Res {
+    let t = sched::current();
+    if flags & 1 != 0 {
+        if t.rseq.get() != at {
+            return Err(EINVAL);
+        }
+        t.rseq.set(0);
+        return Ok(0);
+    }
+    if t.rseq.get() != 0 {
+        return Err(if t.rseq.get() == at { EBUSY } else { EINVAL });
+    }
+    if at % 32 != 0 || len < 32 || flags != 0 {
+        return Err(EINVAL);
+    }
+    user::put(at, [0u32, 0u32])?;
+    if len >= 28 {
+        user::put(at + 20, [0u32, 0u32])?;
+    }
+    t.rseq.set(at);
+    Ok(0)
+}
+pub fn other(pid: i32) -> Res<Arc<Process>> {
+    if pid == 0 {
+        return Ok(sched::current().proc.clone());
+    }
+    proc::process(pid).ok_or(ESRCH)
+}
+pub fn setpgid(pid: i32, pgid: i32) -> Res {
+    let me = &sched::current().proc;
+    let p = other(pid)?;
+    let pgid = if pgid == 0 { p.pid } else { pgid };
+    if pgid < 0 {
+        return Err(EINVAL);
+    }
+    if !Arc::ptr_eq(&p, me) {
+        if p.parent_pid() != me.pid {
+            return Err(ESRCH);
+        }
+        if p.did_exec.get() {
+            return Err(EACCES);
+        }
+    }
+    if p.sid.get() == p.pid || p.sid.get() != me.sid.get() {
+        return Err(EPERM);
+    }
+    if pgid != p.pid && !proc::all().iter().any(|q| q.pgid.get() == pgid && q.sid.get() == p.sid.get()) {
+        return Err(EPERM);
+    }
+    p.pgid.set(pgid);
+    Ok(0)
+}
+pub fn setsid() -> Res {
+    let p = &sched::current().proc;
+    if proc::all().iter().any(|q| q.pgid.get() == p.pid) {
+        return Err(EPERM);
+    }
+    p.sid.set(p.pid);
+    p.pgid.set(p.pid);
+    let old = p.tty.lock().take();
+    drop(old);
+    Ok(p.pid as usize)
+}
+pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
+    let old = proc::cred();
+    let mut c = (*old).clone();
+    let root = c.euid == 0;
+    let v = [a[0] as u32, a[1] as u32, a[2] as u32];
+    let user = matches!(n, Nr::setuid | Nr::setreuid | Nr::setresuid | Nr::setfsuid);
+    let mut ids = if user { [c.uid, c.euid, c.suid, c.fsuid] } else { [c.gid, c.egid, c.sgid, c.fsgid] };
+    let had = ids;
+    let ok = |x: u32| root || x == u32::MAX || had[..3].contains(&x);
+    match n {
+        Nr::setuid | Nr::setgid => {
+            if !ok(v[0]) {
+                return Err(EPERM);
+            }
+            ids = if root { [v[0]; 4] } else { [had[0], v[0], had[2], v[0]] };
+        }
+        Nr::setreuid | Nr::setregid => {
+            if !ok(v[0]) || !ok(v[1]) {
+                return Err(EPERM);
+            }
+            if v[0] != u32::MAX {
+                ids[0] = v[0];
+            }
+            if v[1] != u32::MAX {
+                ids[1] = v[1];
+            }
+            if v[0] != u32::MAX || v[1] != u32::MAX && v[1] != had[0] {
+                ids[2] = ids[1];
+            }
+            ids[3] = ids[1];
+        }
+        Nr::setresuid | Nr::setresgid => {
+            if !v.iter().all(|x| ok(*x)) {
+                return Err(EPERM);
+            }
+            for i in 0..3 {
+                if v[i] != u32::MAX {
+                    ids[i] = v[i];
+                }
+            }
+            ids[3] = ids[1];
+        }
+        _ => {
+            if ok(v[0]) && v[0] != u32::MAX {
+                ids[3] = v[0];
+            }
+        }
+    }
+    if user {
+        [c.uid, c.euid, c.suid, c.fsuid] = ids;
+        if ids[..3].iter().all(|i| *i != 0) {
+            c.caps = 0;
+        }
+    } else {
+        [c.gid, c.egid, c.sgid, c.fsgid] = ids;
+    }
+    *sched::current().cred.lock() = Arc::new(c);
+    Ok(if matches!(n, Nr::setfsuid | Nr::setfsgid) { had[3] as usize } else { 0 })
+}
+pub fn get_ids(n: Nr, a: [usize; 6]) -> Res {
+    let c = proc::cred();
+    let v = if n == Nr::getresuid { [c.uid, c.euid, c.suid] } else { [c.gid, c.egid, c.sgid] };
+    for i in 0..3 {
+        user::put(a[i], v[i])?;
+    }
+    Ok(0)
+}
+pub fn getgroups(n: usize, at: usize) -> Res {
+    let c = proc::cred();
+    if n > 0 {
+        if n < c.groups.len() {
+            return Err(EINVAL);
+        }
+        for (i, g) in c.groups.iter().enumerate() {
+            user::put(at + i * 4, *g)?;
+        }
+    }
+    Ok(c.groups.len())
+}
+pub fn setgroups(n: usize, at: usize) -> Res {
+    let mut c = (*proc::cred()).clone();
+    if c.euid != 0 {
+        return Err(EPERM);
+    }
+    if n > 65536 {
+        return Err(EINVAL);
+    }
+    c.groups = (0..n).map(|i| user::get(at + i * 4)).collect::<Res<Vec<u32>>>()?;
+    *sched::current().cred.lock() = Arc::new(c);
+    Ok(0)
+}
+pub fn capget(head: usize, data: usize) -> Res {
+    let v: u32 = user::get(head)?;
+    if v != 0x2008_0522 && v != 0x2007_1026 {
+        user::put(head, 0x2008_0522u32)?;
+        return if data == 0 { Ok(0) } else { Err(EINVAL) };
+    }
+    let caps = proc::cred().caps;
+    if data != 0 {
+        let (l, h) = (caps as u32, (caps >> 32) as u32);
+        user::put(data, [l, l, 0, h, h, 0])?;
+    }
+    Ok(0)
+}
+pub fn capset(_head: usize, data: usize) -> Res {
+    let v = user::get::<[u32; 6]>(data)?;
+    let want = v[0] as u64 | (v[3] as u64) << 32;
+    let mut c = (*proc::cred()).clone();
+    if want & !c.caps & ALL_CAPS != 0 {
+        return Err(EPERM);
+    }
+    c.caps = want & ALL_CAPS;
+    *sched::current().cred.lock() = Arc::new(c);
+    Ok(0)
+}
+pub fn rlimit(pid: i32, which: usize, new: usize, old: usize) -> Res {
+    if which >= 16 {
+        return Err(EINVAL);
+    }
+    let p = other(pid)?;
+    let was = p.limits.lock()[which];
+    let set = if new != 0 { Some(user::get::<[u64; 2]>(new)?) } else { None };
+    if old != 0 {
+        user::put(old, [was.0, was.1])?;
+    }
+    if let Some([soft, hard]) = set {
+        if soft > hard {
+            return Err(EINVAL);
+        }
+        if hard > was.1 && proc::cred().euid != 0 || which == proc::RLIMIT_NOFILE && hard > 1 << 20 {
+            return Err(EPERM);
+        }
+        p.limits.lock()[which] = (soft, hard);
+    }
+    Ok(0)
+}
+pub fn getrusage(who: i32, out: usize) -> Res {
+    let t = sched::current();
+    let peak = t.space().map_or(0, |s| s.inner.lock().peak);
+    let r = match who {
+        0 => usage(t.proc.cpu_ns(), peak),
+        1 => usage(t.cpu_ns(), peak),
+        -1 => usage(t.proc.used_children.get(), 0),
+        _ => return Err(EINVAL),
+    };
+    user::put(out, r)?;
+    Ok(0)
+}
+pub fn times(out: usize) -> Res {
+    let p = &sched::current().proc;
+    if out != 0 {
+        user::put(out, [(p.cpu_ns() / 10_000_000) as i64, 0, (p.used_children.get() / 10_000_000) as i64, 0])?;
+    }
+    Ok((time::now() / 10_000_000) as usize)
+}
+pub fn prctl(a: [usize; 6]) -> Res {
+    let t = sched::current();
+    match a[0] {
+        1 => t.death_signal.set(a[1] as i32),
+        2 => user::put(a[1], t.death_signal.get())?,
+        3 => return Ok(t.proc.dumpable.get() as usize),
+        4 => t.proc.dumpable.set(a[1] as i32),
+        7 => return Ok(0),
+        8 => {}
+        15 => {
+            let mut b = [0u8; 16];
+            for (i, c) in b[..15].iter_mut().enumerate() {
+                *c = user::get(a[1] + i)?;
+                if *c == 0 {
+                    break;
+                }
+            }
+            t.name.set(proc::Short::new(&b[..b.iter().position(|c| *c == 0).unwrap_or(15)]));
+        }
+        16 => user::write(a[1], &t.name.get().raw())?,
+        21 => return Ok(0), // no filter on system calls
+        22 => return Err(EINVAL),
+        23 => return if a[1] <= 40 { Ok((proc::cred().bounding >> a[1] & 1) as usize) } else { Err(EINVAL) },
+        24 => {
+            let mut c = (*proc::cred()).clone();
+            if a[1] > 40 {
+                return Err(EINVAL);
+            }
+            c.bounding &= !(1 << a[1]);
+            *t.cred.lock() = Arc::new(c);
+        }
+        27 => return Ok(0),
+        28 | 29 | 30 | 33 | 34 => {}
+        36 => t.proc.reaper.set(a[1] != 0),
+        37 => user::put(a[1], t.proc.reaper.get() as i32)?,
+        38 => t.no_new_privs.set(true),
+        39 => return Ok(t.no_new_privs.get() as usize),
+        41 | 42 => return Ok(0),
+        47 => return if a[1] == 4 { Ok(0) } else if a[1] == 1 { Ok(0) } else { Err(EPERM) },
+        0x53564d41 => {} // names for areas of memory
+        _ => return Err(EINVAL),
+    }
+    Ok(0)
+}
+#[cfg(target_arch = "x86_64")]
+pub fn arch_prctl(code: usize, addr: usize) -> Res {
+    let l = &sched::current().tls;
+    match code {
+        0x1001 | 0x1002 => {
+            if addr >= arch::USER_TOP {
+                return Err(EPERM);
+            }
+            if code == 0x1001 { &l.gs } else { &l.fs }.set(addr as u64);
+            l.load();
+        }
+        0x1003 => user::put(addr, l.fs.get())?,
+        0x1004 => user::put(addr, l.gs.get())?,
+        _ => return Err(EINVAL),
+    }
+    Ok(0)
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn arch_prctl(_: usize, _: usize) -> Res {
+    Err(ENOSYS)
+}
+pub fn pidfd_open(pid: i32, flags: u32) -> Res {
+    if pid <= 0 || flags & !(O_NONBLOCK | O_EXCL) != 0 {
+        return Err(EINVAL);
+    }
+    let p = proc::process(pid).ok_or(ESRCH)?;
+    new_fd(fs::events::pidfd(p, flags & O_NONBLOCK), O_CLOEXEC)
+}
+pub fn unshare(flags: u64) -> Res {
+    let t = sched::current();
+    if flags & proc::CLONE_FILES != 0 {
+        let own = t.files().lock().clone();
+        let old = t.files.lock().replace(Arc::new(Mutex::new(own)));
+        drop(old);
+    }
+    if flags & proc::CLONE_FS != 0 {
+        let p = t.place();
+        *t.place.lock() = Arc::new(Mutex::new(p));
+    }
+    Ok(0)
+}
+pub fn sleep(clock: i32, flags: u32, req: usize, rem: usize) -> Res {
+    let ns = time::get_spec(req)?;
+    if !matches!(clock, 0 | 1 | 2 | 7 | 8 | 9 | 11) {
+        return Err(EINVAL);
+    }
+    let until = if flags & 1 != 0 { time::to_mono(clock, ns) } else { time::deadline(ns) };
+    match crate::wait::until(|_| {}, Some(until), || None::<()>) {
+        Err(ETIMEDOUT) => Ok(0),
+        Err(e) => {
+            if flags & 1 == 0 && rem != 0 {
+                user::put(rem, time::to_spec(until.saturating_sub(time::now())))?;
+            }
+            Err(if e == ERESTART { ERESTARTNOHAND } else { e })
+        }
+        Ok(_) => Ok(0),
+    }
+}
+pub fn uname(out: usize) -> Res {
+    let mut b = [0u8; 390];
+    let host = {
+        let mut h = HOSTNAME.lock();
+        if h.is_empty() {
+            *h = String::from("fridolin");
+        }
+        h.clone()
+    };
+    let machine = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+    for (i, s) in ["Linux", &host, RELEASE, "#1 fridolin-os", machine, "(none)"].iter().enumerate() {
+        let n = s.len().min(64);
+        b[i * 65..i * 65 + n].copy_from_slice(&s.as_bytes()[..n]);
+    }
+    user::write(out, &b)?;
+    Ok(0)
+}
+pub fn sysinfo(out: usize) -> Res {
+    let (total, free) = (crate::mm::frame::total_pages() as u64 * 4096, crate::mm::frame::free_pages() as u64 * 4096);
+    let mut v = [0u64; 14];
+    v[0] = time::now() / 1_000_000_000;
+    v[4] = total;
+    v[5] = free;
+    v[10] = proc::all().len() as u64 & 0xffff;
+    v[13] = 1;
+    user::put(out, v)?;
+    Ok(0)
+}

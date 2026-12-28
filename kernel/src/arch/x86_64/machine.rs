@@ -1,0 +1,245 @@
+//! The devices every PC has: serial port, clocks, interrupt controller.
+use super::*;
+use crate::sync::Mutex;
+
+pub const TIMER_VECTOR: usize = 0x40;
+pub const SERIAL_VECTOR: usize = 0x41;
+const COM1: u16 = 0x3f8;
+const LAPIC: usize = 0xfee0_0000;
+const IOAPIC: usize = 0xfec0_0000;
+
+unsafe fn outb(p: u16, v: u8) {
+    asm!("out dx, al", in("dx") p, in("al") v, options(nomem, nostack));
+}
+unsafe fn outw(p: u16, v: u16) {
+    asm!("out dx, ax", in("dx") p, in("ax") v, options(nomem, nostack));
+}
+unsafe fn inb(p: u16) -> u8 {
+    let v: u8;
+    asm!("in al, dx", in("dx") p, out("al") v, options(nomem, nostack));
+    v
+}
+
+pub fn serial_init() {
+    unsafe {
+        outb(COM1 + 1, 0);
+        outb(COM1 + 3, 0x80);
+        outb(COM1, 1);
+        outb(COM1 + 1, 0);
+        outb(COM1 + 3, 3);
+        outb(COM1 + 2, 0xc7);
+        outb(COM1 + 4, 0x0b);
+        outb(COM1 + 1, 1); // interrupt on input
+    }
+}
+pub fn console_put(b: u8) {
+    unsafe {
+        for _ in 0..1_000_000 {
+            if inb(COM1 + 5) & 0x20 != 0 {
+                break;
+            }
+        }
+        outb(COM1, b);
+    }
+}
+pub fn serial_interrupt() {
+    unsafe {
+        while inb(COM1 + 5) & 1 != 0 {
+            crate::tty::console_input(inb(COM1));
+        }
+    }
+}
+
+fn lapic(reg: usize) -> *mut u32 {
+    phys_to_virt(LAPIC + reg) as *mut u32
+}
+pub fn eoi() {
+    unsafe { lapic(0xb0).write_volatile(0) };
+}
+static TSC_BASE: Var<u64> = Var::new(0);
+static TSC_MULT: Var<u64> = Var::new(0); // nanoseconds per tick, 32 fraction bits
+static LAPIC_MULT: Var<u64> = Var::new(0); // ticks per nanosecond, 32 fraction bits
+pub static TSC_HZ: Var<u64> = Var::new(0);
+
+fn tsc() -> u64 {
+    unsafe {
+        let (a, d): (u32, u32);
+        asm!("lfence", "rdtsc", out("eax") a, out("edx") d, options(nomem, nostack));
+        (d as u64) << 32 | a as u64
+    }
+}
+pub fn now() -> u64 {
+    ((tsc().wrapping_sub(TSC_BASE.get())) as u128 * TSC_MULT.get() as u128 >> 32) as u64
+}
+/// Measures the two fast clocks against the old timer chip, whose speed is
+/// fixed at 1193182 Hz.
+pub fn clocks_init() {
+    unsafe {
+        wrmsr(0x1b, 0xfee0_0900);
+        lapic(0xf0).write_volatile(0x1ff);
+        lapic(0x80).write_volatile(0);
+        lapic(0x3e0).write_volatile(0xb); // count undivided
+        lapic(0x320).write_volatile(1 << 16);
+        let mut best = (u64::MAX, 0u64);
+        const COUNT: u32 = 11932; // 10 ms
+        for _ in 0..3 {
+            outb(0x61, inb(0x61) & 0xfc | 1);
+            outb(0x43, 0xb0);
+            outb(0x42, COUNT as u8);
+            lapic(0x380).write_volatile(u32::MAX);
+            outb(0x42, (COUNT >> 8) as u8);
+            let (t0, l0) = (tsc(), lapic(0x390).read_volatile());
+            while inb(0x61) & 0x20 == 0 {}
+            let (t1, l1) = (tsc(), lapic(0x390).read_volatile());
+            if t1 - t0 < best.0 {
+                best = (t1 - t0, (l0 - l1) as u64);
+            }
+        }
+        let ns = COUNT as u128 * 1_000_000_000 / 1_193_182;
+        TSC_HZ.set((best.0 as u128 * 1_000_000_000 / ns) as u64);
+        TSC_MULT.set(((ns << 32) / best.0 as u128) as u64);
+        LAPIC_MULT.set((((best.1 as u128) << 32) / ns) as u64);
+        TSC_BASE.set(tsc());
+        lapic(0x380).write_volatile(0);
+        lapic(0x320).write_volatile(TIMER_VECTOR as u32); // once per setting
+        // Both old interrupt controllers off, serial port through the new one.
+        outb(0x21, 0xff);
+        outb(0xa1, 0xff);
+        let io = phys_to_virt(IOAPIC) as *mut u32;
+        let set = |reg: u32, v: u32| {
+            io.write_volatile(reg);
+            io.add(4).write_volatile(v);
+        };
+        set(0x10 + 2 * 4 + 1, 0);
+        set(0x10 + 2 * 4, SERIAL_VECTOR as u32);
+    }
+}
+pub fn set_timer(at: u64) {
+    let delta = at.saturating_sub(now()).clamp(1000, 1_000_000_000);
+    let ticks = (delta as u128 * LAPIC_MULT.get() as u128 >> 32).clamp(1, u32::MAX as u128) as u32;
+    unsafe { lapic(0x380).write_volatile(ticks) };
+}
+pub fn idle() {
+    unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
+}
+pub fn irq_off() {
+    unsafe { asm!("cli", options(nostack)) };
+}
+/// Seconds since 1970 from the battery clock.
+pub fn wall_clock() -> i64 {
+    unsafe {
+        let get = |r: u8| {
+            outb(0x70, r);
+            inb(0x71)
+        };
+        let read = || {
+            while get(0xa) & 0x80 != 0 {}
+            [get(0), get(2), get(4), get(7), get(8), get(9)]
+        };
+        let mut v = read();
+        loop {
+            let w = read();
+            if v == w {
+                break;
+            }
+            v = w;
+        }
+        let bcd = get(0xb) & 4 == 0;
+        let n = |x: u8| if bcd { (x >> 4) as i64 * 10 + (x & 15) as i64 } else { x as i64 };
+        let (s, m, h, d, mo, y) = (n(v[0]), n(v[1]), n(v[2] & 0x7f), n(v[3]), n(v[4]), 2000 + n(v[5]));
+        crate::arch::days(y, mo, d) * 86400 + h * 3600 + m * 60 + s
+    }
+}
+/// Days from 1970 to a date.
+pub fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+/// Ends the virtual machine. A test sees the code as QEMU's exit status.
+pub fn power_off(code: u8) -> ! {
+    println!("power off ({})", code);
+    unsafe {
+        if code != 0 {
+            outb(0xf4, code);
+        }
+        outw(0x604, 0x2000); // ACPI, QEMU's q35 and pc machines
+        outw(0xb004, 0x2000);
+        loop {
+            asm!("cli", "hlt");
+        }
+    }
+}
+pub fn restart() -> ! {
+    unsafe {
+        outb(0xcf9, 6);
+        loop {
+            asm!("cli", "hlt");
+        }
+    }
+}
+static MIX: Mutex<u64> = Mutex::new(0x9e37_79b9_7f4a_7c15);
+/// Random bits: the processor's generator, stirred with the clock.
+pub fn random() -> u64 {
+    let mut v = tsc();
+    if cpuid_has_rdrand() {
+        let mut r: u64;
+        let mut ok: u8;
+        for _ in 0..32 {
+            unsafe { asm!("rdrand {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack)) };
+            if ok != 0 {
+                v ^= r;
+                break;
+            }
+        }
+    }
+    let mut m = MIX.lock();
+    *m = (*m ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    *m ^= *m >> 32;
+    *m ^ v
+}
+fn cpuid_has_rdrand() -> bool {
+    static HAS: Var<u8> = Var::new(0);
+    if HAS.get() == 0 {
+        HAS.set(1 + (cpuid(1, 0)[2] >> 30 & 1) as u8);
+    }
+    HAS.get() == 2
+}
+pub fn cpuinfo() -> alloc::string::String {
+    let mut name = alloc::vec::Vec::new();
+    for l in 0x8000_0002..=0x8000_0004u32 {
+        for r in cpuid(l, 0) {
+            name.extend_from_slice(&r.to_le_bytes());
+        }
+    }
+    let v = cpuid(0, 0);
+    let vendor: alloc::vec::Vec<u8> = [v[1], v[3], v[2]].iter().flat_map(|r| r.to_le_bytes()).collect();
+    let a = cpuid(1, 0);
+    let b = cpuid(7, 0);
+    let mut flags = alloc::string::String::new();
+    let sets: [(u32, &[(u32, &str)]); 5] = [
+        (a[3], &[(0, "fpu"), (4, "tsc"), (8, "cx8"), (15, "cmov"), (19, "clflush"), (23, "mmx"), (24, "fxsr"), (25, "sse"), (26, "sse2")]),
+        (a[2], &[(0, "pni"), (1, "pclmulqdq"), (9, "ssse3"), (12, "fma"), (13, "cx16"), (19, "sse4_1"), (20, "sse4_2"), (22, "movbe"), (23, "popcnt"), (25, "aes"), (26, "xsave"), (28, "avx"), (29, "f16c"), (30, "rdrand"), (31, "hypervisor")]),
+        (b[1], &[(3, "bmi1"), (5, "avx2"), (8, "bmi2"), (9, "erms"), (16, "avx512f"), (17, "avx512dq"), (18, "rdseed"), (19, "adx"), (29, "sha_ni"), (30, "avx512bw"), (31, "avx512vl")]),
+        (b[2], &[(1, "avx512vbmi"), (8, "gfni"), (9, "vaes"), (10, "vpclmulqdq"), (11, "avx512_vnni")]),
+        (cpuid(0x8000_0001, 0)[2], &[(0, "lahf_lm"), (5, "abm")]),
+    ];
+    for (r, l) in sets {
+        for (bit, n) in l {
+            if r >> bit & 1 != 0 {
+                flags.push_str(n);
+                flags.push(' ');
+            }
+        }
+    }
+    let fam = (a[0] >> 8 & 15) + if a[0] >> 8 & 15 == 15 { a[0] >> 20 & 255 } else { 0 };
+    let model = (a[0] >> 4 & 15) | (a[0] >> 12 & 0xf0);
+    let text = |b: &[u8]| alloc::string::String::from_utf8_lossy(b).trim_matches(|c| c == '\0' || c == ' ').into();
+    let (vendor, name): (alloc::string::String, alloc::string::String) = (text(&vendor), text(&name));
+    format!(
+        "processor\t: 0\nvendor_id\t: {}\ncpu family\t: {}\nmodel\t\t: {}\nmodel name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {}.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nbogomips\t: 4000.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n\n",
+        vendor, fam, model, name, a[0] & 15, TSC_HZ.get() / 1_000_000, v[0], flags.trim_end()
+    )
+}

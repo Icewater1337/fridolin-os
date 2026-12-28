@@ -1,0 +1,24 @@
+[package]
+name = "kernel"
+version = "0.0.1"
+edition = "2021"
+
+# No dependencies: the kernel contains no outside code beyond Rust's own
+# core and alloc libraries.
+[dependencies]
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = 3
+debug = 1
+panic = "abort"
+overflow-checks = true
+codegen-units = 8
+
+[profile.dev]
+panic = "abort"

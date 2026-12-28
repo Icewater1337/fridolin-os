@@ -1,0 +1,302 @@
+//! Open files and the table of file numbers.
+use super::*;
+use crate::wait::WaitQueue;
+use alloc::sync::Weak;
+
+pub const O_ACCMODE: u32 = 3;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_NOCTTY: u32 = 0o400;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_PATH: u32 = 0o10000000;
+pub const O_TMPFILE: u32 = 0o20000000;
+
+pub const POLLIN: u32 = 1;
+pub const POLLPRI: u32 = 2;
+pub const POLLOUT: u32 = 4;
+pub const POLLERR: u32 = 8;
+pub const POLLHUP: u32 = 0x10;
+pub const POLLNVAL: u32 = 0x20;
+pub const POLLRDNORM: u32 = 0x40;
+pub const POLLWRNORM: u32 = 0x100;
+pub const POLLRDHUP: u32 = 0x2000;
+
+/// How an open file behaves. The offset only matters for files with a position.
+pub trait Ops: Send + Sync {
+    fn read(&self, _f: &File, _buf: &mut Buf, _off: u64) -> Res {
+        Err(EINVAL)
+    }
+    fn write(&self, _f: &File, _buf: &mut Buf, _off: u64) -> Res {
+        Err(EINVAL)
+    }
+    fn seekable(&self) -> bool {
+        false
+    }
+    fn poll(&self, _f: &File) -> u32 {
+        POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM
+    }
+    /// The queues that are woken when `poll` may have changed.
+    fn queues(&self, _f: &File, _add: &mut dyn FnMut(&WaitQueue)) {}
+    fn ioctl(&self, _f: &File, _cmd: u32, _arg: usize) -> Res {
+        Err(ENOTTY)
+    }
+    /// The last reference is gone.
+    fn close(&self, _f: &File) {}
+    /// What a memory map of this file shows: a file, or fresh memory (None).
+    fn map(&self, _f: &File) -> Res<Option<Arc<Dentry>>> {
+        Err(ENODEV)
+    }
+    fn any(&self) -> &dyn core::any::Any;
+    fn socket(&self) -> Option<&dyn crate::net::Socket> {
+        None
+    }
+    fn tty(&self) -> Option<Arc<crate::tty::Tty>> {
+        None
+    }
+    fn pollable(&self) -> bool {
+        true
+    }
+}
+
+pub struct File {
+    pub ops: Arc<dyn Ops>,
+    pub flags: Var<u32>,
+    pub pos: Var<u64>,
+    pub dentry: Arc<Dentry>,
+    pub listing: Mutex<Option<Vec<Entry>>>,
+    pub id: u64,
+    pub owner: Var<i32>,
+    pub watchers: Mutex<Vec<Weak<epoll::Epoll>>>,
+}
+static NEXT_ID: Global<u64> = Global::new(0);
+
+impl File {
+    pub fn new(ops: Arc<dyn Ops>, dentry: Arc<Dentry>, flags: u32) -> Arc<File> {
+        *NEXT_ID.get() += 1;
+        Arc::new(File {
+            ops,
+            flags: Var::new(flags & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)),
+            pos: Var::new(0),
+            dentry,
+            listing: Mutex::new(None),
+            id: *NEXT_ID.get(),
+            owner: Var::new(0),
+            watchers: Mutex::new(Vec::new()),
+        })
+    }
+    /// Opens what a name stands for.
+    pub fn open(d: &Arc<Dentry>, flags: u32) -> Res<Arc<File>> {
+        if flags & O_PATH != 0 {
+            return Ok(File::new(Arc::new(PathOnly), d.clone(), flags));
+        }
+        let ops = match d.inode.open(d, flags)? {
+            Some(o) => o,
+            None => Arc::new(Regular { dir: d.is_dir() }),
+        };
+        let f = File::new(ops, d.clone(), flags);
+        notify::file_event(&f, notify::OPEN);
+        Ok(f)
+    }
+    pub fn nonblock(&self) -> bool {
+        self.flags.get() & O_NONBLOCK != 0
+    }
+    pub fn can_read(&self) -> Res<()> {
+        let f = self.flags.get();
+        if f & O_ACCMODE == O_WRONLY || f & O_PATH != 0 {
+            Err(EBADF)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn can_write(&self) -> Res<()> {
+        let f = self.flags.get();
+        if f & O_ACCMODE == 0 || f & O_PATH != 0 {
+            Err(EBADF)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn read(&self, buf: &mut Buf, at: Option<u64>) -> Res {
+        self.can_read()?;
+        let off = at.unwrap_or(self.pos.get());
+        if at.is_some() && !self.ops.seekable() {
+            return Err(ESPIPE);
+        }
+        let n = self.ops.read(self, buf, off)?;
+        if self.ops.seekable() {
+            if at.is_none() {
+                self.pos.set(off + n as u64);
+            }
+            if n > 0 {
+                notify::file_event(self, notify::ACCESS);
+            }
+        }
+        Ok(n)
+    }
+    pub fn write(&self, buf: &mut Buf, at: Option<u64>) -> Res {
+        self.can_write()?;
+        let seekable = self.ops.seekable();
+        if at.is_some() && !seekable {
+            return Err(ESPIPE);
+        }
+        let mut off = at.unwrap_or(self.pos.get());
+        if seekable && self.flags.get() & O_APPEND != 0 {
+            off = self.dentry.inode.stat().size;
+        }
+        let n = self.ops.write(self, buf, off)?;
+        if seekable {
+            if at.is_none() {
+                self.pos.set(off + n as u64);
+            }
+            if n > 0 {
+                notify::file_event(self, notify::MODIFY);
+            }
+        }
+        Ok(n)
+    }
+    pub fn poll(&self) -> u32 {
+        self.ops.poll(self)
+    }
+}
+impl Drop for File {
+    fn drop(&mut self) {
+        let w = core::mem::take(&mut *self.watchers.lock());
+        for e in w {
+            if let Some(e) = e.upgrade() {
+                e.forget(self);
+            }
+        }
+        self.ops.close(self);
+        if self.flags.get() & O_PATH == 0 {
+            locks::drop_file(self);
+            notify::file_event(self, if self.flags.get() & O_ACCMODE != 0 { notify::CLOSE_WRITE } else { notify::CLOSE_NOWRITE });
+        }
+    }
+}
+
+struct PathOnly;
+impl Ops for PathOnly {
+    fn read(&self, _: &File, _: &mut Buf, _: u64) -> Res {
+        Err(EBADF)
+    }
+    fn write(&self, _: &File, _: &mut Buf, _: u64) -> Res {
+        Err(EBADF)
+    }
+    fn any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+/// Ordinary files and folders: everything goes to the inode.
+pub struct Regular {
+    dir: bool,
+}
+impl Ops for Regular {
+    fn read(&self, f: &File, buf: &mut Buf, off: u64) -> Res {
+        if self.dir {
+            return Err(EISDIR);
+        }
+        f.dentry.inode.read_at(off, buf)
+    }
+    fn write(&self, f: &File, buf: &mut Buf, off: u64) -> Res {
+        f.dentry.inode.write_at(off, buf)
+    }
+    fn seekable(&self) -> bool {
+        true
+    }
+    fn map(&self, f: &File) -> Res<Option<Arc<Dentry>>> {
+        if self.dir {
+            return Err(ENODEV);
+        }
+        Ok(Some(f.dentry.clone()))
+    }
+    fn any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn pollable(&self) -> bool {
+        false
+    }
+    fn ioctl(&self, f: &File, cmd: u32, arg: usize) -> Res {
+        match cmd {
+            0x541b if !self.dir => {
+                let left = f.dentry.inode.stat().size.saturating_sub(f.pos.get());
+                crate::mm::user::put(arg, left.min(i32::MAX as u64) as i32)?;
+                Ok(0)
+            }
+            0xc020660b => Err(EOPNOTSUPP), // FIEMAP
+            _ => Err(ENOTTY),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FdTable {
+    slots: Vec<Option<(Arc<File>, bool)>>,
+    low: usize,
+}
+impl FdTable {
+    pub fn new() -> FdTable {
+        FdTable { slots: Vec::new(), low: 0 }
+    }
+    pub fn get(&self, fd: i32) -> Res<&Arc<File>> {
+        self.slots.get(fd as usize).and_then(|s| s.as_ref()).map(|s| &s.0).ok_or(EBADF)
+    }
+    /// Puts the file at the lowest free number from `min` on.
+    pub fn add(&mut self, f: Arc<File>, min: usize, cloexec: bool) -> Res<i32> {
+        let limit = crate::proc::limit(crate::proc::RLIMIT_NOFILE).min(1 << 20) as usize;
+        if min >= limit {
+            return Err(EINVAL);
+        }
+        let mut i = min.max(self.low);
+        while i < self.slots.len() && self.slots[i].is_some() {
+            i += 1;
+        }
+        if i >= limit {
+            return Err(EMFILE);
+        }
+        if min <= self.low {
+            self.low = i + 1;
+        }
+        self.put(i, f, cloexec);
+        Ok(i as i32)
+    }
+    fn put(&mut self, i: usize, f: Arc<File>, cloexec: bool) -> Option<Arc<File>> {
+        if i >= self.slots.len() {
+            self.slots.resize_with(i + 1, || None);
+        }
+        self.slots[i].replace((f, cloexec)).map(|s| s.0)
+    }
+    /// Returns the file that was there; drop it after releasing the table.
+    pub fn set(&mut self, fd: i32, f: Arc<File>, cloexec: bool) -> Res<Option<Arc<File>>> {
+        if fd < 0 || fd as u64 >= crate::proc::limit(crate::proc::RLIMIT_NOFILE).min(1 << 20) {
+            return Err(EBADF);
+        }
+        Ok(self.put(fd as usize, f, cloexec))
+    }
+    pub fn take(&mut self, fd: i32) -> Res<Arc<File>> {
+        let s = self.slots.get_mut(fd as usize).ok_or(EBADF)?.take().ok_or(EBADF)?;
+        self.low = self.low.min(fd as usize);
+        Ok(s.0)
+    }
+    pub fn cloexec(&mut self, fd: i32) -> Res<&mut bool> {
+        self.slots.get_mut(fd as usize).and_then(|s| s.as_mut()).map(|s| &mut s.1).ok_or(EBADF)
+    }
+    pub fn numbers(&self) -> Vec<i32> {
+        (0..self.slots.len()).filter(|i| self.slots[*i].is_some()).map(|i| i as i32).collect()
+    }
+    /// Removes the files that end with an exec.
+    pub fn exec(&mut self) -> Vec<Arc<File>> {
+        let mut out = Vec::new();
+        for i in 0..self.slots.len() {
+            if self.slots[i].as_ref().is_some_and(|s| s.1) {
+                out.push(self.slots[i].take().unwrap().0);
+                self.low = self.low.min(i);
+            }
+        }
+        out
+    }
+}

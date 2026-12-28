@@ -1,0 +1,826 @@
+//! Processes and threads: how they start, end, and are waited for.
+use crate::arch::{self, TrapFrame};
+use crate::errno::*;
+use crate::fs::{Dentry, FdTable, Place, Stat};
+use crate::mm::frame::{self, Frame};
+use crate::mm::space::Space;
+use crate::mm::user;
+use crate::sched::{self, State};
+use crate::signal::{self, Handlers, Info, Pending};
+use crate::sync::{Global, Mutex, Var};
+use crate::time;
+use crate::tty::Tty;
+use crate::wait::{self, WaitQueue};
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+pub const STACK_ORDER: usize = 3;
+pub const STACK_SIZE: usize = 4096 << STACK_ORDER;
+
+/// Who a thread acts as.
+#[derive(Clone, PartialEq)]
+pub struct Cred {
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+    pub groups: Vec<u32>,
+    pub caps: u64,
+    pub bounding: u64,
+}
+pub const ALL_CAPS: u64 = (1 << 41) - 1;
+impl Cred {
+    /// May this user do `want` (4 read, 2 write, 1 execute or enter)?
+    pub fn check(&self, s: &Stat, want: u32) -> Res<()> {
+        if self.fsuid == 0 {
+            let dir = s.mode & crate::fs::S_IFMT == crate::fs::S_IFDIR;
+            if want & 1 != 0 && !dir && s.mode & 0o111 == 0 {
+                return Err(EACCES);
+            }
+            return Ok(());
+        }
+        let shift = if self.fsuid == s.uid {
+            6
+        } else if self.fsgid == s.gid || self.groups.contains(&s.gid) {
+            3
+        } else {
+            0
+        };
+        if (s.mode >> shift) & want == want {
+            Ok(())
+        } else {
+            Err(EACCES)
+        }
+    }
+    pub fn check_sticky(&self, dir: &Stat, s: &Stat) -> Res<()> {
+        if dir.mode & 0o1000 != 0 && self.fsuid != 0 && self.fsuid != s.uid && self.fsuid != dir.uid {
+            Err(EPERM)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn owns(&self, s: &Stat) -> Res<()> {
+        if self.fsuid == 0 || self.fsuid == s.uid {
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
+}
+
+/// Lets the parent of a vfork continue.
+pub struct Release {
+    pub done: Var<bool>,
+    pub queue: WaitQueue,
+}
+impl Release {
+    fn go(&self) {
+        self.done.set(true);
+        self.queue.wake();
+    }
+}
+
+pub struct Thread {
+    pub tid: Var<i32>,
+    pub proc: Arc<Process>,
+    pub name: Var<Short>,
+    // scheduler
+    pub state: Var<State>,
+    pub queued: Var<bool>,
+    pub vrun: Var<u64>,
+    pub used: Var<u64>,
+    pub started: Var<u64>,
+    // processor state
+    pub stack: usize,
+    pub ksp: Var<usize>,
+    pub fpu: Frame,
+    pub tls: arch::Tls,
+    // what it shares with others
+    pub space: Mutex<Option<Arc<Space>>>,
+    pub root: Var<usize>,
+    pub files: Mutex<Option<Arc<Mutex<FdTable>>>>,
+    pub place: Mutex<Arc<Mutex<Place>>>,
+    pub hand: Mutex<Arc<Mutex<Handlers>>>,
+    pub cred: Mutex<Arc<Cred>>,
+    // signals
+    pub sig: Mutex<signal::Own>,
+    pub attention: Var<bool>,
+    pub dying: Var<bool>,
+    pub code: Var<i32>,
+    // small things programs set
+    pub clear_tid: Var<usize>,
+    pub robust: Var<usize>,
+    pub rseq: Var<usize>,
+    pub release: Mutex<Option<Arc<Release>>>,
+    pub deadline: Var<Option<u64>>,
+    pub restart: Var<Option<Errno>>,
+    pub restarted: Var<bool>,
+    pub last_call: Var<usize>,
+    pub death_signal: Var<i32>,
+    pub no_new_privs: Var<bool>,
+}
+#[derive(Clone, Copy)]
+pub struct Short([u8; 16]);
+impl Short {
+    pub fn new(s: &[u8]) -> Short {
+        let mut b = [0; 16];
+        let n = s.len().min(15);
+        b[..n].copy_from_slice(&s[..n]);
+        Short(b)
+    }
+    pub fn raw(&self) -> [u8; 16] {
+        self.0
+    }
+    fn len(&self) -> usize {
+        self.0.iter().position(|&b| b == 0).unwrap_or(16)
+    }
+}
+impl core::ops::Deref for Short {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0[..self.len()]
+    }
+}
+
+pub const RLIMIT_STACK: usize = 3;
+pub const RLIMIT_NOFILE: usize = 7;
+
+pub struct Process {
+    pub pid: i32,
+    pub parent: Mutex<Weak<Process>>,
+    pub children: Mutex<Vec<Arc<Process>>>,
+    pub threads: Mutex<Vec<Arc<Thread>>>,
+    pub pgid: Var<i32>,
+    pub sid: Var<i32>,
+    pub tty: Mutex<Option<Arc<Tty>>>,
+    pub pending: Mutex<Pending>,
+    pub group_code: Var<Option<i32>>,
+    pub status: Var<Option<i32>>, // set once it has ended
+    pub stopped: Var<Option<i32>>,
+    pub report: Var<Option<i32>>, // stop or continue, not yet reported
+    pub child_event: WaitQueue,
+    pub ended: WaitQueue,
+    pub sig_event: WaitQueue,
+    pub thread_event: WaitQueue,
+    pub limits: Mutex<[(u64, u64); 16]>,
+    pub exe: Mutex<Option<Arc<Dentry>>>,
+    pub start: u64,
+    pub exit_signal: Var<i32>,
+    pub used_dead: Var<u64>, // processor time of ended threads
+    pub used_children: Var<u64>,
+    pub peak: Var<usize>,
+    pub reaper: Var<bool>,
+    pub dumpable: Var<i32>,
+    pub oom_adj: Var<i32>,
+    pub timers: Mutex<signal::Timers>,
+    pub did_exec: Var<bool>,
+}
+impl Process {
+    pub fn cpu_ns(&self) -> u64 {
+        self.used_dead.get() + self.threads.lock().iter().map(|t| t.cpu_ns()).sum::<u64>()
+    }
+    pub fn parent_pid(&self) -> i32 {
+        self.parent.lock().upgrade().map_or(0, |p| p.pid)
+    }
+    pub fn leader(&self) -> Option<Arc<Thread>> {
+        let t = self.threads.lock();
+        t.iter().find(|t| t.tid.get() == self.pid).or(t.first()).cloned()
+    }
+    pub fn space(&self) -> Option<Arc<Space>> {
+        self.leader().and_then(|t| t.space())
+    }
+    pub fn name(&self) -> Short {
+        self.leader().map_or(Short::new(b"?"), |t| t.name.get())
+    }
+}
+impl Thread {
+    pub fn cpu_ns(&self) -> u64 {
+        let live = if sched::try_current().is_some_and(|c| core::ptr::eq(c, self)) { time::now() - self.started.get() } else { 0 };
+        self.used.get() + live
+    }
+    pub fn space(&self) -> Option<Arc<Space>> {
+        self.space.lock().clone()
+    }
+    pub fn files(&self) -> Arc<Mutex<FdTable>> {
+        self.files.lock().clone().expect("files")
+    }
+    pub fn place(&self) -> Place {
+        let p = self.place.lock().clone();
+        let g = p.lock();
+        g.clone()
+    }
+    /// Must a sleeping system call end now?
+    pub fn interrupted(&self) -> bool {
+        self.dying.get() || self.proc.stopped.get().is_some() || (self.attention.get() && signal::waiting(self))
+    }
+    pub fn stack_top(&self) -> usize {
+        arch::phys_to_virt(self.stack) + STACK_SIZE
+    }
+    pub fn check_stack(&self) {
+        let p = arch::phys_to_virt(self.stack) as *const u64;
+        assert!(unsafe { *p } == CANARY, "kernel stack overflow in thread {}", self.tid.get());
+    }
+}
+const CANARY: u64 = 0x5afe_57ac_5afe_57ac;
+impl Drop for Thread {
+    fn drop(&mut self) {
+        self.check_stack();
+        frame::free_block(self.stack, STACK_ORDER);
+    }
+}
+
+static THREADS: Mutex<BTreeMap<i32, Arc<Thread>>> = Mutex::new(BTreeMap::new());
+static PROCESSES: Mutex<BTreeMap<i32, Arc<Process>>> = Mutex::new(BTreeMap::new());
+static NEXT: Global<i32> = Global::new(1);
+pub static FORKS: Var<u64> = Var::new(0);
+pub const PID_MAX: i32 = 4_194_304;
+
+pub fn thread(tid: i32) -> Option<Arc<Thread>> {
+    THREADS.lock().get(&tid).cloned()
+}
+pub fn process(pid: i32) -> Option<Arc<Process>> {
+    PROCESSES.lock().get(&pid).cloned()
+}
+pub fn all() -> Vec<Arc<Process>> {
+    PROCESSES.lock().values().cloned().collect()
+}
+pub fn thread_count() -> usize {
+    THREADS.lock().len()
+}
+pub fn cred() -> Arc<Cred> {
+    sched::try_current().map_or_else(root_cred, |t| t.cred.lock().clone())
+}
+fn root_cred() -> Arc<Cred> {
+    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), caps: ALL_CAPS, bounding: ALL_CAPS })
+}
+pub fn limit(which: usize) -> u64 {
+    sched::try_current().map_or(1024, |t| t.proc.limits.lock()[which].0)
+}
+fn new_pid() -> i32 {
+    let n = NEXT.get();
+    loop {
+        let pid = *n;
+        *n = if pid >= PID_MAX { 300 } else { pid + 1 };
+        let used = THREADS.lock().contains_key(&pid)
+            || PROCESSES.lock().values().any(|p| p.pid == pid || p.pgid.get() == pid || p.sid.get() == pid);
+        if !used {
+            return pid;
+        }
+    }
+}
+fn new_stack() -> Res<usize> {
+    let s = frame::alloc_block(STACK_ORDER).ok_or(ENOMEM)?;
+    unsafe { *(arch::phys_to_virt(s) as *mut u64) = CANARY };
+    Ok(s)
+}
+fn new_process(pid: i32, limits: [(u64, u64); 16]) -> Process {
+    Process {
+        pid,
+        parent: Mutex::new(Weak::new()),
+        children: Mutex::new(Vec::new()),
+        threads: Mutex::new(Vec::new()),
+        pgid: Var::new(pid),
+        sid: Var::new(pid),
+        tty: Mutex::new(None),
+        pending: Mutex::new(Pending::new()),
+        group_code: Var::new(None),
+        status: Var::new(None),
+        stopped: Var::new(None),
+        report: Var::new(None),
+        child_event: WaitQueue::new(),
+        ended: WaitQueue::new(),
+        sig_event: WaitQueue::new(),
+        thread_event: WaitQueue::new(),
+        limits: Mutex::new(limits),
+        exe: Mutex::new(None),
+        start: time::now(),
+        exit_signal: Var::new(signal::SIGCHLD),
+        used_dead: Var::new(0),
+        used_children: Var::new(0),
+        peak: Var::new(0),
+        reaper: Var::new(false),
+        dumpable: Var::new(1),
+        oom_adj: Var::new(0),
+        timers: Mutex::new(signal::Timers::new()),
+        did_exec: Var::new(false),
+    }
+}
+fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread> {
+    let place = match like {
+        Some(t) => t.place.lock().clone(),
+        None => Arc::new(Mutex::new(crate::fs::root_place())),
+    };
+    let fpu = Frame::zeroed().ok_or(ENOMEM)?;
+    arch::fpu_init(fpu.ptr());
+    Ok(Thread {
+        tid: Var::new(tid),
+        proc,
+        name: Var::new(like.map_or(Short::new(b"init"), |t| t.name.get())),
+        state: Var::new(State::Running),
+        queued: Var::new(false),
+        vrun: Var::new(0),
+        used: Var::new(0),
+        started: Var::new(time::now()),
+        stack: new_stack()?,
+        ksp: Var::new(0),
+        fpu,
+        tls: like.map_or_else(arch::Tls::new, |t| t.tls.copy()),
+        space: Mutex::new(None),
+        root: Var::new(arch::kernel_root()),
+        files: Mutex::new(None),
+        place: Mutex::new(place),
+        hand: Mutex::new(match like {
+            Some(t) => t.hand.lock().clone(),
+            None => Arc::new(Mutex::new(Handlers::new())),
+        }),
+        cred: Mutex::new(match like {
+            Some(t) => t.cred.lock().clone(),
+            None => root_cred(),
+        }),
+        sig: Mutex::new(signal::Own::new(like.map_or(0, |t| t.sig.lock().mask))),
+        attention: Var::new(false),
+        dying: Var::new(false),
+        code: Var::new(0),
+        clear_tid: Var::new(0),
+        robust: Var::new(0),
+        rseq: Var::new(0),
+        release: Mutex::new(None),
+        deadline: Var::new(None),
+        restart: Var::new(None),
+        restarted: Var::new(false),
+        last_call: Var::new(0),
+        death_signal: Var::new(0),
+        no_new_privs: Var::new(like.is_some_and(|t| t.no_new_privs.get())),
+    })
+}
+
+/// Process number 1. It loads its program itself, as its first action.
+pub fn first() -> Arc<Thread> {
+    let inf = u64::MAX;
+    let mut l = [(inf, inf); 16];
+    l[RLIMIT_STACK] = (8 << 20, inf);
+    l[4] = (0, inf); // core files
+    l[6] = (32768, 32768); // processes
+    l[RLIMIT_NOFILE] = (1024, 1 << 20);
+    l[8] = (8 << 20, 8 << 20);
+    l[11] = (32768, 32768);
+    l[12] = (819200, 819200);
+    l[13] = (0, 0);
+    l[14] = (0, 0);
+    let pid = new_pid();
+    let p = Arc::new(new_process(pid, l));
+    let t = Arc::new(new_thread(pid, p.clone(), None).expect("memory"));
+    *t.files.lock() = Some(Arc::new(Mutex::new(FdTable::new())));
+    p.threads.lock().push(t.clone());
+    THREADS.lock().insert(pid, t.clone());
+    PROCESSES.lock().insert(pid, p);
+    t
+}
+
+#[derive(Default)]
+pub struct Clone {
+    pub flags: u64,
+    pub stack: usize,
+    pub parent_tid: usize,
+    pub child_tid: usize,
+    pub tls: usize,
+    pub signal: i32,
+    pub pidfd: usize,
+}
+pub const CLONE_VM: u64 = 0x100;
+pub const CLONE_FS: u64 = 0x200;
+pub const CLONE_FILES: u64 = 0x400;
+pub const CLONE_SIGHAND: u64 = 0x800;
+pub const CLONE_PIDFD: u64 = 0x1000;
+pub const CLONE_VFORK: u64 = 0x4000;
+pub const CLONE_PARENT: u64 = 0x8000;
+pub const CLONE_THREAD: u64 = 0x10000;
+const CLONE_SETTLS: u64 = 0x80000;
+const CLONE_PARENT_SETTID: u64 = 0x100000;
+const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+const CLONE_CHILD_SETTID: u64 = 0x1000000;
+const CLONE_NEW: u64 = 0x7e020080; // name spaces: come with cells
+const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+
+pub fn clone(f: &TrapFrame, a: Clone) -> Res {
+    let me = sched::current();
+    let fl = a.flags;
+    if fl & CLONE_NEW != 0 {
+        return Err(EPERM);
+    }
+    if fl & CLONE_SIGHAND != 0 && fl & CLONE_VM == 0 || fl & CLONE_THREAD != 0 && fl & CLONE_SIGHAND == 0 {
+        return Err(EINVAL);
+    }
+    let is_thread = fl & CLONE_THREAD != 0;
+    if thread_count() > 30000 {
+        return Err(EAGAIN);
+    }
+    let tid = new_pid();
+    let proc = if is_thread {
+        me.proc.clone()
+    } else {
+        let limits = *me.proc.limits.lock();
+        let p = new_process(tid, limits);
+        p.pgid.set(me.proc.pgid.get());
+        p.sid.set(me.proc.sid.get());
+        *p.tty.lock() = me.proc.tty.lock().clone();
+        *p.exe.lock() = me.proc.exe.lock().clone();
+        p.exit_signal.set(a.signal);
+        p.oom_adj.set(me.proc.oom_adj.get());
+        p.dumpable.set(me.proc.dumpable.get());
+        Arc::new(p)
+    };
+    let t = new_thread(tid, proc.clone(), Some(me))?;
+    let space = me.space().ok_or(EINVAL)?;
+    let space = if fl & CLONE_VM != 0 { space } else { space.fork()? };
+    t.root.set(space.root);
+    *t.space.lock() = Some(space);
+    let files = me.files();
+    *t.files.lock() = Some(if fl & CLONE_FILES != 0 {
+        files
+    } else {
+        let c = files.lock().clone();
+        Arc::new(Mutex::new(c))
+    });
+    if fl & CLONE_FS == 0 {
+        let p = me.place();
+        *t.place.lock() = Arc::new(Mutex::new(p));
+    }
+    if fl & CLONE_SIGHAND == 0 {
+        let mut h = me.hand.lock().lock().clone();
+        if fl & CLONE_CLEAR_SIGHAND != 0 {
+            h.reset(false);
+        }
+        *t.hand.lock() = Arc::new(Mutex::new(h));
+    }
+    if fl & CLONE_VM == 0 || fl & CLONE_VFORK != 0 {
+        t.sig.lock().alt = me.sig.lock().alt;
+    }
+    if !is_thread && fl & CLONE_VM == 0 {
+        t.rseq.set(me.rseq.get());
+    }
+    arch::fpu_copy(t.fpu.ptr());
+    let tls = (fl & CLONE_SETTLS != 0).then_some(a.tls);
+    let sp = (a.stack != 0).then_some(a.stack);
+    t.ksp.set(arch::new_stack_frame(&t, f, sp, tls));
+    if fl & CLONE_CHILD_CLEARTID != 0 {
+        t.clear_tid.set(a.child_tid);
+    }
+    if fl & CLONE_PARENT_SETTID != 0 {
+        let _ = user::put(a.parent_tid, tid);
+    }
+    if fl & CLONE_CHILD_SETTID != 0 {
+        // The child's memory: write through its own address space.
+        write_child(&t, a.child_tid, tid);
+    }
+    let t = Arc::new(t);
+    let release = (fl & CLONE_VFORK != 0).then(|| Arc::new(Release { done: Var::new(false), queue: WaitQueue::new() }));
+    *t.release.lock() = release.clone();
+    if fl & CLONE_PIDFD != 0 {
+        let f = crate::fs::events::pidfd(proc.clone(), 0);
+        let fd = me.files().lock().add(f, 0, true)?;
+        user::put(a.pidfd, fd)?;
+    }
+    proc.threads.lock().push(t.clone());
+    THREADS.lock().insert(tid, t.clone());
+    if !is_thread {
+        let parent = if fl & CLONE_PARENT != 0 { me.proc.parent.lock().upgrade().unwrap_or(me.proc.clone()) } else { me.proc.clone() };
+        *proc.parent.lock() = Arc::downgrade(&parent);
+        parent.children.lock().push(proc.clone());
+        PROCESSES.lock().insert(tid, proc);
+        FORKS.set(FORKS.get() + 1);
+    }
+    sched::start(&t);
+    drop(t);
+    if let Some(r) = release {
+        // Only a deadly signal may end this wait: the child uses our memory.
+        while !r.done.get() && !me.dying.get() {
+            wait_uninterrupted(&r.queue, || r.done.get());
+        }
+    }
+    Ok(tid as usize)
+}
+/// Waits without looking at ordinary signals.
+pub fn wait_uninterrupted(q: &WaitQueue, ready: impl Fn() -> bool) {
+    let me = sched::current();
+    let w = Arc::new(wait::Waiter::Thread(sched::current_arc()));
+    q.add(&w);
+    loop {
+        me.state.set(State::Sleeping);
+        if ready() || me.dying.get() {
+            break;
+        }
+        sched::block(None);
+    }
+    me.state.set(State::Running);
+    q.remove(&w);
+}
+fn write_child(t: &Thread, addr: usize, v: i32) {
+    let Some(s) = t.space() else { return };
+    let mut i = s.inner.lock();
+    let ok = i.pt.find(addr).is_some_and(|e| arch::pte::present(*e) && arch::pte::writable(*e));
+    if addr % 4 == 0 && addr < arch::USER_TOP && (ok || i.fault(addr, crate::mm::space::W).is_ok()) {
+        let pa = arch::pte::addr(*i.pt.find(addr).unwrap()) + addr % 4096;
+        unsafe { *(arch::phys_to_virt(pa) as *mut i32) = v };
+    }
+}
+
+/// Before the way back to the program: signals, end, other threads' turn.
+pub fn before_user(f: &mut TrapFrame) {
+    let t = sched::current();
+    loop {
+        if t.dying.get() {
+            end_thread();
+        }
+        if t.proc.stopped.get().is_some() {
+            t.state.set(State::Sleeping);
+            if t.proc.stopped.get().is_some() && !t.dying.get() {
+                sched::block(None);
+            }
+            t.state.set(State::Running);
+            continue;
+        }
+        if t.attention.get() {
+            if signal::deliver(f) {
+                continue;
+            }
+            t.attention.set(false);
+        }
+        if sched::need_resched() {
+            sched::yield_now(false);
+            signal::rseq_moved(f);
+            continue;
+        }
+        break;
+    }
+    if t.restart.get().is_some() {
+        // No handler ran: the call simply starts again.
+        t.restart.set(None);
+        t.restarted.set(true);
+        f.restart_call();
+    }
+    signal::restore_mask(t);
+    debug_assert!(*crate::sync::HELD.get() == 0, "lock held on the way out");
+    sched::arm();
+}
+
+/// Marks this process, or thread, as ending. The end itself happens on the
+/// way back to the program, when nothing is held any more.
+pub fn exit(code: i32) {
+    let t = sched::current();
+    t.code.set(code);
+    t.dying.set(true);
+}
+pub fn exit_group(p: &Process, status: i32) {
+    if p.group_code.get().is_none() {
+        p.group_code.set(Some(status));
+    }
+    let all: Vec<Arc<Thread>> = p.threads.lock().clone();
+    for t in all {
+        t.dying.set(true);
+        sched::wake(&t);
+    }
+}
+/// Ends all other threads and waits until they are gone.
+pub fn alone() -> Res<()> {
+    let me = sched::current();
+    let others: Vec<Arc<Thread>> = me.proc.threads.lock().iter().filter(|t| !core::ptr::eq(&***t, me)).cloned().collect();
+    for t in others {
+        t.dying.set(true);
+        sched::wake(&t);
+    }
+    wait_uninterrupted(&me.proc.thread_event, || me.proc.threads.lock().len() == 1);
+    if me.dying.get() {
+        return Err(EINTR);
+    }
+    if me.tid.get() != me.proc.pid {
+        let mut all = THREADS.lock();
+        let a = all.remove(&me.tid.get());
+        me.tid.set(me.proc.pid);
+        if let Some(a) = a {
+            all.insert(me.proc.pid, a);
+        }
+    }
+    Ok(())
+}
+/// The parent of a vfork may go on: this thread no longer uses its memory.
+pub fn release_parent(t: &Thread) {
+    let r = t.release.lock().take();
+    if let Some(r) = r {
+        r.go();
+    }
+}
+
+fn end_thread() -> ! {
+    let t = sched::current();
+    let p = t.proc.clone();
+    crate::futex::thread_ends(t);
+    let last = p.threads.lock().len() == 1;
+    if last {
+        if let Some(s) = t.space() {
+            p.peak.set(p.peak.get().max(s.inner.lock().peak));
+        }
+    }
+    let files = t.files.lock().take();
+    drop(files);
+    t.root.set(arch::kernel_root());
+    arch::use_root(arch::kernel_root());
+    let space = t.space.lock().take();
+    drop(space);
+    release_parent(t);
+    p.used_dead.set(p.used_dead.get() + t.cpu_ns());
+    t.used.set(0);
+    t.started.set(time::now());
+    let me = THREADS.lock().remove(&t.tid.get());
+    drop(me);
+    let me = {
+        let mut l = p.threads.lock();
+        let i = l.iter().position(|x| core::ptr::eq(&**x, t)).unwrap();
+        l.remove(i)
+    };
+    drop(me);
+    // Children learn of a parent thread's end if they asked for it.
+    if last {
+        end_process(&p, p.group_code.get().unwrap_or(t.code.get()));
+    } else {
+        p.thread_event.wake();
+    }
+    drop(p);
+    sched::end()
+}
+fn end_process(p: &Arc<Process>, status: i32) {
+    if p.pid == 1 {
+        println!("init ended with status {:#x}", status);
+        arch::power_off(if status == 0 { 0 } else { 102 });
+    }
+    signal::stop_timers(p);
+    crate::fs::locks::drop_process(p.pid);
+    // The leader of a session takes its terminal along.
+    let tty = p.tty.lock().take();
+    if let Some(tty) = tty {
+        if p.sid.get() == p.pid {
+            tty.session_ends(p.pid);
+        }
+    }
+    let heir = heir(p);
+    let children = core::mem::take(&mut *p.children.lock());
+    for c in children {
+        *c.parent.lock() = Arc::downgrade(&heir);
+        if let Some(l) = c.leader() {
+            if l.death_signal.get() != 0 {
+                signal::to_process(&c, Info::kill(l.death_signal.get(), p.pid, 0));
+            }
+        }
+        let ended = c.status.get().is_some();
+        heir.children.lock().push(c.clone());
+        if ended {
+            tell_parent(&c);
+        }
+    }
+    orphaned_groups(p);
+    p.status.set(Some(status));
+    p.ended.wake();
+    tell_parent(p);
+}
+fn heir(p: &Arc<Process>) -> Arc<Process> {
+    let mut a = p.parent.lock().upgrade();
+    while let Some(x) = a {
+        if x.reaper.get() && x.status.get().is_none() {
+            return x;
+        }
+        a = x.parent.lock().upgrade();
+    }
+    process(1).expect("init")
+}
+/// Stopped groups that lost their last outside parent get HUP and CONT.
+fn orphaned_groups(p: &Arc<Process>) {
+    let g = p.pgid.get();
+    let members: Vec<Arc<Process>> = all().into_iter().filter(|x| x.pgid.get() == g && x.status.get().is_none() && !Arc::ptr_eq(x, p)).collect();
+    if members.is_empty() || !members.iter().any(|m| m.stopped.get().is_some()) {
+        return;
+    }
+    let held = members.iter().any(|m| {
+        m.parent.lock().upgrade().is_some_and(|q| q.pgid.get() != g && q.sid.get() == m.sid.get() && q.status.get().is_none())
+    });
+    if !held {
+        for m in members {
+            signal::to_process(&m, Info::kernel(signal::SIGHUP));
+            signal::to_process(&m, Info::kernel(signal::SIGCONT));
+        }
+    }
+}
+fn child_info(p: &Process, code: i32, status: i32) -> Info {
+    let mut i = Info::kill(signal::SIGCHLD, p.pid, 0);
+    i.code = code;
+    i.value = status as u32 as u64;
+    i.times = (p.cpu_ns() / 10_000_000, 0);
+    i
+}
+fn split(status: i32) -> (i32, i32) {
+    if status & 0x7f == 0 {
+        (1, status >> 8 & 0xff) // CLD_EXITED
+    } else {
+        (if status & 0x80 != 0 { 3 } else { 2 }, status & 0x7f)
+    }
+}
+fn tell_parent(p: &Arc<Process>) {
+    let Some(q) = p.parent.lock().upgrade() else { return };
+    let (code, st) = split(p.status.get().unwrap_or(0));
+    let ignored = signal::ignores_children(&q);
+    let sig = p.exit_signal.get();
+    if sig != 0 {
+        let mut i = child_info(p, code, st);
+        i.signo = sig;
+        signal::to_process(&q, i);
+    }
+    if ignored && sig == signal::SIGCHLD {
+        bury(&q, p);
+    }
+    q.child_event.wake();
+}
+/// Stop and continue are reported to the parent too.
+pub fn tell_stop(p: &Arc<Process>, status: i32) {
+    p.report.set(Some(status));
+    let Some(q) = p.parent.lock().upgrade() else { return };
+    let (code, st) = if status == 0xffff { (6, signal::SIGCONT) } else { (5, status >> 8) };
+    if !signal::no_stop_news(&q) {
+        signal::to_process(&q, child_info(p, code, st));
+    }
+    q.child_event.wake();
+}
+fn bury(parent: &Arc<Process>, p: &Arc<Process>) {
+    parent.used_children.set(parent.used_children.get() + p.cpu_ns() + p.used_children.get());
+    parent.children.lock().retain(|c| !Arc::ptr_eq(c, p));
+    let gone = PROCESSES.lock().remove(&p.pid);
+    drop(gone);
+}
+
+pub const WNOHANG: u32 = 1;
+pub const WUNTRACED: u32 = 2;
+pub const WEXITED: u32 = 4;
+pub const WCONTINUED: u32 = 8;
+pub const WNOWAIT: u32 = 0x0100_0000;
+#[derive(Clone, Copy)]
+pub enum Who {
+    Any,
+    Pid(i32),
+    Group(i32),
+}
+/// What a wait call found: the process, its status, its times.
+pub struct News {
+    pub pid: i32,
+    pub status: i32,
+    pub cpu: u64,
+    pub peak: usize,
+}
+pub fn wait_child(who: Who, options: u32) -> Res<Option<News>> {
+    let me = &sched::current().proc;
+    let look = || -> Option<Res<Option<News>>> {
+        let kids: Vec<Arc<Process>> = me
+            .children
+            .lock()
+            .iter()
+            .filter(|c| match who {
+                Who::Any => true,
+                Who::Pid(p) => c.pid == p,
+                Who::Group(g) => c.pgid.get() == g,
+            })
+            .cloned()
+            .collect();
+        if kids.is_empty() {
+            return Some(Err(ECHILD));
+        }
+        for c in &kids {
+            let news = |status| News { pid: c.pid, status, cpu: c.cpu_ns() + c.used_children.get(), peak: c.peak.get() };
+            if let Some(s) = c.status.get() {
+                if options & WEXITED != 0 {
+                    let n = news(s);
+                    if options & WNOWAIT == 0 {
+                        bury(me, c);
+                    }
+                    return Some(Ok(Some(n)));
+                }
+                continue;
+            }
+            if let Some(s) = c.report.get() {
+                let want = if s == 0xffff { WCONTINUED } else { WUNTRACED };
+                if options & want != 0 {
+                    if options & WNOWAIT == 0 {
+                        c.report.set(None);
+                    }
+                    return Some(Ok(Some(news(s))));
+                }
+            }
+        }
+        if options & WNOHANG != 0 {
+            return Some(Ok(None));
+        }
+        None
+    };
+    wait::on(&me.child_event, look)?
+}
