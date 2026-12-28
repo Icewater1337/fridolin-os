@@ -50,6 +50,14 @@ these mistakes were in both:
 - A finished connection did not answer when the other end repeated its goodbye.
 - One made-up packet could make both ends correct each other for ever: 7.9 million
   packets in a minute. Now at most two such answers a second.
+- Two full packets waited 20 ms for their answer when the other end filled them
+  less than allowed. Now what counts is how full they really come.
+
+And one mistake is QEMU's: when the first packet of a connection comes a second
+time, after data has already gone out, its TCP may never send the rest. With such
+copies conversations stalled in every run, without them none of 3,200 did. The
+check against QEMU therefore does not repeat first packets (`once=1`); the ones
+against ourselves and against Linux do.
 
 ## Not there yet
 

@@ -17,7 +17,7 @@ and it does not start on the real PC yet. What comes next is in
 You need Rust (through `rustup`), Go, QEMU, Python 3 and Docker. Docker only
 fetches the ordinary programs (bash, git, Python, Node, Claude Code); nothing of
 it is in the system. The build takes about 2 GB of disk for each processor type,
-in `out/`.
+in `out/`, and 3 GB more with fridolin.
 
 Build everything and start it, with a shell on this terminal:
 

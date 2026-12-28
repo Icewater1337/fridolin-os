@@ -31,6 +31,7 @@ def child(f):
         os.sched_yield(); time.sleep(.001); os._exit(0)
     st = os.waitpid(pid, 0)[1]; return os.waitstatus_to_exitcode(st)
 seen = {}
+TOP = 2**56 if X86 and " la57 " in open("/proc/cpuinfo").read() else 2**47 # newer processors have larger addresses; only Linux uses them
 def go(name, f, *right):
     r = child(f); seen.setdefault(name, []).append(r); assert not right or r in right, (name, r)
 for v in BAD:
@@ -38,7 +39,7 @@ for v in BAD:
         r = call("clone", 0x80000 | 17, 0, 0, 0, *((0, v) if not X86 else (v, 0))[::1 if X86 else -1])
         if r == 0: os._exit(0)
         if r > 0: os.waitpid(r, 0)
-        if X86: os._exit(0 if (r == -1) == (v >= 2**47 - 4096) else 98)
+        if X86: os._exit(0 if (r == -1) == (v >= TOP - 4096) else 98)
     go("thread memory", thread_memory, 0, -11)
     if X86:
         for which in (0x1001, 0x1002): go("segment", lambda: call("prctl", which, v), 0, -11)

@@ -145,6 +145,12 @@ func main() {
 			}
 			bad++
 			fmt.Printf("FAIL  %-16s %5.0f s  %v, see %s\n", s.name, took, err, name)
+			// Its end, for where the file is not at hand.
+			b, _ := os.ReadFile(name)
+			l := strings.Split(strings.TrimSpace(string(b)), "\n")
+			for _, x := range l[max(0, len(l)-20):] {
+				fmt.Printf("      | %.300s\n", x)
+			}
 		}()
 	}
 	wait.Wait()
