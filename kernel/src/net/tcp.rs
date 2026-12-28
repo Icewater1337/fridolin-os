@@ -124,6 +124,7 @@ struct State {
     their_fin: Option<u64>,
     ack_now: bool,
     ack_count: usize, // bytes not acknowledged yet
+    got: usize,       // the most data that came in one packet, up to 1460
     // ---- options ----
     sack: bool,
     stamps: bool,
@@ -409,6 +410,7 @@ impl State {
             their_fin: None,
             ack_now: false,
             ack_count: 0,
+            got: 536,
             sack: false,
             stamps: false,
             stamp_off,
@@ -1199,7 +1201,10 @@ impl Tcb {
                 s.rcv = to;
                 s.unread += n;
                 s.ack_count += n;
-                if hole || s.ack_count >= 2 * s.mss.min(1460) {
+                // Every second full packet. How full they are only shows:
+                // options take some of it, and not everybody uses all.
+                s.got = s.got.max(h.data.len().min(1460));
+                if hole || s.ack_count >= 2 * s.got {
                     s.ack_now = true;
                 }
             } else {

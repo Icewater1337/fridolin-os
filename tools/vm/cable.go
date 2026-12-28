@@ -22,7 +22,8 @@ import (
 //	loss=2      so many of a hundred packets get lost
 //	burst=5     and with each one so many of the following ones
 //	reorder=5   so many of a hundred come late, by up to late=5 ms
-//	dup=1       so many of a hundred come twice
+//	dup=1       so many of a hundred come twice; with once=1 not those that
+//	            open a connection
 //	damage=1    so many of a hundred have a wrong bit
 //	noise=10    after so many of a hundred comes a changed copy whose
 //	            checksums are right: what somebody might send who means harm
@@ -36,7 +37,7 @@ type habits struct {
 	burst, mtu                        int
 	delay, late, queue                time.Duration
 	rate                              float64
-	tell, cut                         bool
+	tell, cut, once                   bool
 }
 
 var perfect = habits{late: 5 * time.Millisecond, queue: 20 * time.Millisecond}
@@ -118,6 +119,8 @@ func (h *habits) set(words string) error {
 			h.tell = f != 0
 		case "cut":
 			h.cut = f != 0
+		case "once":
+			h.once = f != 0
 		case "seed":
 		default:
 			return fmt.Errorf("cable: %q", w)
@@ -197,6 +200,17 @@ func (c *cable) chance(percent float64) bool {
 	return percent > 0 && c.dice.Float64()*100 < percent
 }
 
+// opens tells whether a packet is the first of a TCP connection's side.
+func opens(b []byte) bool {
+	at := 14 + 40
+	if len(b) > 34 && b[12] == 8 && b[13] == 0 && b[23] == 6 {
+		at = 14 + int(b[14]&15)*4
+	} else if len(b) < 54 || b[12] != 0x86 || b[13] != 0xdd || b[20] != 6 {
+		return false
+	}
+	return len(b) > at+13 && b[at+13]&2 != 0
+}
+
 func (c *cable) treat(from int, b []byte) {
 	if w, ok := order(b); ok {
 		if err := c.h.set(w); err != nil {
@@ -243,7 +257,7 @@ func (c *cable) treat(from int, b []byte) {
 			to.put(m, at)
 		}
 	}
-	if c.chance(h.dup) {
+	if c.chance(h.dup) && !(h.once && opens(b)) {
 		to.put(b, at.Add(time.Duration(c.dice.Float64()*float64(h.late))))
 	}
 	if c.chance(h.reorder) {

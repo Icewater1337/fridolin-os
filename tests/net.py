@@ -122,6 +122,8 @@ def many(name, words, count, most, together=8, seed=1):
     if WORLD: # QEMU's TCP is an old one: it takes seconds to repeat something
         if name == "10% lost": name, words = "4% lost", "loss=4"
         if words: count //= 3
+        # Its data stops for good when the first packet comes once more, late.
+        if "dup=" in words: words += " once=1"
     cable(words); start = time.monotonic(); todo = list(range(count)); lock = threading.Lock(); total = [0]; wrong = []
     def one():
         while not wrong:

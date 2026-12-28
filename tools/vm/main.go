@@ -134,6 +134,10 @@ func main() {
 	}
 	if *record != "" {
 		args = append(args, "-object", "filter-dump,id=record,netdev=n0,file="+*record)
+		if *line2 != "" && *peer == "" {
+			// What arrives beyond the cable, too.
+			args = append(args, "-object", "filter-dump,id=record2,netdev=far1,file="+*record+".far")
+		}
 	}
 	bin, machine := "qemu-system-x86_64", []string{"-M", "q35", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"}
 	if *arch == "arm64" {
