@@ -11,6 +11,7 @@ boot            40   true
 shell           90   /tests/shell.sh
 calls          120   python3 /tests/calls.py
 many           150   cpus=4 python3 /tests/many.py 3
+many-numbers   150   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py
 disk            60   disk python3 /tests/disk.py
 store           90   disk python3 /tests/store.py 30

@@ -114,10 +114,11 @@ pub struct PerCpu {
     number: Var<usize>, // as the machine names it
     part: Var<usize>,   // its part of the interrupt controller
     stack: Var<usize>,  // where it starts
+    kept: Var<u64>,     // address space number that went on when all started anew
 }
 impl PerCpu {
     pub const fn new() -> PerCpu {
-        PerCpu { number: Var::new(0), part: Var::new(0), stack: Var::new(0) }
+        PerCpu { number: Var::new(0), part: Var::new(0), stack: Var::new(0), kept: Var::new(0) }
     }
 }
 #[inline]
@@ -333,9 +334,15 @@ fn new_number() -> u64 {
             GENERATION.set(GENERATION.get() + 1);
             // What runs elsewhere right now keeps its number: that processor
             // goes on filling its memory of entries under it.
-            for c in smp::all().iter().filter(|c| c.id.get() != smp::me().id.get()) {
-                let s = slot(c.root.get());
-                *s = (GENERATION.get() << 16 | *s >> 1 & 0xffff) << 1;
+            // The number stays taken until all start anew again, also when
+            // that program sleeps in the meantime: it comes back with it.
+            for c in smp::all() {
+                c.arch.kept.set(0);
+                if c.id.get() != smp::me().id.get() {
+                    let s = slot(c.root.get());
+                    c.arch.kept.set(*s >> 1 & 0xffff);
+                    *s = (GENERATION.get() << 16 | c.arch.kept.get()) << 1;
+                }
             }
             // Nor may this processor go on filling its memory under the number
             // of the program before: the empty tables have number 0, which
@@ -343,8 +350,7 @@ fn new_number() -> u64 {
             unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1is", "dsb ish", "isb", in(reg) EMPTY.get(), options(nostack)) };
         }
         let n = NUMBER.get();
-        let taken = |c: &Cpu| c.id.get() != smp::me().id.get() && *slot(c.root.get()) >> 1 & 0xffff == n;
-        if !smp::all().iter().any(taken) {
+        if !smp::all().iter().any(|c| c.arch.kept.get() == n) {
             return n;
         }
     }
