@@ -19,7 +19,7 @@ pub struct Item {
 }
 #[derive(Default)]
 struct Lists {
-    items: BTreeMap<(i32, u64), Arc<Item>>,
+    items: BTreeMap<(u64, i32), Arc<Item>>, // by file and its number,
 }
 pub struct Epoll {
     l: Mutex<Lists>,
@@ -65,7 +65,7 @@ impl Epoll {
     pub fn forget(&self, f: &File) {
         let gone: Vec<Arc<Item>> = {
             let mut l = self.l.lock();
-            let keys: Vec<(i32, u64)> = l.items.keys().filter(|k| k.1 == f.id).copied().collect();
+            let keys: Vec<(u64, i32)> = l.items.range((f.id, i32::MIN)..=(f.id, i32::MAX)).map(|(k, _)| *k).collect();
             keys.iter().filter_map(|k| l.items.remove(k)).collect()
         };
         for i in gone {
@@ -124,7 +124,7 @@ pub fn control(ep: &Arc<File>, op: i32, fd: i32, f: &Arc<File>, event: Option<(u
     if !f.ops.pollable() {
         return Err(EPERM);
     }
-    let key = (fd, f.id);
+    let key = (f.id, fd);
     let old = e.l.lock().items.get(&key).cloned();
     match op {
         1 => {

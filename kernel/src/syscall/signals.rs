@@ -215,7 +215,12 @@ fn put_timeval(at: usize, left: u64, every: u64) -> Res {
     Ok(0)
 }
 pub fn getitimer(which: usize, out: usize) -> Res {
-    let (l, e) = if which == 0 { signal::alarm(&sched::current().proc).left() } else { (0, 0) };
+    let p = &sched::current().proc;
+    let (l, e) = match which {
+        0 => signal::alarm(p).left(),
+        1 | 2 => p.cpu_clocks[which - 1].get(),
+        _ => return Err(EINVAL),
+    };
     put_timeval(out, l, e)
 }
 pub fn setitimer(which: usize, new: usize, old: usize) -> Res {
@@ -226,7 +231,7 @@ pub fn setitimer(which: usize, new: usize, old: usize) -> Res {
     let (every, first) = (es as u64 * 1_000_000_000 + eu as u64 * 1000, fs as u64 * 1_000_000_000 + fu as u64 * 1000);
     let (l, e) = match which {
         0 => signal::alarm(&sched::current().proc).set((first > 0).then(|| time::now() + first), every),
-        1 | 2 => (0, 0), // profiling clocks: accepted, never ring
+        1 | 2 => sched::current().proc.cpu_clocks[which - 1].replace((first, every)),
         _ => return Err(EINVAL),
     };
     if old != 0 {

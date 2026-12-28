@@ -1,0 +1,3 @@
+#!/bin/bash
+# Python's own tests of what the system does. usage: python.sh test...
+cd /tmp && exec python3 -m test --timeout 200 -v "$@"

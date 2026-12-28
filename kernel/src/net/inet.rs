@@ -119,6 +119,7 @@ pub struct Tcp {
     there: Var<Option<Addr>>,
     bound: Var<bool>,
     err: Var<i32>,
+    progress: Var<u8>, // a connect in progress: 1 it worked, 2 it failed
     changed: WaitQueue,
     options: Options,
     me: Weak<Tcp>,
@@ -137,6 +138,7 @@ impl Tcp {
             there: Var::new(there),
             bound: Var::new(false),
             err: Var::new(0),
+            progress: Var::new(0),
             changed: WaitQueue::new(),
             options: Options::new(),
             me: w.clone(),
@@ -170,6 +172,36 @@ impl Tcp {
         l.push(self.me.clone());
         Ok(())
     }
+    /// Connects to a listener on this machine.
+    fn reach(&self, f: &File, to: Addr) -> Res {
+        let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
+        let Some(t) = live.into_iter().find(|t| t.listening() && t.here.get().takes(&to, t.only6())) else {
+            return Err(ECONNREFUSED);
+        };
+        if !self.bound.get() {
+            self.take_port(Addr { ip: to.ip, port: 0 })?;
+        }
+        if self.here.get().any() {
+            self.here.set(Addr { ip: to.ip, port: self.here.get().port });
+        }
+        let (a, b) = stream::pair(true, me(), (0, 0, 0));
+        let other = Tcp::with(t.family, Role::Connected(b), to, Some(self.here.get()));
+        wait::retry(f.nonblock(), |a| a(&t.changed), || match &mut *t.role.lock() {
+            Role::Listening { backlog, waiting } => {
+                if waiting.len() > *backlog {
+                    return Err(EAGAIN);
+                }
+                waiting.push_back(other.clone());
+                Ok(())
+            }
+            _ => Err(ECONNREFUSED),
+        })?;
+        *self.role.lock() = Role::Connected(a);
+        self.there.set(Some(to));
+        t.changed.wake();
+        self.changed.wake();
+        Ok(0)
+    }
 }
 impl Socket for Tcp {
     fn kind(&self) -> (u16, i32, i32) {
@@ -201,6 +233,13 @@ impl Socket for Tcp {
     }
     fn connect(&self, f: &File, addr: &[u8]) -> Res {
         let to = Addr::parse(addr, self.family)?.target();
+        // A non-blocking connect says "in progress" even though loopback is
+        // at once ready: programs count on hearing how it went later.
+        match self.progress.replace(0) {
+            0 => {}
+            1 => return Ok(0),
+            _ => return Err(Errno(self.err.replace(0))),
+        }
         match &*self.role.lock() {
             Role::Fresh => {}
             Role::Connected(_) => return Err(EISCONN),
@@ -209,33 +248,20 @@ impl Socket for Tcp {
         if !to.local() {
             return Err(ENETUNREACH);
         }
-        let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
-        let Some(t) = live.into_iter().find(|t| t.listening() && t.here.get().takes(&to, t.only6())) else {
-            return Err(ECONNREFUSED);
-        };
-        if !self.bound.get() {
-            self.take_port(Addr { ip: to.ip, port: 0 })?;
-        }
-        if self.here.get().any() {
-            self.here.set(Addr { ip: to.ip, port: self.here.get().port });
-        }
-        let (a, b) = stream::pair(true, me(), (0, 0, 0));
-        let other = Tcp::with(t.family, Role::Connected(b), to, Some(self.here.get()));
-        wait::retry(f.nonblock(), |a| a(&t.changed), || match &mut *t.role.lock() {
-            Role::Listening { backlog, waiting } => {
-                if waiting.len() > *backlog {
-                    return Err(EAGAIN);
-                }
-                waiting.push_back(other.clone());
-                Ok(())
+        match self.reach(f, to) {
+            Err(EAGAIN | ERESTART) if !f.nonblock() => Err(ERESTART),
+            r if !f.nonblock() => r,
+            Ok(_) => {
+                self.progress.set(1);
+                Err(EINPROGRESS)
             }
-            _ => Err(ECONNREFUSED),
-        })?;
-        *self.role.lock() = Role::Connected(a);
-        self.there.set(Some(to));
-        t.changed.wake();
-        self.changed.wake();
-        Ok(0)
+            Err(e) => {
+                self.progress.set(2);
+                self.err.set(if e == EAGAIN { ECONNREFUSED.0 } else { e.0 });
+                self.changed.wake();
+                Err(EINPROGRESS)
+            }
+        }
     }
     fn accept(&self, f: &File, flags: u32) -> Res<Arc<File>> {
         let deadline = self.options.timeout(20).filter(|_| !f.nonblock()).map(crate::time::deadline);
@@ -292,6 +318,7 @@ impl Ops for Tcp {
     socket_ops!();
     fn poll(&self, _: &File) -> u32 {
         match &*self.role.lock() {
+            Role::Fresh if self.err.get() != 0 => POLLIN | POLLOUT | POLLERR | POLLHUP,
             Role::Fresh => POLLOUT | POLLHUP,
             Role::Listening { waiting, .. } => {
                 if waiting.is_empty() {

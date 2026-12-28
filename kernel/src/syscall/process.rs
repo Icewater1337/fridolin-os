@@ -184,6 +184,57 @@ pub fn other(pid: i32) -> Res<Arc<Process>> {
     }
     proc::process(pid).ok_or(ESRCH)
 }
+/// The process of a thread; 0 is the caller.
+pub fn by_tid(tid: i32) -> Res<Arc<Process>> {
+    match tid {
+        0 => Ok(sched::current().proc.clone()),
+        t if t < 0 => Err(EINVAL),
+        t => proc::thread(t).map(|t| t.proc.clone()).ok_or(ESRCH),
+    }
+}
+pub fn policy(tid: i32, new: Option<i32>, param: usize) -> Res {
+    let p = by_tid(tid)?;
+    let prio: i32 = user::get(param)?;
+    let kind = new.map_or(p.policy.get().0, |n| n & !0x4000_0000);
+    let ok = match kind {
+        0 | 3 | 5 => prio == 0,
+        1 | 2 => (1..=99).contains(&prio),
+        _ => false,
+    };
+    if !ok {
+        return Err(EINVAL);
+    }
+    if kind != 0 && kind != 3 && kind != 5 && proc::cred().euid != 0 {
+        return Err(EPERM);
+    }
+    p.policy.set((kind, prio));
+    Ok(0)
+}
+/// getpriority and setpriority. The call returns 20 - niceness.
+pub fn priority(kind: usize, id: i32, new: Option<i32>) -> Res {
+    let me = sched::current().proc.clone();
+    let hit: Vec<Arc<Process>> = match kind {
+        0 => by_tid(id).into_iter().collect(),
+        1 => proc::all().into_iter().filter(|p| p.pgid.get() == if id == 0 { me.pgid.get() } else { id }).collect(),
+        2 => {
+            let uid = if id == 0 { proc::cred().uid } else { id as u32 };
+            proc::all().into_iter().filter(|p| p.leader().is_some_and(|l| l.cred.lock().uid == uid)).collect()
+        }
+        _ => return Err(EINVAL),
+    };
+    if hit.is_empty() {
+        return Err(ESRCH);
+    }
+    let Some(n) = new else { return Ok(hit.iter().map(|p| 20 - p.nice.get()).max().unwrap() as usize) };
+    let n = n.clamp(-20, 19);
+    for p in hit {
+        if n < p.nice.get() && proc::cred().euid != 0 {
+            return Err(EACCES);
+        }
+        p.nice.set(n);
+    }
+    Ok(0)
+}
 pub fn setpgid(pid: i32, pgid: i32) -> Res {
     let me = &sched::current().proc;
     let p = other(pid)?;

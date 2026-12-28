@@ -226,7 +226,7 @@ fn transfer(from: &File, to: &File, mut foff: Option<u64>, mut toff: Option<u64>
 pub fn sendfile(out: usize, inp: usize, off: usize, len: usize) -> Res {
     let (o, i) = (file(out)?, file(inp)?);
     let len = len.min(0x7fff_f000);
-    let at = if off != 0 { Some(user::get::<u64>(off)?) } else { None };
+    let at = if off != 0 { Some(offset(user::get::<usize>(off)?)?) } else { None };
     let n = transfer(&i, &o, at, None, len)?;
     if let Some(a) = at {
         user::put(off, a + n as u64)?;

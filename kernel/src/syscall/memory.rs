@@ -87,6 +87,17 @@ pub fn mremap(a: [usize; 6]) -> Res {
     }
     sched::current().space().ok_or(EINVAL)?.remap(a[0], a[1], a[2], flags & 1 != 0, fixed)
 }
+/// Is all of this range mapped?
+pub fn mapped(addr: usize, len: usize) -> Res<()> {
+    let s = sched::current().space().ok_or(EINVAL)?;
+    let i = s.inner.lock();
+    let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
+    let mut at = addr;
+    while at < end {
+        at = i.area_at(at).ok_or(ENOMEM)?.1.end;
+    }
+    Ok(())
+}
 pub fn mincore(addr: usize, len: usize, out: usize) -> Res {
     if addr % PAGE != 0 {
         return Err(EINVAL);

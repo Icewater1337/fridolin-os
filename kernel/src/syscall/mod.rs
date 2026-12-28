@@ -199,7 +199,8 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         getxattr => files::getxattr(a[0], a[1], true),
         lgetxattr => files::getxattr(a[0], a[1], false),
         fgetxattr => file(a[0]).and_then(|_| Err(ENODATA)),
-        listxattr | llistxattr => files::path_only(a[0]).map(|_| 0),
+        listxattr => files::path_only(a[0]).map(|_| 0),
+        llistxattr => files::getxattr(a[0], 0, false).or_else(|e| if e == ENODATA { Ok(0) } else { Err(e) }),
         flistxattr => file(a[0]).map(|_| 0),
         setxattr | lsetxattr | fsetxattr => Err(EOPNOTSUPP),
         removexattr | lremovexattr | fremovexattr => Err(ENODATA),
@@ -269,7 +270,12 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         madvise => memory::madvise(a[0], a[1], a[2] as i32),
         mremap => memory::mremap(a),
         brk => Ok(t.space().ok_or(EINVAL)?.set_brk(a[0])),
-        msync => Ok(0),
+        msync => {
+            if a[0] % crate::mm::PAGE != 0 || a[2] & !7 != 0 || a[2] & 5 == 5 {
+                return Err(EINVAL);
+            }
+            memory::mapped(a[0], a[1]).map(|_| 0)
+        }
         mincore => memory::mincore(a[0], a[1], a[2]),
         mlock | munlock | mlockall | munlockall | mlock2 => Ok(0),
         membarrier => match a[0] {
@@ -332,25 +338,39 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         prctl => process::prctl(a),
         arch_prctl => process::arch_prctl(a[0], a[1]),
         personality => Ok(0),
-        getpriority => Ok(20),
-        setpriority | ioprio_set | sched_setparam | sched_setscheduler => Ok(0),
+        getpriority => process::priority(a[0], a[1] as i32, None),
+        setpriority => process::priority(a[0], a[1] as i32, Some(a[2] as i32)),
+        ioprio_set => Ok(0),
         ioprio_get => Ok(0),
         sched_yield => {
             sched::yield_now(true);
             Ok(0)
         }
-        sched_getscheduler => Ok(0),
-        sched_getparam => user::put(a[1], 0i32).map(|_| 0),
-        sched_get_priority_max | sched_get_priority_min => Ok(if matches!(a[0], 1 | 2) { if n == sched_get_priority_max { 99 } else { 1 } } else { 0 }),
+        sched_getscheduler => Ok(process::by_tid(a[0] as i32)?.policy.get().0 as usize),
+        sched_getparam => user::put(a[1], process::by_tid(a[0] as i32)?.policy.get().1).map(|_| 0),
+        sched_setscheduler => process::policy(a[0] as i32, Some(a[1] as i32), a[2]),
+        sched_setparam => process::policy(a[0] as i32, None, a[1]),
+        sched_get_priority_max | sched_get_priority_min => match a[0] {
+            1 | 2 => Ok(if n == sched_get_priority_max { 99 } else { 1 }),
+            0 | 3 | 5 | 6 => Ok(0),
+            _ => Err(EINVAL),
+        },
         sched_rr_get_interval => user::put(a[1], [0i64, 4_000_000]).map(|_| 0),
         sched_getaffinity => {
+            process::by_tid(a[0] as i32)?;
             if a[1] < 8 {
                 return Err(EINVAL);
             }
             user::put(a[2], 1u64)?;
             Ok(8)
         }
-        sched_setaffinity => Ok(0),
+        sched_setaffinity => {
+            process::by_tid(a[0] as i32)?;
+            if a[1] == 0 || user::get::<u8>(a[2])? & 1 == 0 {
+                return Err(EINVAL); // there is only processor 0 so far
+            }
+            Ok(0)
+        }
         getcpu => {
             for p in [a[0], a[1]] {
                 if p != 0 {

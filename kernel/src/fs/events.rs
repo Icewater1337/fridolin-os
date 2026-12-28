@@ -210,7 +210,16 @@ pub fn pidfd(p: Arc<Process>, flags: u32) -> Arc<File> {
     anon_file(Arc::new(PidFd(p)), "[pidfd]", flags | O_RDWR)
 }
 pub fn pidfd_process(f: &File) -> Res<Arc<Process>> {
-    f.ops.any().downcast_ref::<PidFd>().map(|p| p.0.clone()).ok_or(EBADF)
+    if let Some(p) = f.ops.any().downcast_ref::<PidFd>() {
+        return Ok(p.0.clone());
+    }
+    // A process's folder in /proc stands for it too.
+    if f.dentry.inode.stat().dev == super::procfs::DEVICE {
+        if let Some(p) = core::str::from_utf8(&f.dentry.name()).ok().and_then(|n| n.parse().ok()).and_then(crate::proc::process) {
+            return Ok(p);
+        }
+    }
+    Err(EBADF)
 }
 impl Ops for PidFd {
     fn poll(&self, _: &File) -> u32 {

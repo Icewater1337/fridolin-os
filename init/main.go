@@ -30,8 +30,8 @@ func main() {
 	} else {
 		args = []string{"/bin/bash", "-l"}
 	}
-	// Ctrl-C belongs to the job.
-	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGHUP)
+	// Ctrl-C belongs to the job. Caught, not ignored: the job would inherit that.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGHUP)
 	con, err := os.OpenFile("/dev/console", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		con = os.Stdin

@@ -449,10 +449,12 @@ impl P {
         })
     }
 }
+/// The device number files here carry.
+pub const DEVICE: u64 = 15;
 struct Static(&'static str, u64);
 impl Inode for Static {
     fn stat(&self) -> Stat {
-        Stat { dev: 15, ino: self.1, mode: S_IFREG | 0o444, nlink: 1, ..now() }
+        Stat { dev: DEVICE, ino: self.1, mode: S_IFREG | 0o444, nlink: 1, ..now() }
     }
     fn open(&self, _: &Arc<Dentry>, _: u32) -> Res<Option<Arc<dyn Ops>>> {
         Ok(Some(Arc::new(Snapshot(self.0.as_bytes().to_vec(), None))))
@@ -502,7 +504,7 @@ impl Inode for P {
             _ => None,
         };
         let (uid, gid) = owner.map_or((0, 0), |c| (c.euid, c.egid));
-        Stat { dev: 15, ino: self.ino, mode, nlink, uid, gid, ..now() }
+        Stat { dev: DEVICE, ino: self.ino, mode, nlink, uid, gid, ..now() }
     }
     fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
         match &self.node {
@@ -673,7 +675,7 @@ fn pid_entries(ino: u64) -> Vec<Entry> {
 struct ThreadFolder(Weak<Process>, Weak<Thread>, u64);
 impl Inode for ThreadFolder {
     fn stat(&self) -> Stat {
-        Stat { dev: 15, ino: self.2, mode: S_IFDIR | 0o555, nlink: 2, ..now() }
+        Stat { dev: DEVICE, ino: self.2, mode: S_IFDIR | 0o555, nlink: 2, ..now() }
     }
     fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
         if let Some(i) = TEXTS.iter().position(|e| e.0.as_bytes() == name) {
@@ -701,7 +703,7 @@ impl Inode for ThreadFolder {
 struct Ns(u64);
 impl Inode for Ns {
     fn stat(&self) -> Stat {
-        Stat { dev: 15, ino: self.0, mode: S_IFDIR | 0o511, nlink: 2, ..now() }
+        Stat { dev: DEVICE, ino: self.0, mode: S_IFDIR | 0o511, nlink: 2, ..now() }
     }
     fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
         let i = NAMESPACES.iter().position(|n| n.as_bytes() == name).ok_or(ENOENT)?;

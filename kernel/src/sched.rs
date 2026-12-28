@@ -72,7 +72,13 @@ pub fn need_resched() -> bool {
 }
 /// Sets the timer before a program continues.
 pub fn arm() {
-    time::arm(if QUEUE.get().is_empty() { None } else { Some(SLICE_END.get()) });
+    let mut end = if QUEUE.get().is_empty() { u64::MAX } else { SLICE_END.get() };
+    for c in &current().proc.cpu_clocks {
+        if c.get().0 > 0 {
+            end = end.min(current().started.get() + c.get().0);
+        }
+    }
+    time::arm((end != u64::MAX).then_some(end));
 }
 
 fn account(t: &Thread) {
@@ -80,8 +86,32 @@ fn account(t: &Thread) {
     let used = now - t.started.get();
     t.started.set(now);
     t.used.set(t.used.get() + used);
-    t.vrun.set(t.vrun.get() + used);
+    t.vrun.set(t.vrun.get() + used * WEIGHT[(t.proc.nice.get() + 20) as usize] as u64 / 1024);
+    crate::signal::cpu_clocks(&t.proc, used);
 }
+/// For timers that count processor time: brings the counts up to date.
+pub fn charge() {
+    account(current());
+}
+/// How fast a thread uses up its share, by niceness: 1024 is the normal pace,
+/// each step up is a quarter faster.
+const WEIGHT: [u32; 40] = {
+    let mut w = [1024; 40];
+    let mut i = 21;
+    while i < 40 {
+        w[i] = w[i - 1] * 5 / 4;
+        i += 1;
+    }
+    i = 19;
+    loop {
+        w[i] = w[i + 1] * 4 / 5;
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    w
+};
 /// Lets others run; the caller stays runnable.
 pub fn yield_now(last: bool) {
     let t = current_arc();

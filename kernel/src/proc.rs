@@ -180,6 +180,10 @@ pub struct Process {
     pub oom_adj: Var<i32>,
     pub timers: Mutex<signal::Timers>,
     pub did_exec: Var<bool>,
+    pub nice: Var<i32>,
+    pub policy: Var<(i32, i32)>, // as asked for; all threads are treated alike
+    /// setitimer for processor time: what is left and the interval.
+    pub cpu_clocks: [Var<(u64, u64)>; 2],
 }
 impl Process {
     pub fn cpu_ns(&self) -> u64 {
@@ -309,6 +313,9 @@ fn new_process(pid: i32, limits: [(u64, u64); 16]) -> Process {
         oom_adj: Var::new(0),
         timers: Mutex::new(signal::Timers::new()),
         did_exec: Var::new(false),
+        nice: Var::new(0),
+        policy: Var::new((0, 0)),
+        cpu_clocks: [Var::new((0, 0)), Var::new((0, 0))],
     }
 }
 fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread> {
@@ -432,6 +439,8 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
         p.sid.set(me.proc.sid.get());
         *p.tty.lock() = me.proc.tty.lock().clone();
         *p.exe.lock() = me.proc.exe.lock().clone();
+        p.nice.set(me.proc.nice.get());
+        p.policy.set(me.proc.policy.get());
         p.exit_signal.set(a.signal);
         p.oom_adj.set(me.proc.oom_adj.get());
         p.dumpable.set(me.proc.dumpable.get());
@@ -546,6 +555,9 @@ pub fn before_user(f: &mut TrapFrame) {
             }
             t.state.set(State::Running);
             continue;
+        }
+        if t.proc.cpu_clocks.iter().any(|c| c.get().0 > 0) {
+            sched::charge();
         }
         if t.attention.get() {
             if signal::deliver(f) {

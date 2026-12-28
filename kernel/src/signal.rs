@@ -19,6 +19,8 @@ pub const SIGKILL: i32 = 9;
 pub const SIGSEGV: i32 = 11;
 pub const SIGPIPE: i32 = 13;
 pub const SIGALRM: i32 = 14;
+pub const SIGVTALRM: i32 = 26;
+pub const SIGPROF: i32 = 27;
 pub const SIGCHLD: i32 = 17;
 pub const SIGCONT: i32 = 18;
 pub const SIGSTOP: i32 = 19;
@@ -522,6 +524,18 @@ pub fn new_timer(p: &Arc<Process>, clock: i32, signo: i32, value: Option<u64>, t
 }
 pub fn alarm(p: &Arc<Process>) -> Arc<Timer> {
     p.timers.lock().alarm.get_or_insert_with(|| Timer::new(p, -1, 1, SIGALRM, 0, 0)).clone()
+}
+/// The setitimer clocks that count processor time.
+pub fn cpu_clocks(p: &Arc<Process>, used: u64) {
+    for (c, signo) in p.cpu_clocks.iter().zip([SIGVTALRM, SIGPROF]) {
+        let (left, every) = c.get();
+        if left > used {
+            c.set((left - used, every));
+        } else if left > 0 {
+            c.set((every, every));
+            to_process(p, Info::kernel(signo));
+        }
+    }
 }
 pub fn stop_timers(p: &Process) {
     let (a, l) = {
