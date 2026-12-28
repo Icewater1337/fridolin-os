@@ -1,0 +1,23 @@
+# The checks, cheapest first: name, seconds allowed under emulation, command.
+# Each runs in a virtual machine of its own; exit status 0 is a pass.
+# @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take.
+boot            40   true
+shell           90   /tests/shell.sh
+calls          120   python3 /tests/calls.py
+git            100   /tests/git.sh
+node            90   node /tests/node.js
+memory         120   /tests/memory.sh
+claude         @TIME@ /tests/claude-run/scripted.sh @RUNS@
+claude-terminal 120  SLOW=3 /tests/claude-run/interactive.sh
+claude-mcp      90   /tests/claude-run/mcp.sh
+claude-three   150   /tests/claude-run/three.sh
+py-system      240   /tests/python.sh test_os test_posix test_select test_epoll test_poll test_mmap test_fcntl test_openpty test_pty test_ioctl test_tempfile test_shutil test_glob
+py-signal      240   /tests/python.sh test_signal test_threadsignals
+py-subprocess  240   /tests/python.sh test_subprocess
+py-server      240   /tests/python.sh test_selectors test_socketserver test_smtplib test_ftplib test_httpservers test_urllib2_localnet
+py-socket      240   /tests/python.sh -i *UDPLITE* -i *AncillaryUDP6* test_socket
+py-asyncio     240   /tests/python.sh test_asyncio.test_events test_asyncio.test_unix_events test_asyncio.test_selector_events test_asyncio.test_streams test_asyncio.test_subprocess
+py-thread      240   /tests/python.sh test_threading test_thread test_file test_fileio test_largefile test_pathlib test_resource test_time test_wait3 test_wait4 test_stat
+py-io          240   /tests/python.sh test_io
+py-multi       240   /tests/python.sh -m WithProcesses* test_multiprocessing_fork
+py-multi2      240   /tests/python.sh -m WithManager* -m WithThreads* -m Test* test_multiprocessing_fork

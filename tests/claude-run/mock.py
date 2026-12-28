@@ -21,8 +21,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if not self.path.startswith("/v1/messages"): return self.j({})
         s=json.dumps(d.get("messages",[]))
         tools=[t.get("name") for t in d.get("tools",[])]
+        place=re.search(r"work in (/work/\w+)",s); place=place.group(1) if place else "/work"
         if "Bash" in tools and "tool_result" not in s:
-            blocks=[("tool_use","t1","Bash",{"command":"cd /work && git init -q . && echo hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.com commit -qm x && git log --oneline && ls -la | grep a.txt && python3 -c 'print(6*7)' && node -e 'console.log(1+1)'","description":"try"})]; stop="tool_use"
+            blocks=[("tool_use","t1","Bash",{"command":"cd "+place+" && git init -q . && echo hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.com commit -qm x && git log --oneline && ls -la | grep a.txt && python3 -c 'print(6*7)' && node -e 'console.log(1+1)'","description":"try"})]; stop="tool_use"
         else: blocks=[("text",verdict(d.get("messages",[])))]; stop="end_turn"
         ev=[("message_start",{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":d.get("model","x"),"content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":1,"output_tokens":1}}})]
         for i,b in enumerate(blocks):

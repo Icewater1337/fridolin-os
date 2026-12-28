@@ -48,7 +48,7 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
         if !d.is_dir() {
             return Err(ENOTDIR);
         }
-        let f = Ram::nameless(0);
+        let f = Ram::nameless_on(d.inode.stat().dev, 0);
         let i: Arc<dyn fs::Inode> = f;
         i.set_attr(Attr { mode: Some(mode & 0o7777 & !place.umask), uid: Some(cred.fsuid), gid: Some(cred.fsgid), ..Default::default() })?;
         let l = fs::label(i, format!("/tmp/#{} (deleted)", fs::new_ino()));

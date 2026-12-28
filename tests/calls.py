@@ -1,0 +1,247 @@
+#!/usr/bin/python3
+# Asks the kernel for things Python's own tests do not cover, straight through
+# the C library. Runs on Linux too: Linux is the reference.
+import ctypes, errno, fcntl, mmap, os, platform, resource, select, signal, socket, struct, subprocess, sys, tempfile, threading, time, traceback
+C = ctypes.CDLL(None, use_errno=True)
+C.mmap.restype = C.mremap.restype = ctypes.c_void_p
+C.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+C.mremap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
+C.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+C.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+C.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+C.sbrk.restype = ctypes.c_void_p; C.sbrk.argtypes = [ctypes.c_long]
+X86 = platform.machine() == "x86_64"
+NR = dict(futex=202, set_robust_list=273, tgkill=234, gettid=186, close_range=436, clone3=435, pidfd_open=434, renameat2=316, statx=332, membarrier=324) if X86 else \
+     dict(futex=98, set_robust_list=99, tgkill=131, gettid=178, close_range=436, clone3=435, pidfd_open=434, renameat2=276, statx=291, membarrier=283)
+P = 4096; R, W, X = 1, 2, 4; SHARED, PRIVATE, FIXED, ANON, NOREPLACE = 1, 2, 16, 32, 0x100000
+FAILED = 2**64 - 1
+
+def syscall(name, *a):
+    r = C.syscall(NR[name], *[ctypes.c_long(x) if isinstance(x, int) else x for x in a])
+    return -ctypes.get_errno() if r == -1 else r
+def need(ok, what=""):
+    if not ok: raise AssertionError(what)
+def new(pages, prot=R | W, flags=PRIVATE | ANON, fd=-1, off=0, at=0):
+    a = C.mmap(at, pages * P, prot, flags, fd, off)
+    if a == FAILED: raise OSError(ctypes.get_errno(), "mmap")
+    return a
+def put(a, b): ctypes.memmove(a, b, len(b))
+def get(a, n): return ctypes.string_at(a, n)
+def child(f):
+    """Runs f in a child; returns its exit status as wait gives it."""
+    p = os.fork()
+    if p == 0:
+        signal.alarm(20)
+        try: f(); os._exit(0)
+        except BaseException: traceback.print_exc(); os._exit(99)
+    return os.waitpid(p, 0)[1]
+def dies(sig, f):
+    s = child(f); need(os.WIFSIGNALED(s) and os.WTERMSIG(s) == sig, f"status {s:#x} instead of signal {sig}")
+
+TESTS = []
+def test(f): TESTS.append(f); return f
+
+@test
+def memory_moves_and_grows():
+    a = new(4); put(a, b"one"); put(a + 3 * P, b"four")
+    b = C.mremap(a, 4 * P, 64 * P, 1, None); need(b != FAILED)
+    need(get(b, 3) == b"one" and get(b + 3 * P, 4) == b"four" and get(b + 63 * P, 4) == bytes(4))
+    b2 = C.mremap(b, 64 * P, 2 * P, 0, None); need(b2 == b and get(b, 3) == b"one")
+    hole = new(8); C.munmap(hole, 8 * P)
+    c = C.mremap(b, 2 * P, 2 * P, 3, hole); need(c == hole and get(c, 3) == b"one")
+    dies(signal.SIGSEGV, lambda: get(b, 1))
+    C.munmap(c, 2 * P)
+@test
+def memory_protection():
+    a = new(3); put(a + P, b"x"); need(C.mprotect(a + P, P, R) == 0)
+    need(get(a + P, 1) == b"x"); dies(signal.SIGSEGV, lambda: put(a + P, b"y"))
+    C.mprotect(a + P, P, 0); dies(signal.SIGSEGV, lambda: get(a + P, 1))
+    C.mprotect(a + P, P, R | W); need(get(a + P, 1) == b"x"); put(a + P, b"z"); C.munmap(a, 3 * P)
+    code = new(1); put(code, b"\xc3" if X86 else b"\xc0\x03\x5f\xd6")
+    dies(signal.SIGSEGV, lambda: ctypes.CFUNCTYPE(None)(code)())
+    C.mprotect(code, P, R | X); ctypes.CFUNCTYPE(None)(code)()
+@test
+def memory_fixed_places():
+    a = new(4); put(a, b"old"); ctypes.set_errno(0)
+    need(C.mmap(a, P, R | W, PRIVATE | ANON | NOREPLACE, -1, 0) == FAILED and ctypes.get_errno() == errno.EEXIST)
+    need(new(1, at=a, flags=PRIVATE | ANON | FIXED) == a and get(a, 3) == bytes(3)); C.munmap(a, 4 * P)
+@test
+def memory_given_back():
+    a = new(8); put(a, b"q" * 8 * P); need(C.madvise(a + P, 2 * P, 4) == 0)
+    need(get(a, 1) == b"q" and get(a + P, 2 * P) == bytes(2 * P) and get(a + 3 * P, 1) == b"q")
+    need(C.madvise(a, 8 * P, 18) == 0)                  # wipe on fork
+    def f(): need(get(a, 1) == b"\0")
+    need(child(f) == 0 and get(a, 1) == b"q"); C.madvise(a, 8 * P, 19)
+    need(C.madvise(a, 8 * P, 10) == 0); dies(signal.SIGSEGV, lambda: get(a, 1)); C.munmap(a, 8 * P)
+@test
+def memory_copied_on_write():
+    a = new(16); put(a, b"parent" * 1000); r, w = os.pipe()
+    def f():
+        put(a, b"child!"); os.write(w, get(a, 12))
+        need(child(lambda: (need(get(a, 12) == b"child!parent"), put(a, b"grand!"))) == 0 and get(a, 6) == b"child!")
+    need(child(f) == 0 and os.read(r, 99) == b"child!parent" and get(a, 12) == b"parentparent"); C.munmap(a, 16 * P)
+@test
+def memory_shared():
+    a = new(2, flags=SHARED | ANON)
+    need(child(lambda: put(a, b"seen")) == 0 and get(a, 4) == b"seen"); C.munmap(a, 2 * P)
+@test
+def files_in_memory():
+    with tempfile.TemporaryFile() as f:
+        f.write(b"a" * P + b"b" * 100); f.flush(); fd = f.fileno()
+        s, p = new(2, flags=SHARED, fd=fd), new(2, flags=PRIVATE, fd=fd)
+        put(s, b"S"); need(os.pread(fd, 2, 0) == b"Sa" and get(p, 2) == b"Sa")
+        put(p, b"P"); need(os.pread(fd, 1, 0) == b"S" and get(s, 1) == b"S" and get(p, 1) == b"P")
+        need(get(s + P + 100, 10) == bytes(10))
+        os.pwrite(fd, b"W", 1); need(get(s + 1, 1) == b"W" and get(p + 1, 1) == b"a")
+        os.ftruncate(fd, 10); dies(signal.SIGBUS, lambda: get(s + P, 1)); need(get(s + 10, 5) == bytes(5))
+        C.munmap(s, 2 * P); C.munmap(p, 2 * P)
+@test
+def files_with_holes():
+    with tempfile.TemporaryFile() as f:
+        fd = f.fileno(); os.pwrite(fd, b"end", 10 << 20); need(os.stat(fd).st_size == (10 << 20) + 3)
+        need(os.pread(fd, 100, 5 << 20) == bytes(100)); os.posix_fallocate(fd, 0, 20 << 20); need(os.stat(fd).st_size == 20 << 20)
+        os.pwrite(fd, b"x" * 3 * P, 0); need(C.fallocate(fd, 3, ctypes.c_long(P), ctypes.c_long(P)) == 0)
+        need(os.pread(fd, 3 * P, 0) == b"x" * P + bytes(P) + b"x" * P)
+@test
+def memory_ends():
+    # A program that takes too much is told so or ended; the system goes on.
+    def f():
+        resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+        try: bytearray(2 << 30); os._exit(1)
+        except MemoryError: pass
+    need(child(f) == 0)
+@test
+def stack_grows():
+    def f():
+        def down(n): return 0 if n == 0 else 1 + down(n - 1)
+        threading.stack_size(64 << 20); sys.setrecursionlimit(10**6); t = threading.Thread(target=down, args=(30000,)); t.start(); t.join()
+    need(child(f) == 0)
+    need(subprocess.run(["bash", "-c", "f() { [ $1 = 0 ] || f $(($1-1)); }; f 3000"]).returncode == 0)
+@test
+def signals_on_their_own_stack():
+    import faulthandler
+    r = subprocess.run([sys.executable, "-c", "import faulthandler; faulthandler.enable(); faulthandler._stack_overflow()"], capture_output=True)
+    need(r.returncode == -signal.SIGSEGV and b"Fatal Python error" in r.stderr, r)
+@test
+def signals_keep_registers():
+    # Interrupts a computation in floating point thousands of times.
+    n = [0]
+    def h(*a): n[0] += 1; sum(i * 0.1 for i in range(10))
+    old = signal.signal(signal.SIGALRM, h); signal.setitimer(signal.ITIMER_REAL, 0.0005, 0.0005)
+    first = sum(i * 1.1 for i in range(200000))
+    for _ in range(12): need(sum(i * 1.1 for i in range(200000)) == first)
+    signal.setitimer(signal.ITIMER_REAL, 0); signal.signal(signal.SIGALRM, old); need(n[0] > 20, n[0])
+@test
+def signals_with_values():
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGRTMIN, signal.SIGUSR1])
+    for v in (7, 8, 9): need(C.sigqueue(os.getpid(), int(signal.SIGRTMIN), ctypes.c_void_p(v)) == 0)
+    os.kill(os.getpid(), signal.SIGUSR1); os.kill(os.getpid(), signal.SIGUSR1)
+    got = [signal.sigtimedwait([signal.SIGRTMIN, signal.SIGUSR1], 1) for _ in range(4)]
+    need([g.si_signo for g in got].count(signal.SIGRTMIN) == 3 and got[0].si_pid == os.getpid())
+    need(signal.sigtimedwait([signal.SIGRTMIN, signal.SIGUSR1], 0.01) is None)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGRTMIN, signal.SIGUSR1])
+@test
+def futexes():
+    m = mmap.mmap(-1, P); a = ctypes.addressof(ctypes.c_int.from_buffer(m)); ctypes.c_int.from_address(a).value = 5
+    need(syscall("futex", a, 0, 4, None, None, 0) == -errno.EAGAIN)
+    t = struct.pack("qq", 0, 20_000_000); s = time.monotonic()
+    need(syscall("futex", a, 0, 5, t, None, 0) == -errno.ETIMEDOUT and time.monotonic() - s >= 0.02)
+    p = os.fork()
+    if p == 0: os._exit(0 if syscall("futex", a, 0, 5, struct.pack("qq", 5, 0), None, 0) == 0 else 1)
+    while syscall("futex", a, 1, 1, None, None, 0) == 0: time.sleep(0.001)
+    need(os.waitpid(p, 0)[1] == 0)
+    # A robust one: its owner dies, the kernel says so.
+    def f():
+        head = (ctypes.c_long * 3)(); node = a + 64
+        ctypes.c_long.from_address(node).value = ctypes.addressof(head); head[0] = node; head[1] = 8; head[2] = 0
+        ctypes.c_uint.from_address(node + 8).value = os.getpid(); need(syscall("set_robust_list", ctypes.addressof(head), 24) == 0); os.kill(os.getpid(), 9)
+    pid_was = child(f); need(os.WTERMSIG(pid_was) == 9 and ctypes.c_uint.from_address(a + 72).value & 0x40000000, "owner died")
+@test
+def files_renamed_and_kept():
+    d = tempfile.mkdtemp().encode(); a, b = d + b"/a", d + b"/b"; open(a, "w").write("A"); open(b, "w").write("B")
+    need(syscall("renameat2", -100, a, -100, b, 1) == -errno.EEXIST); need(syscall("renameat2", -100, a, -100, b, 2) == 0)
+    need(open(a).read() == "B" and open(b).read() == "A")
+    f = open(a); os.rename(b, a); need(f.read() == "B" and os.fstat(f.fileno()).st_nlink == 0 and os.listdir(d) == [b"a"])
+    fd = os.open(d, os.O_TMPFILE | os.O_RDWR, 0o600); os.write(fd, b"later"); need(C.linkat(-100, b"/proc/self/fd/%d" % fd, -100, d + b"/c", 0x400) == 0); need(open(d + b"/c").read() == "later")
+@test
+def files_passed_between_processes():
+    a, b = socket.socketpair(); r, w = os.pipe()
+    def f(): socket.send_fds(b, [b"take"], [w]); 
+    need(child(f) == 0); os.close(w); m, fds, _, _ = socket.recv_fds(a, 10, 4); need(m == b"take" and len(fds) == 1)
+    os.write(fds[0], b"through"); need(os.read(r, 10) == b"through"); os.close(fds[0]); need(os.read(r, 1) == b"")
+@test
+def files_closed_in_a_range():
+    def f():
+        l = [os.dup(1) for _ in range(20)]; need(syscall("close_range", l[3], l[9], 0) == 0)
+        for i, x in enumerate(l):
+            try: os.fstat(x); need(not 3 <= i <= 9)
+            except OSError: need(3 <= i <= 9)
+    need(child(f) == 0)
+@test
+def processes_as_files():
+    p = os.fork()
+    if p == 0: time.sleep(0.05); os._exit(3)
+    fd = os.pidfd_open(p); q = select.poll(); q.register(fd, select.POLLIN); need(q.poll(5) == [] and len(q.poll(5000)) == 1)
+    i = os.waitid(os.P_PIDFD, fd, os.WEXITED); need(i.si_status == 3 and i.si_pid == p); os.close(fd)
+@test
+def orphans_and_groups():
+    r, w = os.pipe()
+    def f():
+        if os.fork() == 0:
+            while os.getppid() != 1 and os.path.exists(f"/proc/{os.getppid()}") and time.monotonic() < end: time.sleep(0.005)
+            os.write(w, b"%d" % os.getppid()); os._exit(0)
+    end = time.monotonic() + 1; need(child(f) == 0); need(int(os.read(r, 9)) >= 1)
+    p = subprocess.Popen(["sh", "-c", "sleep 50 & sleep 50 & wait"], start_new_session=True); time.sleep(0.1)
+    os.killpg(p.pid, signal.SIGTERM); need(p.wait(5) == -signal.SIGTERM)
+@test
+def stop_and_continue():
+    p = subprocess.Popen(["sleep", "0.2"]); os.kill(p.pid, signal.SIGSTOP)
+    need(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1])); os.kill(p.pid, signal.SIGCONT)
+    need(os.WIFCONTINUED(os.waitpid(p.pid, os.WCONTINUED)[1]) and p.wait(5) == 0)
+@test
+def folders_watched():
+    d = tempfile.mkdtemp(); fd = C.inotify_init1(0o4000); need(C.inotify_add_watch(fd, d.encode(), 0xfff) > 0)
+    open(d + "/new", "w").write("x"); os.rename(d + "/new", d + "/newer"); os.unlink(d + "/newer")
+    b = os.read(fd, 4096); seen = []
+    while b:
+        _, mask, cookie, n = struct.unpack("iIII", b[:16]); seen.append((mask, b[16:16 + n].rstrip(b"\0"))); b = b[16 + n:]
+    masks = [m for m, _ in seen]; need([m for m in masks if m not in (0x20,)] == [0x100, 2, 8, 0x40, 0x80, 0x200], seen)
+@test
+def waiting_with_edges():
+    e = select.epoll(); a, b = socket.socketpair(); a.setblocking(False); e.register(a, select.EPOLLIN | select.EPOLLOUT | select.EPOLLET)
+    need(e.poll(0) == [(a.fileno(), select.EPOLLOUT)] and e.poll(0) == []); b.send(b"1"); need(e.poll(1) == [(a.fileno(), 5)] and e.poll(0) == [])
+    b.send(b"2"); need(e.poll(1)[0][1] & 1); b.close(); need(e.poll(1)[0][1] & select.EPOLLHUP)
+@test
+def terminals():
+    import pty, tty, termios
+    m, s = pty.openpty(); need(os.ttyname(s).startswith("/dev/pts/")); os.write(m, b"abc\x7fd\r"); need(os.read(s, 99) == b"abd\n")
+    os.write(s, b"x\n"); got = b""
+    while not got.endswith(b"x\r\n"): got += os.read(m, 99)
+    need(got == b"abc\b \bd\r\nx\r\n", got)
+    tty.setraw(s); os.write(m, b"\x03"); need(os.read(s, 9) == b"\x03")
+    p, fd = pty.fork()
+    if p == 0: signal.signal(signal.SIGWINCH, lambda *a: os._exit(5)); os.write(1, b"up"); time.sleep(10); os._exit(1)
+    need(os.read(fd, 9) == b"up"); fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 9, 0, 0)); need(os.WEXITSTATUS(os.waitpid(p, 0)[1]) == 5)
+@test
+def many_processes():
+    l = [os.fork() or os._exit(i % 100) for i in range(300)]
+    need(sorted(os.WEXITSTATUS(os.waitpid(p, 0)[1]) for p in l) == sorted(i % 100 for i in range(300)))
+@test
+def many_threads():
+    n = 200; b = threading.Barrier(n + 1); l = [threading.Thread(target=b.wait) for _ in range(n)]
+    for t in l: t.start()
+    b.wait(); [t.join() for t in l]
+@test
+def what_proc_tells():
+    s = dict(l.split(":", 1) for l in open("/proc/self/status")); need(int(s["Pid"]) == os.getpid() and int(s["VmRSS"].split()[0]) > 1000)
+    need(os.readlink("/proc/self/exe") == os.path.realpath(sys.executable) and b"calls.py" in open("/proc/self/cmdline", "rb").read())
+    a = new(5, prot=R); need(any(l.startswith("%x-" % a) or int(l.split("-")[0], 16) <= a < int(l.split("-")[1].split()[0], 16) for l in open("/proc/self/maps")))
+    need(int(open("/proc/meminfo").readline().split()[1]) > 100000 and len(open("/proc/self/stat").read().rsplit(")")[1].split()) == 50)
+
+only = sys.argv[1:]; bad = 0
+for f in TESTS:
+    if only and f.__name__ not in only: continue
+    sys.stdout.flush(); t = time.monotonic()
+    try: signal.alarm(60); f(); signal.alarm(0); print("ok   %-34s %4.0f ms" % (f.__name__, (time.monotonic() - t) * 1000))
+    except Exception as e: bad += 1; print("FAIL", f.__name__); traceback.print_exc(file=sys.stdout)
+print("CALLS PASS" if not bad else f"CALLS FAIL {bad}"); sys.exit(bool(bad))

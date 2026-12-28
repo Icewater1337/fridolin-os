@@ -81,7 +81,10 @@ impl Ram {
     }
     /// A file without a name: shared memory and memfd.
     pub fn nameless(len: u64) -> Arc<Ram> {
-        let f = Ram::make(1, Kind::File(Mutex::new(Data { len, base: (0, 0), pages: BTreeMap::new() })), S_IFREG | 0o600, 0, 0);
+        Self::nameless_on(1, len)
+    }
+    pub fn nameless_on(dev: u64, len: u64) -> Arc<Ram> {
+        let f = Ram::make(dev, Kind::File(Mutex::new(Data { len, base: (0, 0), pages: BTreeMap::new() })), S_IFREG | 0o600, 0, 0);
         f.meta.lock().nlink = 0;
         f
     }

@@ -1,0 +1,114 @@
+// check runs the steps of tests/steps.txt, each in a virtual machine of its
+// own, several at once, and ends with status 0 if all of them pass.
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type step struct {
+	name, command string
+	seconds       int
+}
+
+func main() {
+	arch := flag.String("arch", "amd64", "amd64 or arm64")
+	runs := flag.Int("runs", 3, "runs of Claude Code in a row")
+	jobs := flag.Int("j", max(1, min(runtime.NumCPU()/2, 5)), "machines at once")
+	mem := flag.String("mem", "2G", "memory of each machine")
+	flag.Parse()
+	only := flag.Args()
+
+	f, err := os.Open("tests/steps.txt")
+	if err != nil {
+		fail(err)
+	}
+	var steps []step
+	r := strings.NewReplacer("@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs))
+	for s := bufio.NewScanner(f); s.Scan(); {
+		w := strings.Fields(r.Replace(s.Text()))
+		if len(w) < 3 || w[0][0] == '#' {
+			continue
+		}
+		n, err := strconv.Atoi(w[1])
+		if err != nil {
+			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
+		}
+		if len(only) == 0 || slices.Contains(only, w[0]) {
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n})
+		}
+	}
+	if len(steps) == 0 {
+		fail(fmt.Errorf("no such check: %v", only))
+	}
+	logs := filepath.Join("out", "check-"+*arch)
+	if err := os.MkdirAll(logs, 0o755); err != nil {
+		fail(err)
+	}
+	fmt.Printf("%d checks on %s, %d at once, logs in %s\n", len(steps), *arch, *jobs, logs)
+	var wait sync.WaitGroup
+	var lock sync.Mutex
+	slots := make(chan bool, *jobs)
+	bad := 0
+	begin := time.Now()
+	for _, s := range steps {
+		wait.Add(1)
+		slots <- true
+		go func() {
+			defer func() { <-slots; wait.Done() }()
+			t := time.Now()
+			name := filepath.Join(logs, s.name+".log")
+			log, err := os.Create(name)
+			if err != nil {
+				fail(err)
+			}
+			defer log.Close()
+			c := exec.Command("out/vm", "-arch", *arch, "-mem", *mem, "-time", strconv.Itoa(s.seconds), "-job", s.command)
+			c.Stdout, c.Stderr = log, log
+			err = c.Run()
+			lock.Lock()
+			defer lock.Unlock()
+			took := time.Since(t).Seconds()
+			if err == nil {
+				fmt.Printf("ok    %-16s %5.0f s  %s\n", s.name, took, summary(name))
+				return
+			}
+			bad++
+			fmt.Printf("FAIL  %-16s %5.0f s  %v, see %s\n", s.name, took, err, name)
+		}()
+	}
+	wait.Wait()
+	if bad > 0 {
+		fmt.Printf("CHECK FAIL: %d of %d\n", bad, len(steps))
+		os.Exit(1)
+	}
+	fmt.Printf("CHECK PASS: %d of %d in %.0f s\n", len(steps), len(steps), time.Since(begin).Seconds())
+}
+
+// summary picks the line in which the step itself says how it went.
+func summary(name string) string {
+	b, _ := os.ReadFile(name)
+	last := ""
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.Contains(l, " PASS") || strings.HasPrefix(l, "Total tests:") || strings.HasPrefix(l, "Ran ") {
+			last = strings.TrimSpace(l)
+		}
+	}
+	return last
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "check:", err)
+	os.Exit(1)
+}

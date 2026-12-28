@@ -269,7 +269,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         mprotect => t.space().ok_or(EINVAL)?.protect(a[0], a[1], (a[2] & 7) as u8),
         madvise => memory::madvise(a[0], a[1], a[2] as i32),
         mremap => memory::mremap(a),
-        brk => Ok(t.space().ok_or(EINVAL)?.set_brk(a[0])),
+        brk => memory::brk(a[0]),
         msync => {
             if a[0] % crate::mm::PAGE != 0 || a[2] & !7 != 0 || a[2] & 5 == 5 {
                 return Err(EINVAL);
@@ -357,7 +357,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         },
         sched_rr_get_interval => user::put(a[1], [0i64, 4_000_000]).map(|_| 0),
         sched_getaffinity => {
-            process::by_tid(a[0] as i32)?;
+            process::by_tid(a[0] as i32).map_err(|_| ESRCH)?;
             if a[1] < 8 {
                 return Err(EINVAL);
             }
@@ -365,7 +365,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             Ok(8)
         }
         sched_setaffinity => {
-            process::by_tid(a[0] as i32)?;
+            process::by_tid(a[0] as i32).map_err(|_| ESRCH)?;
             if a[1] == 0 || user::get::<u8>(a[2])? & 1 == 0 {
                 return Err(EINVAL); // there is only processor 0 so far
             }

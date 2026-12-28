@@ -4,6 +4,27 @@ use crate::fs::{self, ram::Ram};
 use crate::mm::space::{Back, MapRequest, Tag, R, W};
 use crate::mm::{page_up, PAGE};
 
+/// Does the process stay within its limit with this much more?
+fn room(more: usize) -> Res<()> {
+    let limit = crate::proc::limit(9);
+    if limit == u64::MAX {
+        return Ok(());
+    }
+    let s = sched::current().space().ok_or(EINVAL)?;
+    let has = s.inner.lock().mapped_bytes();
+    if has.saturating_add(more) as u64 > limit {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+pub fn brk(to: usize) -> Res {
+    let s = sched::current().space().ok_or(EINVAL)?;
+    let now = s.inner.lock().brk;
+    if to > now && room(to - now).is_err() {
+        return Ok(now);
+    }
+    Ok(s.set_brk(to))
+}
 pub fn mmap(a: [usize; 6]) -> Res {
     let [addr, len, prot, flags, fd, off] = a;
     let shared = match flags & 0xf {
@@ -15,6 +36,7 @@ pub fn mmap(a: [usize; 6]) -> Res {
         return Err(EINVAL);
     }
     let prot = (prot & 7) as u8;
+    room(len)?;
     let back = if flags & 0x20 != 0 {
         if shared {
             // Memory shared with children: a file without a name.
@@ -85,6 +107,7 @@ pub fn mremap(a: [usize; 6]) -> Res {
     if fixed.is_some() && flags & 1 == 0 {
         return Err(EINVAL);
     }
+    room(a[2].saturating_sub(a[1]))?;
     sched::current().space().ok_or(EINVAL)?.remap(a[0], a[1], a[2], flags & 1 != 0, fixed)
 }
 /// Is all of this range mapped?

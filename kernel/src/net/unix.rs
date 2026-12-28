@@ -385,7 +385,7 @@ impl Ops for Unix {
             0x541b if self.packets() => self.inbox.q.lock().0.front().map_or(0, |d| d.data.len()),
             0x541b => self.conn().map_or(0, |c| c.waiting()),
             0x5411 => self.conn().map_or(0, |c| c.unsent()),
-            _ => return Err(ENOTTY),
+            _ => return super::inet::interface_ioctl(cmd, arg),
         };
         crate::mm::user::put(arg, n as i32)?;
         Ok(0)

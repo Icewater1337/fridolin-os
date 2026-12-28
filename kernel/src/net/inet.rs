@@ -548,7 +548,7 @@ impl Ops for Udp {
     }
 }
 /// The old way to ask about network cards: there is only "lo".
-fn interface_ioctl(cmd: u32, arg: usize) -> Res {
+pub fn interface_ioctl(cmd: u32, arg: usize) -> Res {
     use crate::mm::user;
     let mut req = [0u8; 40];
     if cmd == 0x8912 {
