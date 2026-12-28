@@ -145,6 +145,11 @@ impl Inner {
         let mut n = 0;
         let mut any = false;
         let zero = *ZERO.get();
+        let root = self.pt.root;
+        // While another processor runs this program, a page may be used again
+        // only when that one has forgotten the old entry.
+        let shared = crate::smp::others_use(root);
+        let mut late: Vec<Frame> = Vec::new();
         self.pt.each(start, end, |_, e| {
             let pa = pte::addr(*e);
             *e = 0;
@@ -152,12 +157,20 @@ impl Inner {
             if pa != zero {
                 n += 1;
             }
-            drop(unsafe { Frame::from_raw(pa) });
+            let f = unsafe { Frame::from_raw(pa) };
+            if shared {
+                late.push(f);
+                if late.len() == 1024 {
+                    arch::tlb_flush(root, start, end);
+                    late.clear();
+                }
+            }
         });
         self.rss -= n;
         if any {
-            arch::tlb_flush(self.pt.root, start, end);
+            arch::tlb_flush(root, start, end);
         }
+        drop(late);
     }
     pub fn unmap(&mut self, start: usize, end: usize) {
         if !self.overlaps(start, end) {
@@ -202,25 +215,30 @@ impl Inner {
         let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
         if pte::present(*e) {
             let pa = pte::addr(*e);
+            let root = self.pt.root;
             if !write {
                 *e = pte::user(pa, prot, pte::writable(*e));
-                arch::tlb_flush(self.pt.root, va, va + PAGE);
-                return Ok(());
-            }
-            if shared || refs(pa) == 1 {
+                arch::tlb_more(root, va);
+            } else if pte::writable(*e) {
+                arch::tlb_more(root, va); // another thread was here first
+            } else if shared || refs(pa) == 1 {
                 *e = pte::user(pa, prot, true);
+                arch::tlb_more(root, va);
             } else {
                 let f = Frame::copy_of(pa).ok_or(Fault::NoMemory)?;
                 if prot & X != 0 {
                     arch::sync_code(f.pa());
                 }
+                // No processor may see both pages at the same time.
+                *e = 0;
+                arch::tlb_flush(root, va, va + PAGE);
                 *e = pte::user(f.into_raw(), prot, true);
+                arch::tlb_added();
                 drop(unsafe { Frame::from_raw(pa) });
                 if pa == *ZERO.get() {
                     self.count();
                 }
             }
-            arch::tlb_flush(self.pt.root, va, va + PAGE);
             return Ok(());
         }
         let Some(back) = &area.back else {

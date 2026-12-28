@@ -1,10 +1,9 @@
 //! Locks for a kernel that never preempts itself.
 //!
-//! Only one thread runs kernel code at a time, and it gives up the processor
-//! only in `sched::block`. A lock that is already taken is therefore always a
-//! bug in the kernel, and is reported with both places. `block` checks that no
-//! lock is held. When more processors join, the same rules hold under one big
-//! lock around the kernel.
+//! Only one processor runs kernel code at a time (`smp`), and a thread gives up
+//! its turn only in `sched::block`. A lock that is already taken is therefore
+//! always a bug in the kernel, and is reported with both places. `block` checks
+//! that no lock is held.
 use core::cell::{Cell, UnsafeCell};
 use core::ops::{Deref, DerefMut};
 use core::panic::Location;

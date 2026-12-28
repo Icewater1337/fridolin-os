@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	job := flag.String("job", "", "shell command to run instead of a login shell")
 	limit := flag.Int("time", 0, "seconds until the machine is stopped, 0 for never")
+	cpus := flag.Int("cpus", 2, "processors of the machine")
 	mem := flag.String("mem", "3G", "memory of the machine")
 	out := flag.String("out", "out", "folder with the kernel and the program image")
 	more := flag.String("append", "", "more options for the kernel")
@@ -50,7 +52,7 @@ func main() {
 			accel, cpu = "kvm", "host"
 		}
 	}
-	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-kernel", *out + "/kernel-" + *arch, "-initrd", *out + "/root-" + *arch + ".img",
+	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *out + "/root-" + *arch + ".img",
 		"-append", line, "-no-reboot", "-display", "none", "-monitor", "none", "-nic", "none"}
 	bin := "qemu-system-x86_64"
 	if *arch == "arm64" {

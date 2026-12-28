@@ -278,10 +278,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         }
         mincore => memory::mincore(a[0], a[1], a[2]),
         mlock | munlock | mlockall | munlockall | mlock2 => Ok(0),
-        membarrier => match a[0] {
-            0 => Ok(0x7f),
-            _ => Ok(0),
-        },
+        membarrier => process::membarrier(a[0], a[1]),
         // ---- processes ----
         clone | clone3 | fork | vfork => process::clone(f, n, a),
         exit => {
@@ -356,25 +353,12 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             _ => Err(EINVAL),
         },
         sched_rr_get_interval => user::put(a[1], [0i64, 4_000_000]).map(|_| 0),
-        sched_getaffinity => {
-            process::by_tid(a[0] as i32).map_err(|_| ESRCH)?;
-            if a[1] < 8 {
-                return Err(EINVAL);
-            }
-            user::put(a[2], 1u64)?;
-            Ok(8)
-        }
-        sched_setaffinity => {
-            process::by_tid(a[0] as i32).map_err(|_| ESRCH)?;
-            if a[1] == 0 || user::get::<u8>(a[2])? & 1 == 0 {
-                return Err(EINVAL); // there is only processor 0 so far
-            }
-            Ok(0)
-        }
+        sched_getaffinity => process::affinity(a[0] as i32, a[1] as u32 as usize, a[2]),
+        sched_setaffinity => process::set_affinity(a[0] as i32, a[1] as u32 as usize, a[2]),
         getcpu => {
-            for p in [a[0], a[1]] {
+            for (p, v) in [(a[0], crate::smp::me().id.get() as u32), (a[1], 0)] {
                 if p != 0 {
-                    user::put(p, 0u32)?;
+                    user::put(p, v)?;
                 }
             }
             Ok(0)

@@ -15,7 +15,6 @@ impl Write for Out {
 pub fn print(a: fmt::Arguments) {
     let _ = Out.write_fmt(a);
 }
-pub fn force() {}
 #[macro_export]
 macro_rules! print { ($($a:tt)*) => { $crate::print::print(format_args!($($a)*)) } }
 #[macro_export]

@@ -92,6 +92,9 @@ pub struct Thread {
     // scheduler
     pub state: Var<State>,
     pub queued: Var<bool>,
+    pub cpu: Var<Option<usize>>, // the processor it is on
+    pub last: Var<usize>,        // and was on before
+    pub affinity: Var<u64>,      // may be on
     pub vrun: Var<u64>,
     pub used: Var<u64>,
     pub started: Var<u64>,
@@ -99,6 +102,7 @@ pub struct Thread {
     pub stack: usize,
     pub ksp: Var<usize>,
     pub fpu: Frame,
+    pub fpu_cpu: Var<usize>, // where its registers were loaded last
     pub tls: arch::Tls,
     // what it shares with others
     pub space: Mutex<Option<Arc<Space>>>,
@@ -116,6 +120,7 @@ pub struct Thread {
     pub clear_tid: Var<usize>,
     pub robust: Var<usize>,
     pub rseq: Var<usize>,
+    pub rseq_cpu: Var<usize>, // the processor the program was told
     pub release: Mutex<Option<Arc<Release>>>,
     pub deadline: Var<Option<u64>>,
     pub restart: Var<Option<Errno>>,
@@ -202,8 +207,14 @@ impl Process {
 }
 impl Thread {
     pub fn cpu_ns(&self) -> u64 {
-        let live = if sched::try_current().is_some_and(|c| core::ptr::eq(c, self)) { time::now() - self.started.get() } else { 0 };
+        let live = if self.cpu.get().is_some() { time::now().saturating_sub(self.started.get()) } else { 0 };
         self.used.get() + live
+    }
+    pub fn is_idle(&self) -> bool {
+        self.proc.pid == 0
+    }
+    pub fn allowed(&self, cpu: usize) -> bool {
+        self.affinity.get() >> cpu & 1 != 0
     }
     pub fn space(&self) -> Option<Arc<Space>> {
         self.space.lock().clone()
@@ -328,12 +339,16 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         name: Var::new(like.map_or(Short::new(b"init"), |t| t.name.get())),
         state: Var::new(State::Running),
         queued: Var::new(false),
+        cpu: Var::new(None),
+        last: Var::new(like.map_or(0, |t| t.last.get())),
+        affinity: Var::new(like.map_or(u64::MAX, |t| t.affinity.get())),
         vrun: Var::new(0),
         used: Var::new(0),
         started: Var::new(time::now()),
         stack: new_stack()?,
         ksp: Var::new(0),
         fpu,
+        fpu_cpu: Var::new(usize::MAX),
         tls: like.map_or_else(arch::Tls::new, |t| t.tls.copy()),
         space: Mutex::new(None),
         root: Var::new(arch::kernel_root()),
@@ -354,6 +369,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         clear_tid: Var::new(0),
         robust: Var::new(0),
         rseq: Var::new(0),
+        rseq_cpu: Var::new(usize::MAX),
         release: Mutex::new(None),
         deadline: Var::new(None),
         restart: Var::new(None),
@@ -365,6 +381,18 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
     })
 }
 
+/// The process of the idle threads has number 0 and is in no list.
+pub fn idle_process() -> Arc<Process> {
+    Arc::new(new_process(0, [(u64::MAX, u64::MAX); 16]))
+}
+pub fn idle_thread(p: &Arc<Process>, cpu: usize) -> Arc<Thread> {
+    let t = new_thread(0, p.clone(), None).expect("memory");
+    t.name.set(Short::new(b"idle"));
+    t.affinity.set(1 << cpu);
+    t.cpu.set(Some(cpu));
+    t.last.set(cpu);
+    Arc::new(t)
+}
 /// Process number 1. It loads its program itself, as its first action.
 pub fn first() -> Arc<Thread> {
     let inf = u64::MAX;
@@ -385,6 +413,7 @@ pub fn first() -> Arc<Thread> {
     p.threads.lock().push(t.clone());
     THREADS.lock().insert(pid, t.clone());
     PROCESSES.lock().insert(pid, p);
+    t.ksp.set(arch::new_stack_frame(&t, &unsafe { core::mem::zeroed() }, None, None));
     t
 }
 
@@ -577,6 +606,7 @@ pub fn before_user(f: &mut TrapFrame) {
         f.restart_call();
     }
     signal::restore_mask(t);
+    signal::rseq_tell(t);
     debug_assert!(*crate::sync::HELD.get() == 0, "lock held on the way out");
     sched::arm();
 }
@@ -595,7 +625,7 @@ pub fn exit_group(p: &Process, status: i32) {
     let all: Vec<Arc<Thread>> = p.threads.lock().clone();
     for t in all {
         t.dying.set(true);
-        sched::wake(&t);
+        sched::poke(&t);
     }
 }
 /// Ends all other threads and waits until they are gone.
@@ -604,7 +634,7 @@ pub fn alone() -> Res<()> {
     let others: Vec<Arc<Thread>> = me.proc.threads.lock().iter().filter(|t| !core::ptr::eq(&***t, me)).cloned().collect();
     for t in others {
         t.dying.set(true);
-        sched::wake(&t);
+        sched::poke(&t);
     }
     wait_uninterrupted(&me.proc.thread_event, || me.proc.threads.lock().len() == 1);
     if me.dying.get() {

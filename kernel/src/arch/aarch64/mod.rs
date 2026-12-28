@@ -14,7 +14,7 @@ mod machine;
 pub mod pte;
 mod sig;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
-pub use machine::{clocks_init, console_put, cpuinfo, hwcaps, idle, irq_off, now, power_off, random, restart, set_timer, wall_clock};
+pub use machine::{clocks_init, console_put, cpuinfo, hwcaps, idle, irq_off, now, power_off, random, restart, set_timer, stop_others, wall_clock};
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
 use super::{PhysAddr, USER_TOP};
@@ -22,6 +22,7 @@ use crate::errno::*;
 use crate::mm::{frame, pagetable::PageTable, space, user, PAGE};
 use crate::proc::{self, Thread};
 use crate::sched;
+use crate::smp::{self, Cpu};
 use crate::sync::{Global, Var};
 use core::arch::{asm, global_asm};
 
@@ -90,6 +91,7 @@ impl TrapFrame {
 
 extern "C" {
     fn arm_vectors();
+    fn arm_ap_entry();
     fn arm_thread_start();
     fn arm_switch(save: *mut usize, sp: usize);
     fn arm_fpu_save(p: *mut u8);
@@ -104,6 +106,22 @@ extern "C" {
     static __rodata_start: u8;
     static __data_start: u8;
     static __kernel_end: u8;
+}
+
+/// A processor's own part.
+pub struct PerCpu {
+    number: Var<usize>, // as the machine names it
+    part: Var<usize>,   // its part of the interrupt controller
+    stack: Var<usize>,  // where it starts
+}
+impl PerCpu {
+    pub const fn new() -> PerCpu {
+        PerCpu { number: Var::new(0), part: Var::new(0), stack: Var::new(0) }
+    }
+}
+#[inline]
+pub fn this_cpu() -> *const Cpu {
+    sysreg!("tpidr_el1") as *const Cpu
 }
 
 // ---- floating point and vector registers ----
@@ -170,30 +188,29 @@ extern "C" fn arm_thread_begin(f: &mut TrapFrame) {
         crate::exec::init(f);
     }
     proc::before_user(f);
+    smp::leave();
 }
 unsafe fn load(t: &Thread) {
-    t.tls.load();
     use_root(t.root.get());
-    arm_fpu_load(t.fpu.ptr());
+    if t.is_idle() {
+        return;
+    }
+    t.tls.load();
+    // After a short sleep the registers are often still there.
+    let (c, me) = (smp::me(), t as *const Thread as usize);
+    if c.fpu.replace(me) != me || t.fpu_cpu.get() != c.id.get() {
+        arm_fpu_load(t.fpu.ptr());
+        t.fpu_cpu.set(c.id.get());
+    }
 }
 pub unsafe fn switch(old: &Thread, new: &Thread) {
     old.check_stack();
-    if old.state.get() != sched::State::Dead {
+    if old.state.get() != sched::State::Dead && !old.is_idle() {
         arm_fpu_save(old.fpu.ptr());
         old.tls.save();
     }
     load(new);
     arm_switch(&old.ksp as *const _ as *mut usize, new.ksp.get());
-}
-pub fn enter_first(t: &Thread) -> ! {
-    unsafe {
-        let f: TrapFrame = core::mem::zeroed();
-        t.ksp.set(new_stack_frame(t, &f, None, None));
-        load(t);
-        let mut unused = 0;
-        arm_switch(&mut unused, t.ksp.get());
-    }
-    unreachable!()
 }
 
 // ---- traps ----
@@ -253,8 +270,21 @@ fn page_fault(f: &mut TrapFrame, esr: usize, code: bool) {
 extern "C" fn arm_trap(f: &mut TrapFrame, kind: usize) {
     use crate::signal::*;
     let esr = sysreg!("esr_el1");
+    if kind == 5 || kind == 9 {
+        // In the kernel only an idle thread is interrupted, which has left the
+        // lock. A message from another processor alone does not need it.
+        if machine::interrupt() {
+            if kind == 9 {
+                proc::before_user(f);
+            }
+            smp::leave();
+        }
+        return;
+    }
+    if kind >= 8 {
+        smp::enter();
+    }
     match (kind, esr >> 26 & 63) {
-        (5 | 9, _) => machine::interrupt(),
         (8, 0x15) => crate::syscall::handle(f),
         (8, 0x24) | (4, 0x25) => page_fault(f, esr, false),
         (8, 0x20) => page_fault(f, esr, true),
@@ -269,6 +299,7 @@ extern "C" fn arm_trap(f: &mut TrapFrame, kind: usize) {
     }
     if kind >= 8 {
         proc::before_user(f);
+        smp::leave();
     }
 }
 
@@ -276,12 +307,13 @@ extern "C" fn arm_trap(f: &mut TrapFrame, kind: usize) {
 static ROOT: Global<Option<PageTable>> = Global::new(None);
 /// What stands in for a program's half while none runs.
 static EMPTY: Var<usize> = Var::new(0);
-static ACTIVE: Var<usize> = Var::new(0);
+static FINAL: Var<usize> = Var::new(0); // the kernel's own tables
 // Address space numbers. The number of a table is kept in its last entry,
 // which is outside every program's reach and marked as unused; together with
 // the generation, because after 65535 of them all start anew.
 static GENERATION: Var<u64> = Var::new(1);
 static NUMBER: Var<u64> = Var::new(0);
+static MANY: Var<u64> = Var::new(0);
 
 #[inline]
 pub fn barrier() {
@@ -295,20 +327,36 @@ pub fn kernel_root() -> usize {
 fn slot(root: usize) -> &'static mut u64 {
     unsafe { &mut *((phys_to_virt(root) + 511 * 8) as *mut u64) }
 }
+fn new_number() -> u64 {
+    let many = MANY.get();
+    loop {
+        NUMBER.set(NUMBER.get() + 1);
+        if NUMBER.get() > many {
+            NUMBER.set(1);
+            GENERATION.set(GENERATION.get() + 1);
+            // What runs elsewhere right now keeps its number: that processor
+            // goes on filling its memory of entries under it.
+            for c in smp::all().iter().filter(|c| c.id.get() != smp::me().id.get()) {
+                let s = slot(c.root.get());
+                *s = (GENERATION.get() << 16 | *s >> 1 & 0xffff) << 1;
+            }
+            unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+        }
+        let n = NUMBER.get();
+        let taken = |c: &Cpu| c.id.get() != smp::me().id.get() && *slot(c.root.get()) >> 1 & 0xffff == n;
+        if !smp::all().iter().any(taken) {
+            return n;
+        }
+    }
+}
 pub fn use_root(root: usize) {
-    if ACTIVE.replace(root) == root {
+    if smp::me().root.replace(root) == root {
         return;
     }
     let s = slot(root);
     if *s >> 17 != GENERATION.get() {
-        NUMBER.set(NUMBER.get() + 1);
-        let many = if sysreg!("id_aa64mmfr0_el1") >> 4 & 15 == 2 { 0xffff } else { 0xff };
-        if NUMBER.get() > many {
-            NUMBER.set(1);
-            GENERATION.set(GENERATION.get() + 1);
-            unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
-        }
-        *s = (GENERATION.get() << 16 | NUMBER.get()) << 1;
+        let number = new_number();
+        *s = (GENERATION.get() << 16 | number) << 1;
     }
     let v = root as u64 | (*s >> 1 & 0xffff) << 48;
     unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) v, options(nostack)) };
@@ -330,6 +378,15 @@ pub fn tlb_flush(root: usize, start: usize, end: usize) {
         }
         asm!("dsb ish", "isb", options(nostack));
     }
+}
+/// An entry now allows more than before.
+pub fn tlb_more(root: usize, va: usize) {
+    tlb_flush(root, va, va + PAGE);
+}
+/// For `membarrier`: everything written elsewhere is seen from here on, code
+/// included. Entries of page tables are forgotten without asking.
+pub fn answer() {
+    unsafe { asm!("dsb ish", "isb", options(nostack)) };
 }
 /// New entries must have arrived before the program goes on.
 #[inline]
@@ -438,17 +495,63 @@ impl Tree<'_> {
     }
 }
 
+/// What a message from another processor is about.
+pub const KICK: usize = 0;
+pub const ASK: usize = 1;
+pub fn interrupt_cpu(c: &Cpu, what: usize) {
+    machine::send(c.arch.number.get(), what);
+}
+static COUNT: Var<usize> = Var::new(1);
+pub fn cpu_count() -> usize {
+    COUNT.get()
+}
+// What a starting processor finds before it can find anything else.
+#[no_mangle]
+static mut arm_ap_root: usize = 0;
+pub fn start_cpu(c: &Cpu, stack: usize) -> bool {
+    c.arch.stack.set(stack);
+    unsafe { arm_ap_root = FINAL.get() };
+    barrier();
+    machine::start(c.arch.number.get(), virt_to_phys(arm_ap_entry as *const () as usize), c.id.get())
+}
+/// The stack of a starting processor, for its first instructions.
+#[no_mangle]
+extern "C" fn arm_ap_stack(id: usize) -> usize {
+    smp::cpu(id).arch.stack.get()
+}
+/// First Rust code of a further processor.
+#[no_mangle]
+extern "C" fn arm_ap_start(id: usize) -> ! {
+    unsafe {
+        registers(smp::cpu(id));
+        // No program's half yet, and nothing left of the first tables.
+        let v = EMPTY.get() as u64 | (*slot(EMPTY.get()) >> 1 & 0xffff) << 48;
+        asm!("msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) v);
+        machine::own_part();
+    }
+    smp::join()
+}
+/// What every processor sets up for itself.
+unsafe fn registers(c: &Cpu) {
+    asm!("msr tpidr_el1, {}", in(reg) c);
+    asm!("msr vbar_el1, {}", "msr cpacr_el1, {}", "isb", in(reg) arm_vectors as *const () as usize, in(reg) 3usize << 20);
+    c.arch.number.set(sysreg!("mpidr_el1") & 0xff_00ff_ffff);
+    if PAN.get() {
+        asm!(".inst 0xd500419f"); // program memory is touched only on purpose
+    }
+}
+
 /// First Rust code.
 #[no_mangle]
 extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
     unsafe {
         LOADED_AT.set(loaded);
-        asm!("msr vbar_el1, {}", "msr cpacr_el1, {}", "isb", in(reg) arm_vectors as *const () as usize, in(reg) 3usize << 20);
-        machine::serial_init();
         PAN.set(sysreg!("id_aa64mmfr1_el1") >> 20 & 15 != 0);
-        if PAN.get() {
-            asm!(".inst 0xd500419f"); // program memory is touched only on purpose
-        }
+        registers(smp::cpu(0));
+        machine::serial_init();
+        // At most 65535 address space numbers; the fewer, the sooner they are
+        // used again, which `numbers=` on the command line is for.
+        MANY.set(if sysreg!("id_aa64mmfr0_el1") >> 4 & 15 == 2 { 0xffff } else { 0xff });
         let head = core::slice::from_raw_parts(phys_to_virt(tree) as *const u8, 8);
         assert!(head[..4] == [0xd0, 0x0d, 0xfe, 0xed], "no device tree");
         let size = u32::from_be_bytes(head[4..8].try_into().unwrap()) as usize;
@@ -464,6 +567,12 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
                 for r in v.chunks_exact(16) {
                     ram[n] = (num(&r[..8]), num(&r[..8]) + num(&r[8..]));
                     n += 1;
+                }
+            } else if node.starts_with(b"cpu@") && name == b"reg" {
+                let number = num(v);
+                if number != smp::me().arch.number.get() && COUNT.get() < smp::MAX {
+                    smp::cpu(COUNT.get()).arch.number.set(number);
+                    COUNT.set(COUNT.get() + 1);
                 }
             } else if node == b"chosen" {
                 match name {
@@ -521,6 +630,7 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
         EMPTY.set(none.root);
         core::mem::forget(none);
         asm!("dsb ishst", "msr ttbr1_el1, {}", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1is", "dsb ish", "isb", in(reg) pt.root, in(reg) EMPTY.get());
+        FINAL.set(pt.root);
         *ROOT.get() = Some(pt);
         use_root(EMPTY.get());
         space::init();

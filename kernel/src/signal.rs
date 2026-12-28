@@ -237,7 +237,7 @@ fn prepare(p: &Arc<Process>, signo: i32) {
             p.stopped.set(None);
             let all: alloc::vec::Vec<_> = p.threads.lock().clone();
             for t in all {
-                sched::wake(&t);
+                sched::poke(&t);
             }
             if signo == SIGCONT {
                 proc::tell_stop(p, 0xffff);
@@ -287,7 +287,7 @@ pub fn to_process(p: &Arc<Process>, i: Info) {
     });
     if let Some(t) = pick {
         t.attention.set(true);
-        sched::wake(t);
+        sched::poke(t);
     }
 }
 pub fn to_thread(t: &Arc<Thread>, i: Info) {
@@ -310,7 +310,7 @@ pub fn to_thread(t: &Arc<Thread>, i: Info) {
     t.proc.sig_event.wake();
     t.attention.set(true);
     if wake {
-        sched::wake(t);
+        sched::poke(t);
     }
 }
 pub fn to_group(pgid: i32, i: Info) -> usize {
@@ -358,7 +358,7 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
             let all = t.proc.threads.lock().clone();
             for x in all {
                 x.attention.set(true);
-                sched::wake(&x);
+                sched::poke(&x);
             }
             return true;
         }
@@ -433,6 +433,15 @@ pub fn rseq_moved(f: &mut TrapFrame) {
         f.set_pc(abort as usize);
     }
     let _ = user::put(r.wrapping_add(8), 0u64);
+}
+
+/// Programs with such sequences keep the processor's number in memory.
+pub fn rseq_tell(t: &Thread) {
+    let (r, c) = (t.rseq.get(), crate::smp::me().id.get());
+    if r != 0 && t.rseq_cpu.replace(c) != c {
+        let _ = user::put(r, [c as u32, c as u32]);
+        let _ = user::put(r.wrapping_add(20), [0u32, c as u32]); // node, number within the process
+    }
 }
 
 // ---- timers that send signals: alarm, setitimer, timer_create ----

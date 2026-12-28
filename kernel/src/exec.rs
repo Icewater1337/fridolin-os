@@ -336,6 +336,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Arc<Dentry>, name: Vec<u8>, mut argv: Vec<
     t.robust.set(0);
     t.clear_tid.set(0);
     t.rseq.set(0);
+    t.rseq_cpu.set(usize::MAX);
     let file = shown.rsplit(|&b| b == b'/').next().unwrap_or(&shown);
     t.name.set(Short::new(file));
     *t.proc.exe.lock() = Some(d.clone());

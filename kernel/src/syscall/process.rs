@@ -3,6 +3,7 @@ use super::*;
 use crate::fs;
 use crate::proc::{self, Clone, Process, Who, ALL_CAPS};
 use crate::signal;
+use crate::smp;
 use alloc::vec::Vec;
 
 fn strings(at: usize) -> Res<Vec<Vec<u8>>> {
@@ -160,6 +161,56 @@ pub fn futex(a: [usize; 6]) -> Res {
         _ => Err(ENOSYS),
     }
 }
+/// Which processors a thread may use, as a set of bits.
+pub fn affinity(tid: i32, len: usize, at: usize) -> Res {
+    let t = thread(tid)?;
+    if len % 8 != 0 || len * 8 < smp::count() {
+        return Err(EINVAL);
+    }
+    user::put(at, t.affinity.get() & smp::all_mask())?;
+    Ok(8)
+}
+fn thread(tid: i32) -> Res<Arc<proc::Thread>> {
+    if tid == 0 {
+        return Ok(sched::current_arc());
+    }
+    proc::thread(tid).ok_or(ESRCH)
+}
+pub fn set_affinity(tid: i32, len: usize, at: usize) -> Res {
+    let t = thread(tid)?;
+    let mut b = [0u8; 8];
+    user::read(at, &mut b[..len.min(8)])?;
+    let mask = u64::from_le_bytes(b) & smp::all_mask();
+    if mask == 0 {
+        return Err(EINVAL);
+    }
+    let me = proc::cred();
+    let owner = t.cred.lock().clone();
+    if me.euid != 0 && me.euid != owner.euid && me.euid != owner.uid {
+        return Err(EPERM);
+    }
+    sched::set_affinity(&t, mask);
+    Ok(0)
+}
+/// Makes sure that all threads of a program see memory, and code, as this one
+/// does now. Every way into the kernel and back does that by itself, so only
+/// the processors that run something have to be asked.
+pub fn membarrier(cmd: usize, flags: usize) -> Res {
+    match (cmd, flags) {
+        (0, 0) => Ok(0x7f),
+        (1 | 2, 0) => {
+            smp::ask(|c| !c.waiting.get());
+            Ok(0)
+        }
+        (8 | 32, 0) => {
+            let root = sched::current().root.get();
+            smp::ask(|c| c.root.get() == root);
+            Ok(0)
+        }
+        (4 | 16 | 64, 0) => Ok(0),
+        _ => Err(EINVAL),
+    }
+}
 pub fn rseq(at: usize, len: u32, flags: u32, _sig: u32) -> Res {
     let t = sched::current();
     if flags & 1 != 0 {
@@ -167,6 +218,7 @@ pub fn rseq(at: usize, len: u32, flags: u32, _sig: u32) -> Res {
             return Err(EINVAL);
         }
         t.rseq.set(0);
+        t.rseq_cpu.set(usize::MAX);
         return Ok(0);
     }
     if t.rseq.get() != 0 {
@@ -176,9 +228,9 @@ pub fn rseq(at: usize, len: u32, flags: u32, _sig: u32) -> Res {
         return Err(EINVAL);
     }
     user::put(at, [0u32, 0u32])?;
-    if len >= 28 {
-        user::put(at.wrapping_add(20), [0u32, 0u32])?;
-    }
+    user::put(at.wrapping_add(20), [0u32, 0u32])?;
+    // The numbers are filled in on the way out.
+    t.rseq_cpu.set(usize::MAX);
     t.rseq.set(at);
     Ok(0)
 }
