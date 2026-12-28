@@ -406,7 +406,7 @@ func (l *logFile) copy(r io.Reader) {
 
 // ---- sys: how a person or a program tells us what to do ----
 
-const socket = "/run/system.sock"
+const socket = "/run/system/ask" // in a folder only root enters
 const usage = `sys                 how everything is
 sys start NAME      start a service
 sys stop NAME       stop it, until the machine starts anew
@@ -418,11 +418,9 @@ sys reboot          start it anew
 `
 
 func listen() {
-	os.MkdirAll(filepath.Dir(socket), 0o755)
+	os.MkdirAll(filepath.Dir(socket), 0o700)
 	os.Remove(socket)
-	syscall.Umask(0o077)
 	l, err := net.Listen("unix", socket)
-	syscall.Umask(0o022)
 	if err != nil {
 		say("%v", err)
 		return

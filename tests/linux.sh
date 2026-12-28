@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.." || exit 1
 set -e
 sudo ip tuntap add dev fos0 mode tap user "$(id -un)"
 sudo ip link set fos0 up
+# Without this Linux never finds out by itself that long packets vanish.
+sudo sysctl -q -w net.ipv4.tcp_mtu_probing=1
 card=tap,ifname=fos0,script=no,downscript=no
 sudo ip addr add 10.9.0.2/24 dev fos0; sudo ip addr add fd09::2/64 dev fos0 nodad
 python3 tests/net.py far & far=$!

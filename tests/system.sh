@@ -22,6 +22,8 @@ right_time() { local d=$(($(date +%s) - here - 7200)); ((d >= -5 && d < 200)); }
 until_ok 40 has "eth0 10.8.0.5" || fail "no address"
 grep -qx "nameserver 10.8.0.1" /etc/resolv.conf || fail "no name server"
 until_ok 40 right_time || fail "the clock says $(date)"
+[ "$(umask)" = 0022 ] || fail "umask $(umask)"
+setpriv --reuid=1000 --regid=1000 --clear-groups sys >/dev/null 2>&1 && fail "anybody may use sys"
 [ "$HOME" = /data/root ] || fail "home is $HOME"
 if [ "$2" = 1 ]; then
 	mkdir -p $S; id node >/dev/null || fail "no user"

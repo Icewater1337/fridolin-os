@@ -65,6 +65,9 @@ system: out/kernel-$(ARCH) $(SYSTEM) out/vm
 fridolin: system
 	@out/vm -arch $(ARCH) -mem 6G -image $(SYSTEM) -net user,hostfwd=tcp:127.0.0.1:18765-:18765 -disk out/fridolin-$(ARCH).disk
 
+fridolin-check: system
+	python3 tests/fridolin.py $(ARCH)
+
 out:
 	mkdir -p out
 
@@ -73,4 +76,4 @@ lint:
 	go vet ./...
 
 FORCE:
-.PHONY: all system fridolin run check lint FORCE
+.PHONY: all system fridolin fridolin-check run check lint FORCE

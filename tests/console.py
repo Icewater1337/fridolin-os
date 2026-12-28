@@ -36,5 +36,6 @@ keys("claude --dangerously-skip-permissions\r"); expect(r"\? for shortcuts|bypas
 keys("try the tools"); expect(r"(?m)^\W*try the tools"); keys("\r"); expect(r"(?m)^\W*done\s*$"); pump(1)
 keys("/exit"); keys("\r"); pump(1)
 keys("clear; git log --oneline\r"); expect(r"(?m)^[0-9a-f]{7} .*x$")
-keys("exit\r", 3); expect(r"power off \(0\)")
+# The system goes on without anybody at the console; "sys off" ends it.
+keys("exit\r", 1.5); keys("clear; sys | head -1\r"); expect("(?m)^services:"); keys("sys off\r", 3); expect(r"power off \(0\)")
 print("CONSOLE PASS")

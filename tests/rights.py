@@ -63,7 +63,7 @@ def one_right():
     "each right alone allows its own thing"
     def only(name, f): ALL & bits(name) and apart(lambda: (caps((bits(name), bits(name), 0)), f()))
     only("KILL", lambda: os.kill(user.pid, 0)); only("BIND", lambda: socket.socket().bind(("127.0.0.1", 81))); only("CHOWN", lambda: os.chown(D + "/secret", 1000, 0)); only("DAC_OVERRIDE", lambda: open(D + "/secret").close())
-    only("FOWNER", lambda: os.chmod(D + "/secret", 0o600)); only("CHROOT", lambda: os.chroot("/tmp")); only("NICE", lambda: os.setpriority(os.PRIO_PROCESS, user.pid, -1)); only("PTRACE", lambda: open(f"/proc/{user.pid}/environ").read())
+    only("FOWNER", lambda: os.chmod(D + "/secret", 0o600)); only("CHROOT", lambda: os.chroot("/tmp")); only("NICE", lambda: os.setpriority(os.PRIO_PROCESS, user.pid, -1)); only("PTRACE", lambda: os.readlink(f"/proc/{user.pid}/cwd"))
     only("SETUID", lambda: os.setuid(1000)); only("SETGID", lambda: os.setgroups([5])); only("ADMIN", lambda: socket.sethostname(socket.gethostname())); only("TIME", lambda: time.clock_settime(0, time.time())); only("RESOURCE", lambda: resource.setrlimit(resource.RLIMIT_CORE, (resource.RLIM_INFINITY,) * 2))
     only("MKNOD", lambda: (os.umask(0), os.mknod(D + f"/null{os.getpid()}", 0o666 | stat.S_IFCHR, os.makedev(1, 3)))); only("SETPCAP", lambda: prctl(24, 5))
 def kept():

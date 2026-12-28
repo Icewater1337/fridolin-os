@@ -70,6 +70,9 @@ func main() {
 		fmt.Printf("\nRESULT %d\n", code)
 		shutDown(code, false)
 	}
+	if whole {
+		say("switch off with: sys off")
+	}
 	for {
 		began := time.Now()
 		code := onConsole([]string{"/bin/bash", "-l"}, env, home)
