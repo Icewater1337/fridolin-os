@@ -28,6 +28,8 @@ jobs:
           qemu-system-x86_64 --version; grep -m1 'model name' /proc/cpuinfo; nproc; free -g; go version
       - run: make all
       - run: make check RUNS=${{ inputs.runs || '100' }} JOBS=2
+      - name: network, with a real Linux at the other end
+        run: mkdir -p out/check-amd64; tests/linux.sh amd64 2>&1 | tee out/check-amd64/linux.log; grep -c "NET PASS" out/check-amd64/linux.log | grep -qx 2
       - if: always()
         uses: actions/upload-artifact@v4
         with:

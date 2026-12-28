@@ -1,10 +1,13 @@
-//! Sockets. For now everything stays inside the machine: Unix sockets and
-//! the loopback addresses. The real network comes with milestone 1, below
-//! the same interface.
+//! Sockets, and the network below them: `wire` (cards, addresses, IP), `tcp`,
+//! and `inet`, which decides between the network and the short way inside the
+//! machine.
+mod bytes;
 pub mod inet;
 pub mod netlink;
 pub mod stream;
+pub mod tcp;
 pub mod unix;
+pub mod wire;
 
 use crate::errno::*;
 use crate::fs::file::*;
@@ -78,6 +81,8 @@ pub trait Socket: Send + Sync {
         Err(EOPNOTSUPP)
     }
     fn options(&self) -> &Options;
+    /// An option was set.
+    fn option_set(&self) {}
     fn error(&self) -> i32 {
         0
     }
@@ -88,11 +93,18 @@ pub trait Socket: Send + Sync {
         None
     }
 }
-/// Socket options that are only remembered.
+/// Socket options, as they were set.
 pub struct Options(Mutex<BTreeMap<(i32, i32), Vec<u8>>>);
 impl Options {
     pub fn new() -> Options {
         Options(Mutex::new(BTreeMap::new()))
+    }
+    pub fn copy(&self) -> Options {
+        Options(Mutex::new(self.0.lock().clone()))
+    }
+    /// An option that is a whole number.
+    pub fn number(&self, level: i32, name: i32) -> Option<i32> {
+        Some(i32::from_le_bytes(self.get(level, name)?.get(..4)?.try_into().ok()?))
     }
     pub fn set(&self, level: i32, name: i32, v: &[u8]) {
         self.0.lock().insert((level, name), v.to_vec());

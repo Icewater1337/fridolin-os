@@ -2,6 +2,7 @@
 # Each runs in a virtual machine of its own; exit status 0 is a pass.
 # "cpus=N" gives the machine that many processors, whatever is usual.
 # "disk" gives it an empty disk, "cutdisk" one whose power can be cut.
+# "far" adds a second machine at the other end of a bad network cable.
 # "kernel:X" starts the kernel with option X; "mem=X" is for its memory.
 # "host:" marks one that starts the system itself, from outside.
 # @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take;
@@ -18,6 +19,11 @@ volumes        150   cutdisk python3 /tests/volumes.py 30
 damage         150   cutdisk python3 /tests/damage.py 60
 big            200   disk mem=1G /tests/big.sh
 damage-in      150   cutdisk kernel:sums=off python3 /tests/damage.py 150
+net-habits     150   far mem=1G python3 /tests/net.py habits
+net-corners    150   far mem=1G python3 /tests/net.py corners
+net-noise      120   far mem=1G python3 /tests/net.py noise45
+net-speed      150   far mem=1G python3 /tests/net.py speed
+net-world      170   host: tests/world.sh @ARCH@
 typing          90   python3 /tests/typing.py
 console        240   host: python3 tests/console.py @ARCH@
 git            100   /tests/git.sh

@@ -31,7 +31,7 @@ out/kernel-arm64: FORCE out/mkimage | out
 	@cd kernel && cargo build --quiet --release --target $(TARGET)
 	@out/mkimage -flat kernel/target/$(TARGET)/release/kernel -o $@
 
-out/vm: tools/vm/cut.go
+out/vm: tools/vm/cut.go tools/vm/cable.go
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
 

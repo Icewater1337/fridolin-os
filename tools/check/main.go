@@ -23,6 +23,7 @@ type step struct {
 	disk          string // none, "disk" or "cutdisk"
 	options       string // for the kernel
 	mem           string
+	far           bool // a second machine at the other end of a cable
 }
 
 func main() {
@@ -56,7 +57,7 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own, disk, options, size := *cpus, "", *more, *mem
+			own, disk, options, size, far := *cpus, "", *more, *mem, false
 			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
 				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
 					if own, err = strconv.Atoi(c); err != nil {
@@ -66,13 +67,15 @@ func main() {
 					options += " " + o
 				} else if m, ok := strings.CutPrefix(w[2], "mem="); ok {
 					size = m
+				} else if w[2] == "far" {
+					far = true
 				} else if w[2] == "disk" || w[2] == "cutdisk" {
 					disk = w[2]
 				} else {
 					break
 				}
 			}
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size})
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far})
 		}
 	}
 	if len(steps) == 0 {
@@ -90,9 +93,20 @@ func main() {
 	begin := time.Now()
 	for _, s := range steps {
 		wait.Add(1)
-		slots <- true
+		places := 1
+		if s.far {
+			places = min(2, *jobs)
+		}
+		for range places {
+			slots <- true
+		}
 		go func() {
-			defer func() { <-slots; wait.Done() }()
+			defer func() {
+				for range places {
+					<-slots
+				}
+				wait.Done()
+			}()
 			t := time.Now()
 			name := filepath.Join(logs, s.name+".log")
 			log, err := os.Create(name)
@@ -110,6 +124,9 @@ func main() {
 					err = os.Truncate(d, 4<<30)
 				}
 				args = append(args, "-disk", d)
+			}
+			if s.far {
+				args = append(args, "-cable", "perfect", "-peer", "python3 /tests/net.py far")
 			}
 			c := exec.Command("out/vm", args...)
 			if own, ok := strings.CutPrefix(s.command, "host: "); ok {

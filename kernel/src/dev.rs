@@ -1,5 +1,6 @@
 //! Devices, and /dev with the small ones.
 pub mod disk;
+pub mod net;
 pub mod pci;
 pub mod virtio;
 
@@ -23,6 +24,7 @@ pub fn populate() {
         ("console", 5, 1),
         ("ptmx", 5, 2),
         ("store", 10, 200),
+        ("net", 10, 201),
     ] {
         fs::make_node(&format!("/dev/{}", name), New::Node(fs::S_IFCHR, major << 8 | minor), 0o666);
     }
@@ -41,6 +43,7 @@ pub fn populate() {
 pub fn start() {
     for d in pci::find() {
         match virtio::kind(&d) {
+            Some(1) => net::start_virtual(&d),
             Some(2) => disk::start_virtual(&d),
             Some(4) => virtio::ask_for_chance(&d),
             _ => {}
@@ -55,6 +58,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         (5, 1) => return tty::open_console(flags),
         (5, 2) => return tty::open_ptmx(),
         (10, 200) => Arc::new(fs::store::control::Control),
+        (10, 201) => Arc::new(crate::net::wire::Control),
         _ => return Err(ENXIO),
     })
 }

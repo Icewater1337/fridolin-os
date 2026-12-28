@@ -1,5 +1,5 @@
 //! The route family of netlink, as far as programs ask it for the list of
-//! network cards and addresses. There is one card: lo.
+//! network cards, addresses and routes.
 use super::*;
 use crate::socket_ops;
 use crate::wait::{self, WaitQueue};
@@ -39,37 +39,72 @@ impl Netlink {
         match kind {
             18 => {
                 // RTM_GETLINK
-                let mut b = vec![0, 0];
-                b.extend_from_slice(&772u16.to_le_bytes());
-                b.extend_from_slice(&1i32.to_le_bytes());
-                b.extend_from_slice(&0x10049u32.to_le_bytes());
-                b.extend_from_slice(&0u32.to_le_bytes());
-                attr(&mut b, 3, b"lo\0");
-                attr(&mut b, 4, &65536u32.to_le_bytes());
-                attr(&mut b, 1, &[0; 6]);
-                attr(&mut b, 2, &[0; 6]);
-                out.push(self.message(16, seq, &b));
+                let want = body.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                for c in inet::cards().iter().filter(|c| want == 0 || flags & 0x300 != 0 || c.index == want) {
+                    let mut b = vec![0, 0];
+                    b.extend_from_slice(&c.kind().to_le_bytes());
+                    b.extend_from_slice(&c.index.to_le_bytes());
+                    b.extend_from_slice(&(c.flags() | 0x10000).to_le_bytes());
+                    b.extend_from_slice(&0u32.to_le_bytes());
+                    attr(&mut b, 3, &[c.name.as_bytes(), &[0]].concat());
+                    attr(&mut b, 4, &c.mtu.to_le_bytes());
+                    attr(&mut b, 1, &c.mac);
+                    attr(&mut b, 2, &if c.loopback { [0; 6] } else { [0xff; 6] });
+                    out.push(self.message(16, seq, &b));
+                }
             }
             22 => {
                 // RTM_GETADDR
-                if family == 0 || family == 2 {
-                    let mut b = vec![2, 8, 0x80, 254];
-                    b.extend_from_slice(&1u32.to_le_bytes());
-                    attr(&mut b, 1, &[127, 0, 0, 1]);
-                    attr(&mut b, 2, &[127, 0, 0, 1]);
-                    attr(&mut b, 3, b"lo\0");
-                    out.push(self.message(20, seq, &b));
-                }
-                if family == 0 || family == 10 {
-                    let mut one = [0u8; 16];
-                    one[15] = 1;
-                    let mut b = vec![10, 128, 0x80, 254];
-                    b.extend_from_slice(&1u32.to_le_bytes());
-                    attr(&mut b, 1, &one);
-                    out.push(self.message(20, seq, &b));
+                for c in inet::cards() {
+                    for (ip, prefix) in &c.own {
+                        let v4 = wire::is4(ip);
+                        if family != 0 && (family == 2) != v4 {
+                            continue;
+                        }
+                        // Valid everywhere, on this wire, or only in here.
+                        let scope = if c.loopback { 254 } else if ip[0] == 0xfe && ip[1] & 0xc0 == 0x80 { 253 } else { 0 };
+                        let mut b = vec![if v4 { 2 } else { 10 }, *prefix, 0x80, scope];
+                        b.extend_from_slice(&c.index.to_le_bytes());
+                        let a = if v4 { &ip[12..] } else { &ip[..] };
+                        attr(&mut b, 1, a);
+                        if v4 {
+                            attr(&mut b, 2, a);
+                            attr(&mut b, 3, &[c.name.as_bytes(), &[0]].concat());
+                        }
+                        out.push(self.message(20, seq, &b));
+                    }
                 }
             }
-            26 => {} // routes: none
+            26 => {
+                // RTM_GETROUTE: the ways out, and the networks right here
+                for i in wire::all() {
+                    let mut one = |net: &[u8], bits: u8, router: Option<&[u8]>| {
+                        let v4 = net.len() == 4;
+                        if family != 0 && (family == 2) != v4 {
+                            return;
+                        }
+                        let mut b = vec![if v4 { 2 } else { 10 }, bits, 0, 0, 254, 4, if router.is_some() { 0 } else { 253 }, 1, 0, 0, 0, 0];
+                        if bits > 0 {
+                            attr(&mut b, 1, net);
+                        }
+                        if let Some(r) = router {
+                            attr(&mut b, 5, r);
+                        }
+                        attr(&mut b, 4, &i.index.to_le_bytes());
+                        attr(&mut b, 15, &254u32.to_le_bytes());
+                        out.push(self.message(24, seq, &b));
+                    };
+                    let part = |ip: &wire::Ip| if wire::is4(ip) { ip[12..].to_vec() } else { ip.to_vec() };
+                    for (r, _) in i.routers.lock().iter() {
+                        let r = part(r);
+                        one(&vec![0; r.len()], 0, Some(&r));
+                    }
+                    for o in i.own.lock().iter() {
+                        let net = (u128::from_be_bytes(o.ip) & u128::MAX.checked_shl(128 - o.prefix as u32).unwrap_or(0)).to_be_bytes();
+                        one(&part(&net), if wire::is4(&o.ip) { o.prefix - 96 } else { o.prefix }, None);
+                    }
+                }
+            }
             _ => {
                 let mut b = (-EOPNOTSUPP.0).to_le_bytes().to_vec();
                 b.extend_from_slice(&[0; 16]);

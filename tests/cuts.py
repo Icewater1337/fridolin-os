@@ -53,13 +53,14 @@ class Base(Part):
 class Files(Part):
     """A log that is added to, a file replaced as a whole, and two counters written one after the other."""
     name = "files"
-    def __init__(s): s.log = b""; s.safe = 0; s.whole = [b""]; s.n = 0
+    def __init__(s): s.log = b""; s.safe = 0; s.whole = [b""]; s.a = s.b = 0
     def open(s): pass
     def check(s, when):
         rd = lambda n: open(f"{D}/{n}", "rb").read() if os.path.exists(f"{D}/{n}") else b""
         l = rd("log"); need(len(l) >= s.safe, when, "log: confirmed", s.safe, "bytes, there are", len(l)); need(s.log.startswith(l), when, "log: wrong contents"); s.log = l; s.safe = len(l)
         w = rd("whole"); need(w in s.whole, when, "replaced file: neither the old nor the new one,", len(w), "bytes"); s.whole = [w]
-        a, b = int(rd("a") or 0), int(rd("b") or 0); need(b <= a <= b + 1, when, "written one after the other, but there are", a, "and", b); s.n = a
+        a, b = int(rd("a") or 0), int(rd("b") or 0); # The last cut may have come between the two, and this one again.
+        need((a, b) in ((s.a, s.b), (s.a + 1, s.b)) or s.a < b <= a <= b + 1, when, "written one after the other, but there are", a, "and", b, "and before that", s.a, "and", s.b); s.a, s.b = a, b
     def hear(s, what, *x):
         if what == "log": s.log += x[0]
         elif what == "log safe": s.safe = len(s.log)
@@ -80,9 +81,9 @@ class Files(Part):
             finally: os.close(d2)
             s.say("whole safe")
         elif k == 2:
-            s.n += 1
+            s.a += 1
             for n in "ab":
-                f = os.open(f"{D}/{n}", os.O_CREAT | os.O_WRONLY); os.write(f, b"%020d" % s.n); os.close(f)
+                f = os.open(f"{D}/{n}", os.O_CREAT | os.O_WRONLY); os.write(f, b"%020d" % s.a); os.close(f)
         else:
             p = f"{D}/dir{r.randrange(5)}"
             if os.path.isdir(p):

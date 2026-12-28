@@ -195,6 +195,7 @@ pub fn setsockopt(fd: usize, level: i32, name: i32, at: usize, len: usize) -> Re
         _ => return Err(if family == net::AF_UNIX { EOPNOTSUPP } else { ENOPROTOOPT }),
     }
     s.options().set(level, name, &v);
+    s.option_set();
     Ok(0)
 }
 pub fn getsockopt(fd: usize, level: i32, name: i32, at: usize, len_at: usize) -> Res {
@@ -222,11 +223,11 @@ pub fn getsockopt(fd: usize, level: i32, name: i32, at: usize, len_at: usize) ->
             i
         }
         (6, 2) => word(65483),
-        (6, 4) => word(7200),
-        (6, 5) => word(75),
-        (6, 6) => word(9),
-        (0, 2) => word(64),
-        (41, 16) => word(64),
+        (6, 4) => kept.unwrap_or_else(|| word(7200)),
+        (6, 5) => kept.unwrap_or_else(|| word(75)),
+        (6, 6) => kept.unwrap_or_else(|| word(9)),
+        (0, 2) => kept.unwrap_or_else(|| word(64)),
+        (41, 16) => kept.unwrap_or_else(|| word(64)),
         (1, _) => kept.unwrap_or_else(|| word(0)),
         (0 | 6 | 17 | 41, _) if family != net::AF_UNIX => kept.unwrap_or_else(|| word(0)),
         _ => return Err(if family == net::AF_UNIX { EOPNOTSUPP } else { ENOPROTOOPT }),
