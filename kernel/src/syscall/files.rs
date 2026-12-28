@@ -224,7 +224,7 @@ pub fn fcntl(fd: usize, cmd: i32, arg: usize) -> Res {
 fn range_lock(f: &Arc<File>, cmd: i32, arg: usize) -> Res {
     let own = cmd >= 36; // locks of the open file, not of the process
     let head = user::get::<[i16; 2]>(arg)?;
-    let [start, len] = user::get::<[i64; 2]>(arg + 8)?;
+    let [start, len] = user::get::<[i64; 2]>(arg.wrapping_add(8))?;
     let base = match head[1] {
         0 => 0,
         1 => f.pos.get() as i64,
@@ -248,8 +248,8 @@ fn range_lock(f: &Arc<File>, cmd: i32, arg: usize) -> Res {
                 Some(c) => {
                     user::put(arg, [if c.write { 1i16 } else { 0 }, 0])?;
                     let len = if c.end >= i64::MAX as u64 { 0 } else { (c.end - c.start + 1) as i64 };
-                    user::put(arg + 8, [c.start as i64, len])?;
-                    user::put(arg + 24, c.pid)?;
+                    user::put(arg.wrapping_add(8), [c.start as i64, len])?;
+                    user::put(arg.wrapping_add(24), c.pid)?;
                 }
                 None => user::put(arg, 2i16)?,
             }
@@ -585,7 +585,7 @@ pub fn utimens(dir: i32, path: usize, times: usize, flags: u32, scale: i64) -> R
 pub fn utime(path: usize, times: usize) -> Res {
     let d = path_only(path)?;
     let now = time::real();
-    let [a, m] = if times != 0 { user::get::<[i64; 2]>(times)?.map(|s| s * 1_000_000_000) } else { [now; 2] };
+    let [a, m] = if times != 0 { user::get::<[i64; 2]>(times)?.map(|s| s.saturating_mul(1_000_000_000)) } else { [now; 2] };
     set_attr(&d, Attr { atime: Some(a), mtime: Some(m), ..Default::default() })
 }
 pub fn truncate(path: usize, len: i64) -> Res {

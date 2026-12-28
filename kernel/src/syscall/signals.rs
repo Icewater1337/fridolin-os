@@ -205,7 +205,7 @@ pub fn put_itimer(at: usize, left: u64, every: u64) -> Res {
 }
 pub fn alarm(secs: usize) -> Res {
     let t = signal::alarm(&sched::current().proc);
-    let (left, _) = t.set((secs > 0).then(|| time::now() + secs as u64 * 1_000_000_000), 0);
+    let (left, _) = t.set((secs > 0).then(|| time::now().saturating_add(time::from_micros(secs as u32 as u64, 0))), 0);
     Ok(left.div_ceil(1_000_000_000) as usize)
 }
 fn put_timeval(at: usize, left: u64, every: u64) -> Res {
@@ -228,9 +228,9 @@ pub fn setitimer(which: usize, new: usize, old: usize) -> Res {
     if [es, eu, fs, fu].iter().any(|v| *v < 0) || eu >= 1_000_000 || fu >= 1_000_000 {
         return Err(EINVAL);
     }
-    let (every, first) = (es as u64 * 1_000_000_000 + eu as u64 * 1000, fs as u64 * 1_000_000_000 + fu as u64 * 1000);
+    let (every, first) = (time::from_micros(es as u64, eu as u64), time::from_micros(fs as u64, fu as u64));
     let (l, e) = match which {
-        0 => signal::alarm(&sched::current().proc).set((first > 0).then(|| time::now() + first), every),
+        0 => signal::alarm(&sched::current().proc).set((first > 0).then(|| time::now().saturating_add(first)), every),
         1 | 2 => sched::current().proc.cpu_clocks[which - 1].replace((first, every)),
         _ => return Err(EINVAL),
     };
@@ -248,14 +248,16 @@ pub fn timer_create(clock: i32, ev: usize, out: usize) -> Res {
         (signal::SIGALRM, None, 0)
     } else {
         let v: u64 = user::get(ev)?;
-        let [s, how, tid] = user::get::<[i32; 3]>(ev + 8)?;
+        let [s, how, tid] = user::get::<[i32; 3]>(ev.wrapping_add(8))?;
         match how {
             0 => (s, Some(v), 0),
             1 => (0, Some(v), 0),
+            4 if proc::thread(tid).is_none_or(|t| t.proc.pid != p.pid) => return Err(EINVAL),
             4 => (s, Some(v), tid),
             _ => return Err(EINVAL),
         }
     };
+    valid(signo)?;
     let id = signal::new_timer(&p, clock, signo, value, tid);
     user::put(out, id)?;
     Ok(0)

@@ -89,6 +89,10 @@ pub fn from_spec(s: [i64; 2]) -> Res<u64> {
     }
     Ok((s[0] as u64).saturating_mul(1_000_000_000).saturating_add(s[1] as u64))
 }
+/// Seconds and microseconds, as large as programs like.
+pub fn from_micros(secs: u64, micros: u64) -> u64 {
+    secs.saturating_mul(1_000_000_000).saturating_add(micros.saturating_mul(1000))
+}
 pub fn to_spec(ns: u64) -> [i64; 2] {
     [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64]
 }

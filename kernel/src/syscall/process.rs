@@ -12,7 +12,7 @@ fn strings(at: usize) -> Res<Vec<Vec<u8>>> {
     }
     let mut size = 0;
     loop {
-        let p: usize = user::get(at + v.len() * 8)?;
+        let p: usize = user::get(at.wrapping_add(v.len() * 8))?;
         if p == 0 {
             return Ok(v);
         }
@@ -43,6 +43,9 @@ pub fn clone(f: &TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         Nr::vfork => Clone { flags: proc::CLONE_VM | proc::CLONE_VFORK, signal: signal::SIGCHLD, ..Default::default() },
         Nr::clone => {
             let fl = a[0] as u32 as u64;
+            if fl & 0xff > 64 {
+                return Err(EINVAL);
+            }
             // The order of the last two arguments differs between processors.
             let (tls, ctid) = if cfg!(target_arch = "x86_64") { (a[4], a[3]) } else { (a[3], a[4]) };
             Clone { flags: fl & !0xff, signal: (fl & 0xff) as i32, stack: a[1], parent_tid: a[2], child_tid: ctid, tls, pidfd: a[2] }
@@ -52,7 +55,7 @@ pub fn clone(f: &TrapFrame, n: Nr, a: [usize; 6]) -> Res {
                 return Err(EINVAL);
             }
             let [flags, pidfd, ctid, ptid, sig, stack, size, tls] = user::get::<[u64; 8]>(a[0])?;
-            if a[1] >= 80 && user::get::<u64>(a[0] + 72)? != 0 {
+            if a[1] >= 80 && user::get::<u64>(a[0].wrapping_add(72))? != 0 {
                 return Err(EINVAL); // choosing the process number
             }
             if sig > 64 || (stack == 0) != (size == 0) {
@@ -173,7 +176,7 @@ pub fn rseq(at: usize, len: u32, flags: u32, _sig: u32) -> Res {
     }
     user::put(at, [0u32, 0u32])?;
     if len >= 28 {
-        user::put(at + 20, [0u32, 0u32])?;
+        user::put(at.wrapping_add(20), [0u32, 0u32])?;
     }
     t.rseq.set(at);
     Ok(0)
@@ -344,7 +347,7 @@ pub fn getgroups(n: usize, at: usize) -> Res {
             return Err(EINVAL);
         }
         for (i, g) in c.groups.iter().enumerate() {
-            user::put(at + i * 4, *g)?;
+            user::put(at.wrapping_add(i * 4), *g)?;
         }
     }
     Ok(c.groups.len())
@@ -357,7 +360,7 @@ pub fn setgroups(n: usize, at: usize) -> Res {
     if n > 65536 {
         return Err(EINVAL);
     }
-    c.groups = (0..n).map(|i| user::get(at + i * 4)).collect::<Res<Vec<u32>>>()?;
+    c.groups = (0..n).map(|i| user::get(at.wrapping_add(i * 4))).collect::<Res<Vec<u32>>>()?;
     *sched::current().cred.lock() = Arc::new(c);
     Ok(0)
 }
@@ -428,6 +431,7 @@ pub fn times(out: usize) -> Res {
 pub fn prctl(a: [usize; 6]) -> Res {
     let t = sched::current();
     match a[0] {
+        1 if a[1] > 64 => return Err(EINVAL),
         1 => t.death_signal.set(a[1] as i32),
         2 => user::put(a[1], t.death_signal.get())?,
         3 => return Ok(t.proc.dumpable.get() as usize),
@@ -437,7 +441,7 @@ pub fn prctl(a: [usize; 6]) -> Res {
         15 => {
             let mut b = [0u8; 16];
             for (i, c) in b[..15].iter_mut().enumerate() {
-                *c = user::get(a[1] + i)?;
+                *c = user::get(a[1].wrapping_add(i))?;
                 if *c == 0 {
                     break;
                 }

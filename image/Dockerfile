@@ -16,5 +16,5 @@ RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
 # One real MCP server, for the recording and the interactive check.
 RUN npm install -g --silent @modelcontextprotocol/server-filesystem && rm -rf /root/.npm
 # Python's own tests know Linux's behaviour in detail: a check for our kernel.
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends libpython3.11-testsuite >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends libpython3.11-testsuite netbase >/dev/null \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*

@@ -24,7 +24,7 @@ pub fn push_signal(f: &mut TrapFrame, t: &Thread, i: &Info, a: &Action, mask: u6
     b[472..480].copy_from_slice(&XMASK.get().to_le_bytes());
     b[480..484].copy_from_slice(&(size as u32).to_le_bytes());
     user::write(fp, b)?;
-    user::put(fp + size, 0x4650_5845u32)?;
+    user::put(fp.wrapping_add(size), 0x4650_5845u32)?;
     b[464..512].fill(0);
 
     let at = (fp.checked_sub(440).ok_or(EFAULT)? & !15) - 8;
@@ -46,7 +46,7 @@ pub fn push_signal(f: &mut TrapFrame, t: &Thread, i: &Info, a: &Action, mask: u6
     w[6..30].copy_from_slice(&regs);
     w[38] = mask as usize;
     user::write(at, unsafe { core::slice::from_raw_parts(w.as_ptr() as *const u8, 39 * 8) })?;
-    user::write(at + 312, &i.bytes())?;
+    user::write(at.wrapping_add(312), &i.bytes())?;
     let _ = SA_SIGINFO;
     f.rdi = i.signo as usize;
     f.rsi = at + 312;
@@ -73,7 +73,7 @@ pub fn pop_signal(f: &mut TrapFrame, t: &Thread) -> Res<u64> {
         fpu_init(p);
     } else {
         let size = XSIZE.get();
-        let whole = user::get::<u32>(fp + 464)? == 0x4650_5853;
+        let whole = user::get::<u32>(fp.wrapping_add(464))? == 0x4650_5853;
         let n = if whole { size } else { 512 };
         let b = unsafe { core::slice::from_raw_parts_mut(p, size) };
         user::read(fp, &mut b[..n])?;

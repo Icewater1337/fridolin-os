@@ -134,7 +134,7 @@ pub fn mincore(addr: usize, len: usize, out: usize) -> Res {
             i.area_at(va).ok_or(ENOMEM)?;
             i.pt.find(va).is_some_and(|e| arch::pte::present(*e)) as u8
         };
-        user::put(out + i, v)?;
+        user::put(out.wrapping_add(i), v)?;
     }
     Ok(0)
 }

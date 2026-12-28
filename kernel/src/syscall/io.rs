@@ -65,7 +65,7 @@ pub fn poll(at: usize, n: usize, deadline: Option<u64>) -> Res {
     let mut out = vec![0u16; n];
     let t = sched::current().files();
     for i in 0..n {
-        let [fd, ev] = user::get::<[i32; 2]>(at + i * 8)?;
+        let [fd, ev] = user::get::<[i32; 2]>(at.wrapping_add(i * 8))?;
         let f = if fd < 0 { None } else { t.lock().get(fd).ok().cloned() };
         if fd >= 0 && f.is_none() {
             out[i] = POLLNVAL as u16;
@@ -83,7 +83,7 @@ pub fn poll(at: usize, n: usize, deadline: Option<u64>) -> Res {
         (c > 0).then_some(c)
     })?;
     for (i, o) in out.iter().enumerate() {
-        user::put(at + i * 8 + 6, *o)?;
+        user::put(at.wrapping_add(i * 8 + 6), *o)?;
     }
     Ok(r)
 }
@@ -95,7 +95,7 @@ pub fn timeval_deadline(at: usize) -> Res<Option<u64>> {
     if s < 0 || us < 0 {
         return Err(EINVAL);
     }
-    Ok(Some(time::deadline((s as u64).saturating_mul(1_000_000_000).saturating_add(us as u64 * 1000))))
+    Ok(Some(time::deadline(time::from_micros(s as u64, us as u64))))
 }
 pub fn select(a: [usize; 6], deadline: Option<u64>) -> Res {
     let n = a[0];
@@ -107,7 +107,7 @@ pub fn select(a: [usize; 6], deadline: Option<u64>) -> Res {
     for (k, s) in sets.iter_mut().enumerate() {
         if a[1 + k] != 0 {
             for (i, w) in s.iter_mut().enumerate() {
-                *w = user::get(a[1 + k] + i * 8)?;
+                *w = user::get(a[1 + k].wrapping_add(i * 8))?;
             }
         }
     }
@@ -144,7 +144,7 @@ pub fn select(a: [usize; 6], deadline: Option<u64>) -> Res {
     for k in 0..3 {
         if a[1 + k] != 0 {
             for (i, w) in out[k].iter().enumerate() {
-                user::put(a[1 + k] + i * 8, *w)?;
+                user::put(a[1 + k].wrapping_add(i * 8), *w)?;
             }
         }
     }
@@ -168,7 +168,7 @@ pub fn epoll_wait(ep: usize, out: usize, max: i32, deadline: Option<u64>) -> Res
     let f = file(ep)?;
     let v = epoll::wait(&f, max as usize, deadline)?;
     for (i, (e, d)) in v.iter().enumerate() {
-        user::write(out + i * arch::EPOLL_EVENT_SIZE, &arch::epoll_event(*e, *d))?;
+        user::write(out.wrapping_add(i * arch::EPOLL_EVENT_SIZE), &arch::epoll_event(*e, *d))?;
     }
     Ok(v.len())
 }

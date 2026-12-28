@@ -479,7 +479,7 @@ impl Tty {
             0x802c_542a => {
                 let t = self.s.lock().t;
                 user::write(arg, unsafe { core::slice::from_raw_parts(&t as *const _ as *const u8, 36) })?;
-                user::put(arg + 36, [38400u32; 2])?;
+                user::put(arg.wrapping_add(36), [38400u32; 2])?;
             }
             0x5402..=0x5404 | 0x402c_542b..=0x402c_542d => {
                 let mut t = DEFAULT;

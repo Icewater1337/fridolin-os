@@ -31,7 +31,12 @@ pub const SIGURG: i32 = 23;
 pub const SIGWINCH: i32 = 28;
 
 pub const fn bit(s: i32) -> u64 {
-    1 << (s - 1)
+    // Programs can hand in any number; what is no signal has no bit.
+    if s >= 1 && s <= 64 {
+        1 << (s - 1)
+    } else {
+        0
+    }
 }
 const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 const STOPS: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
@@ -420,7 +425,7 @@ pub fn rseq_moved(f: &mut TrapFrame) {
     if r == 0 {
         return;
     }
-    let Ok(cs) = user::get::<u64>(r + 8) else { return };
+    let Ok(cs) = user::get::<u64>(r.wrapping_add(8)) else { return };
     if cs == 0 {
         return;
     }
@@ -428,7 +433,7 @@ pub fn rseq_moved(f: &mut TrapFrame) {
     if (f.pc() as u64).wrapping_sub(start) < len {
         f.set_pc(abort as usize);
     }
-    let _ = user::put(r + 8, 0u64);
+    let _ = user::put(r.wrapping_add(8), 0u64);
 }
 
 // ---- timers that send signals: alarm, setitimer, timer_create ----

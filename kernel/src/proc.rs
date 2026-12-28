@@ -685,6 +685,8 @@ fn end_process(p: &Arc<Process>, status: i32) {
     let children = core::mem::take(&mut *p.children.lock());
     for c in children {
         *c.parent.lock() = Arc::downgrade(&heir);
+        // The signal was agreed on with the old parent, not with this one.
+        c.exit_signal.set(signal::SIGCHLD);
         if let Some(l) = c.leader() {
             if l.death_signal.get() != 0 {
                 signal::to_process(&c, Info::kill(l.death_signal.get(), p.pid, 0));

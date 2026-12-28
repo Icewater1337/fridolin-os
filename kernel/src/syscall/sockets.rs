@@ -88,14 +88,14 @@ pub fn sendmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
         return Err(EINVAL);
     }
     while control != 0 && o + 16 <= clen {
-        let len: usize = user::get(control + o)?;
-        let [level, kind] = user::get::<[i32; 2]>(control + o + 8)?;
+        let len: usize = user::get(control.wrapping_add(o))?;
+        let [level, kind] = user::get::<[i32; 2]>(control.wrapping_add(o + 8))?;
         if len < 16 || o + len > clen {
             return Err(EINVAL);
         }
         if level == 1 && kind == 1 {
             for i in 0..(len - 16) / 4 {
-                let fd: i32 = user::get(control + o + 16 + i * 4)?;
+                let fd: i32 = user::get(control.wrapping_add(o + 16 + i * 4))?;
                 m.files.push(file(fd as usize)?);
             }
         }
@@ -108,16 +108,16 @@ pub fn recvmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
     let s = sock(f)?;
     let r: Received = s.recv(f, &mut user::Buf::iov(iov, iovlen)?, flags)?;
     let mut out_flags = r.flags & MSG_TRUNC;
-    put_address(name, if name != 0 { at + 8 } else { 0 }, &r.from)?;
+    put_address(name, if name != 0 { at.wrapping_add(8) } else { 0 }, &r.from)?;
     let mut o = 0;
     let head = |o: usize, len: usize, level: i32, kind: i32| -> Res<()> {
-        user::put(control + o, len)?;
-        user::put(control + o + 8, [level, kind])
+        user::put(control.wrapping_add(o), len)?;
+        user::put(control.wrapping_add(o + 8), [level, kind])
     };
     if let (Some(p), true) = (r.peer, s.options().flag(1, 16)) {
         if clen >= o + 28 {
             head(o, 28, 1, 2)?;
-            user::put(control + o + 16, [p.0 as u32, p.1, p.2])?;
+            user::put(control.wrapping_add(o + 16), [p.0 as u32, p.1, p.2])?;
             o += 32;
         } else {
             out_flags |= MSG_CTRUNC;
@@ -132,23 +132,23 @@ pub fn recvmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
         if n > 0 {
             for (i, x) in r.files.iter().take(n).enumerate() {
                 let fd = new_fd(x.clone(), if flags & MSG_CMSG_CLOEXEC != 0 { O_CLOEXEC } else { 0 })?;
-                user::put(control + o + 16 + i * 4, fd as i32)?;
+                user::put(control.wrapping_add(o + 16 + i * 4), fd as i32)?;
             }
             head(o, 16 + n * 4, 1, 1)?;
             o += (16 + n * 4).next_multiple_of(8);
         }
     }
-    user::put(at + 40, o.min(clen))?;
-    user::put(at + 48, out_flags)?;
+    user::put(at.wrapping_add(40), o.min(clen))?;
+    user::put(at.wrapping_add(48), out_flags)?;
     Ok(if flags & MSG_TRUNC != 0 { r.full } else { r.n })
 }
 pub fn sendmmsg(a: [usize; 6]) -> Res {
     let f = file(a[0])?;
     let mut done = 0;
     while done < a[2].min(1024) {
-        let at = a[1] + done * 64;
+        let at = a[1].wrapping_add(done * 64);
         match sendmsg(&f, at, a[3] as u32) {
-            Ok(n) => user::put(at + 56, n as u32)?,
+            Ok(n) => user::put(at.wrapping_add(56), n as u32)?,
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         }
@@ -160,11 +160,11 @@ pub fn recvmmsg(a: [usize; 6]) -> Res {
     let f = file(a[0])?;
     let mut done = 0;
     while done < a[2].min(1024) {
-        let at = a[1] + done * 64;
+        let at = a[1].wrapping_add(done * 64);
         // After the first message only take what is already there.
         let fl = a[3] as u32 & !0x10000 | if done > 0 { net::MSG_DONTWAIT } else { 0 };
         match recvmsg(&f, at, fl) {
-            Ok(n) => user::put(at + 56, n as u32)?,
+            Ok(n) => user::put(at.wrapping_add(56), n as u32)?,
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         }

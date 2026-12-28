@@ -554,7 +554,7 @@ pub fn interface_ioctl(cmd: u32, arg: usize) -> Res {
     if cmd == 0x8912 {
         // SIOCGIFCONF
         let [len, _] = user::get::<[i32; 2]>(arg)?;
-        let at = user::get::<usize>(arg + 8)?;
+        let at = user::get::<usize>(arg.wrapping_add(8))?;
         if at != 0 && len >= 40 {
             req[..2].copy_from_slice(b"lo");
             req[16..18].copy_from_slice(&AF_INET.to_le_bytes());
@@ -573,6 +573,7 @@ pub fn interface_ioctl(cmd: u32, arg: usize) -> Res {
         return Err(ENODEV);
     }
     match cmd {
+        0x8910 if req[16..20] != 1i32.to_le_bytes() => return Err(ENODEV),
         0x8910 => req[..16].copy_from_slice(b"lo\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
         0x8913 => req[16..18].copy_from_slice(&0x49u16.to_le_bytes()),
         0x8915 | 0x8919 | 0x891b => {

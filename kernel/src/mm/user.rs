@@ -95,7 +95,7 @@ impl Buf {
         }
         let mut b = Buf { kernel: false, at: 0, left: 0, more: VecDeque::new(), total: 0 };
         for i in 0..count {
-            let [base, len] = get::<[usize; 2]>(addr + i * 16)?;
+            let [base, len] = get::<[usize; 2]>(addr.wrapping_add(i * 16))?;
             if len > isize::MAX as usize {
                 return Err(EINVAL);
             }
