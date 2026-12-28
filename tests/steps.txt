@@ -24,6 +24,8 @@ net-corners    150   far mem=1G python3 /tests/net.py corners
 net-noise      120   far mem=1G python3 /tests/net.py noise45
 net-speed      150   far mem=1G python3 /tests/net.py speed
 net-world      170   host: tests/world.sh @ARCH@
+rights          60   python3 /tests/rights.py
+odd             60   python3 /tests/odd.py
 system         220   host: tests/system.sh @ARCH@
 typing          90   python3 /tests/typing.py
 console        240   host: python3 tests/console.py @ARCH@

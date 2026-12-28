@@ -1,7 +1,7 @@
 # The ordinary Linux programs around Claude Code, as a file tree for our kernel.
 # Docker is only the unpacking tool on the build machine. Nothing of it, and no
 # Linux kernel, ends up in the system.
-FROM node:26-bookworm-slim
+FROM node:26-bookworm-slim AS programs
 ARG CLAUDE_VERSION=2.1.351
 ARG TARGETARCH
 RUN apt-get update -qq \
@@ -13,6 +13,30 @@ RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
  && npm pack --silent @anthropic-ai/claude-code-linux-$a@$CLAUDE_VERSION \
  && tar xzf *.tgz && install -m755 package/claude /usr/local/bin/claude \
  && cd / && rm -rf /tmp/c /root/.npm
+
+# ---- the system: what fridolin runs besides, and its user ----
+FROM programs AS system
+ARG TARGETARCH
+ARG RESTIC=0.20.0 RCLONE=1.76.1 LITESTREAM=0.5.21
+RUN apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends tzdata ffmpeg openssh-client curl jq sqlite3 age bzip2 unzip nano >/dev/null \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man /usr/share/locale
+# The versions and checksums are those of fridolin's own image.
+RUN set -eu; cd /tmp; get() { curl -fsSL --retry 5 --retry-all-errors -o "$1" "$2"; echo "$3  $1" | sha256sum -c - >/dev/null; }; \
+    case "$TARGETARCH" in \
+      amd64) r=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7; c=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31; la=x86_64; l=c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6 ;; \
+      arm64) r=1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef; c=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698; la=arm64; l=9633042e7586712b44412c8e4326175cb27ffd23f44696a2cea82100685be066 ;; \
+    esac; \
+    get restic.bz2 https://github.com/restic/restic/releases/download/v$RESTIC/restic_${RESTIC}_linux_$TARGETARCH.bz2 $r; \
+    get rclone.zip https://github.com/rclone/rclone/releases/download/v$RCLONE/rclone-v$RCLONE-linux-$TARGETARCH.zip $c; \
+    get litestream.tgz https://github.com/benbjohnson/litestream/releases/download/v$LITESTREAM/litestream-$LITESTREAM-linux-$la.tar.gz $l; \
+    bunzip2 restic.bz2; unzip -q rclone.zip; tar xzf litestream.tgz litestream; \
+    install -m755 restic rclone-*/rclone litestream /usr/local/bin/; rm -rf /tmp/*
+RUN groupadd --gid 10001 fridolin && useradd --uid 10001 --gid 10001 --home-dir /data/fridolin/home --shell /bin/bash fridolin \
+ && git config --system --add safe.directory '*'
+
+# ---- the checks: a real MCP server and Python's tests ----
+FROM programs AS tests
 # One real MCP server, for the recording and the interactive check.
 RUN npm install -g --silent @modelcontextprotocol/server-filesystem && rm -rf /root/.npm
 # Python's own tests know Linux's behaviour in detail: a check for our kernel.

@@ -1,0 +1,7 @@
+# fridolin, the core. In milestone 1 always without WhatsApp: a core
+# in use runs elsewhere.
+run    /opt/fridolin/start run --container --no-whatsapp
+user   fridolin
+folder /data/fridolin
+needs  data network time
+grace  30

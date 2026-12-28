@@ -89,7 +89,7 @@ fn valid(s: i32) -> Res<()> {
 }
 fn may(p: &proc::Process) -> bool {
     let c = proc::cred();
-    if c.euid == 0 {
+    if c.has(proc::cap::KILL) {
         return true;
     }
     let Some(l) = p.leader() else { return false };

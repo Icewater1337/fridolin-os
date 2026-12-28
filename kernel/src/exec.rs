@@ -344,16 +344,20 @@ pub fn exec(f: &mut TrapFrame, mut d: Arc<Dentry>, name: Vec<u8>, mut argv: Vec<
     t.proc.did_exec.set(true);
     // set-user-ID programs
     let st = d.inode.stat();
+    let was = proc::cred();
+    let mut c = (*was).clone();
     if st.mode & 0o6000 != 0 && !t.no_new_privs.get() {
-        let mut c = (*proc::cred()).clone();
         if st.mode & 0o4000 != 0 {
             (c.euid, c.suid, c.fsuid) = (st.uid, st.uid, st.uid);
         }
         if st.mode & 0o2010 == 0o2010 {
             (c.egid, c.sgid, c.fsgid) = (st.gid, st.gid, st.gid);
         }
-        *t.cred.lock() = Arc::new(c);
     }
+    c.exec(&was, t.no_new_privs.get());
+    // Nobody else looks into a program that runs as another user than its caller.
+    t.proc.dumpable.set((c.euid == c.uid && c.egid == c.gid) as i32);
+    *t.cred.lock() = Arc::new(c);
     signal_timers(t);
     arch::fpu_reset();
     t.tls.reset();

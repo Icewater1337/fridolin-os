@@ -1009,9 +1009,7 @@ impl crate::fs::file::Ops for Control {
         buf.put(status().as_bytes().get(off as usize..).unwrap_or(&[]))
     }
     fn write(&self, _: &crate::fs::File, buf: &mut crate::mm::user::Buf, _: u64) -> Res {
-        if crate::proc::cred().euid != 0 {
-            return Err(EPERM);
-        }
+        crate::proc::right(crate::proc::cap::NET_ADMIN)?;
         if buf.left() > 4096 {
             return Err(EINVAL);
         }

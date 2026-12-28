@@ -1,7 +1,7 @@
 //! Calls about processes, users and the system.
 use super::*;
 use crate::fs;
-use crate::proc::{self, Clone, Process, Who, ALL_CAPS};
+use crate::proc::{self, cap, Clone, Process, Who, ALL_CAPS};
 use crate::signal;
 use crate::smp;
 use alloc::vec::Vec;
@@ -184,11 +184,7 @@ pub fn set_affinity(tid: i32, len: usize, at: usize) -> Res {
     if mask == 0 {
         return Err(EINVAL);
     }
-    let me = proc::cred();
-    let owner = t.cred.lock().clone();
-    if me.euid != 0 && me.euid != owner.euid && me.euid != owner.uid {
-        return Err(EPERM);
-    }
+    proc::may_change(&t.proc, cap::SYS_NICE)?;
     sched::set_affinity(&t, mask);
     Ok(0)
 }
@@ -260,8 +256,11 @@ pub fn policy(tid: i32, new: Option<i32>, param: usize) -> Res {
     if !ok {
         return Err(EINVAL);
     }
-    if kind != 0 && kind != 3 && kind != 5 && proc::cred().euid != 0 {
-        return Err(EPERM);
+    if new.is_some() || p.policy.get() != (kind, prio) {
+        proc::may_change(&p, cap::SYS_NICE)?;
+    }
+    if !matches!(kind, 0 | 3 | 5) {
+        proc::right(cap::SYS_NICE)?;
     }
     p.policy.set((kind, prio));
     Ok(0)
@@ -284,7 +283,8 @@ pub fn priority(kind: usize, id: i32, new: Option<i32>) -> Res {
     let Some(n) = new else { return Ok(hit.iter().map(|p| 20 - p.nice.get()).max().unwrap() as usize) };
     let n = n.clamp(-20, 19);
     for p in hit {
-        if n < p.nice.get() && proc::cred().euid != 0 {
+        proc::may_change(&p, cap::SYS_NICE)?;
+        if n < p.nice.get() && !proc::cred().has(cap::SYS_NICE) {
             return Err(EACCES);
         }
         p.nice.set(n);
@@ -329,9 +329,9 @@ pub fn setsid() -> Res {
 pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
     let old = proc::cred();
     let mut c = (*old).clone();
-    let root = c.euid == 0;
     let v = [a[0] as u32, a[1] as u32, a[2] as u32];
     let user = matches!(n, Nr::setuid | Nr::setreuid | Nr::setresuid | Nr::setfsuid);
+    let root = c.has(if user { cap::SETUID } else { cap::SETGID });
     let mut ids = if user { [c.uid, c.euid, c.suid, c.fsuid] } else { [c.gid, c.egid, c.sgid, c.fsgid] };
     let had = ids;
     let ok = |x: u32| root || x == u32::MAX || had[..3].contains(&x);
@@ -376,13 +376,15 @@ pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
     }
     if user {
         [c.uid, c.euid, c.suid, c.fsuid] = ids;
-        if ids[..3].iter().all(|i| *i != 0) {
-            c.caps = 0;
-        }
+        c.user_changed(&old);
     } else {
         [c.gid, c.egid, c.sgid, c.fsgid] = ids;
     }
-    *sched::current().cred.lock() = Arc::new(c);
+    let t = sched::current();
+    if (c.euid, c.fsuid, c.egid, c.fsgid) != (old.euid, old.fsuid, old.egid, old.fsgid) {
+        t.proc.dumpable.set(0);
+    }
+    *t.cred.lock() = Arc::new(c);
     Ok(if matches!(n, Nr::setfsuid | Nr::setfsgid) { had[3] as usize } else { 0 })
 }
 pub fn get_ids(n: Nr, a: [usize; 6]) -> Res {
@@ -407,9 +409,7 @@ pub fn getgroups(n: usize, at: usize) -> Res {
 }
 pub fn setgroups(n: usize, at: usize) -> Res {
     let mut c = (*proc::cred()).clone();
-    if c.euid != 0 {
-        return Err(EPERM);
-    }
+    proc::right(cap::SETGID)?;
     if n > 65536 {
         return Err(EINVAL);
     }
@@ -423,21 +423,36 @@ pub fn capget(head: usize, data: usize) -> Res {
         user::put(head, 0x2008_0522u32)?;
         return if data == 0 { Ok(0) } else { Err(EINVAL) };
     }
-    let caps = proc::cred().caps;
+    let who: i32 = user::get(head.wrapping_add(4))?;
+    let c = match who {
+        0 => proc::cred(),
+        t => proc::thread(t).ok_or(ESRCH)?.cred.lock().clone(),
+    };
     if data != 0 {
-        let (l, h) = (caps as u32, (caps >> 32) as u32);
-        user::put(data, [l, l, 0, h, h, 0])?;
+        let (l, h) = (|v: u64| v as u32, |v: u64| (v >> 32) as u32);
+        let (e, p, i) = (c.effective, c.permitted, c.inheritable);
+        user::put(data, [l(e), l(p), l(i), h(e), h(p), h(i)])?;
     }
     Ok(0)
 }
-pub fn capset(_head: usize, data: usize) -> Res {
-    let v = user::get::<[u32; 6]>(data)?;
-    let want = v[0] as u64 | (v[3] as u64) << 32;
-    let mut c = (*proc::cred()).clone();
-    if want & !c.caps & ALL_CAPS != 0 {
+pub fn capset(head: usize, data: usize) -> Res {
+    let [version, who] = user::get::<[u32; 2]>(head)?;
+    if version != 0x2008_0522 && version != 0x2007_1026 {
+        user::put(head, 0x2008_0522u32)?;
+        return Err(EINVAL);
+    }
+    if who != 0 && who != sched::current().tid.get() as u32 {
         return Err(EPERM);
     }
-    c.caps = want & ALL_CAPS;
+    let v = user::get::<[u32; 6]>(data)?;
+    let [e, p, i] = [0, 1, 2].map(|k| (v[k] as u64 | (v[k + 3] as u64) << 32) & ALL_CAPS);
+    let mut c = (*proc::cred()).clone();
+    let inherit = c.inheritable | if c.has(cap::SETPCAP) { c.bounding } else { c.permitted & c.bounding };
+    if p & !c.permitted != 0 || e & !p != 0 || i & !inherit != 0 {
+        return Err(EPERM);
+    }
+    (c.effective, c.permitted, c.inheritable) = (e, p, i);
+    c.ambient &= p & i;
     *sched::current().cred.lock() = Arc::new(c);
     Ok(0)
 }
@@ -446,6 +461,7 @@ pub fn rlimit(pid: i32, which: usize, new: usize, old: usize) -> Res {
         return Err(EINVAL);
     }
     let p = other(pid)?;
+    proc::may_change(&p, cap::SYS_RESOURCE)?;
     let was = p.limits.lock()[which];
     let set = if new != 0 { Some(user::get::<[u64; 2]>(new)?) } else { None };
     if old != 0 {
@@ -455,7 +471,7 @@ pub fn rlimit(pid: i32, which: usize, new: usize, old: usize) -> Res {
         if soft > hard {
             return Err(EINVAL);
         }
-        if hard > was.1 && proc::cred().euid != 0 || which == proc::RLIMIT_NOFILE && hard > 1 << 20 {
+        if hard > was.1 && !proc::cred().has(cap::SYS_RESOURCE) || which == proc::RLIMIT_NOFILE && hard > 1 << 20 {
             return Err(EPERM);
         }
         p.limits.lock()[which] = (soft, hard);
@@ -488,9 +504,20 @@ pub fn prctl(a: [usize; 6]) -> Res {
         1 => t.death_signal.set(a[1] as i32),
         2 => user::put(a[1], t.death_signal.get())?,
         3 => return Ok(t.proc.dumpable.get() as usize),
+        4 if a[1] > 1 => return Err(EINVAL),
         4 => t.proc.dumpable.set(a[1] as i32),
-        7 => return Ok(0),
-        8 => {}
+        7 => return Ok((proc::cred().bits >> 4 & 1) as usize),
+        8 => {
+            let mut c = (*proc::cred()).clone();
+            if a[1] > 1 {
+                return Err(EINVAL);
+            }
+            if c.bits & 32 != 0 {
+                return Err(EPERM);
+            }
+            c.bits = c.bits & !16 | (a[1] as u32) << 4;
+            *t.cred.lock() = Arc::new(c);
+        }
         15 => {
             let mut b = [0u8; 16];
             for (i, c) in b[..15].iter_mut().enumerate() {
@@ -510,17 +537,45 @@ pub fn prctl(a: [usize; 6]) -> Res {
             if a[1] > 40 {
                 return Err(EINVAL);
             }
+            proc::right(cap::SETPCAP)?;
             c.bounding &= !(1 << a[1]);
             *t.cred.lock() = Arc::new(c);
         }
-        27 => return Ok(0),
-        28 | 29 | 30 | 33 | 34 => {}
+        27 => return Ok(proc::cred().bits as usize),
+        28 => {
+            let mut c = (*proc::cred()).clone();
+            let (new, locks) = (a[1] as u32, c.bits & 0xaa);
+            // What is locked stays, and so do the locks.
+            if a[1] > 0xff || locks & !new != 0 || (c.bits ^ new) & (locks >> 1) != 0 {
+                return Err(EPERM);
+            }
+            proc::right(cap::SETPCAP)?;
+            c.bits = new;
+            *t.cred.lock() = Arc::new(c);
+        }
+        29 | 30 | 33 | 34 => {}
         36 => t.proc.reaper.set(a[1] != 0),
         37 => user::put(a[1], t.proc.reaper.get() as i32)?,
         38 => t.no_new_privs.set(true),
         39 => return Ok(t.no_new_privs.get() as usize),
         41 | 42 => return Ok(0),
-        47 => return if a[1] == 4 || a[1] == 1 { Ok(0) } else { Err(EPERM) },
+        47 => {
+            let mut c = (*proc::cred()).clone();
+            if a[1] == 4 {
+                c.ambient = 0;
+            } else if !(1..=3).contains(&a[1]) || a[2] > 40 {
+                return Err(EINVAL);
+            } else if a[1] == 1 {
+                return Ok((c.ambient >> a[2] & 1) as usize);
+            } else if a[1] == 3 {
+                c.ambient &= !(1 << a[2]);
+            } else if c.permitted & c.inheritable & 1 << a[2] == 0 || c.bits & 64 != 0 {
+                return Err(EPERM);
+            } else {
+                c.ambient |= 1 << a[2];
+            }
+            *t.cred.lock() = Arc::new(c);
+        }
         0x53564d41 => {} // names for areas of memory
         _ => return Err(EINVAL),
     }

@@ -198,12 +198,12 @@ fn stat() -> String {
 // ---- one process ----
 const TEXTS: &[(&str, Text)] = &[
     ("cmdline", |p, _| Ok(memory(p, |l| l.args))),
-    ("environ", |p, _| Ok(memory(p, |l| l.env))),
-    ("auxv", |p, _| Ok(p.space().map_or(Vec::new(), |s| s.inner.lock().auxv.clone()))),
+    ("environ", |p, _| proc::may_look(p).map(|_| memory(p, |l| l.env))),
+    ("auxv", |p, _| proc::may_look(p).map(|_| p.space().map_or(Vec::new(), |s| s.inner.lock().auxv.clone()))),
     ("comm", |_, t| Ok([&t.name.get()[..], b"\n"].concat())),
-    ("maps", |p, _| Ok(maps(p, false))),
-    ("smaps", |p, _| Ok(maps(p, true))),
-    ("smaps_rollup", |p, _| Ok(rollup(p))),
+    ("maps", |p, _| proc::may_look(p).map(|_| maps(p, false))),
+    ("smaps", |p, _| proc::may_look(p).map(|_| maps(p, true))),
+    ("smaps_rollup", |p, _| proc::may_look(p).map(|_| rollup(p))),
     ("stat", |p, t| Ok(pid_stat(p, t).into_bytes())),
     ("statm", |p, _| Ok(statm(p).into_bytes())),
     ("status", |p, t| Ok(status(p, t).into_bytes())),
@@ -401,13 +401,12 @@ fn status(p: &Arc<Process>, t: &Arc<Thread>) -> String {
         _ => "zombie",
     };
     let groups: Vec<String> = c.groups.iter().map(|g| format!("{} ", g)).collect();
-    let caps = if c.euid == 0 { c.caps } else { 0 };
     format!(
-        "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, p.pid, t.tid.get(), p.parent_pid(),
         c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid, groups.concat(), p.pid, t.tid.get(), p.pgid.get(), p.sid.get(),
         n.size / 1024, n.size / 1024, n.peak * 4, n.rss * 4, n.rss * 4, n.data / 1024, (n.l.code.1 - n.l.code.0) / 1024,
-        p.threads.lock().len(), own, shared, mask, ign, cat, caps, caps, c.bounding, t.no_new_privs.get() as u8, t.affinity.get() & smp::all_mask(), ranges(t.affinity.get() & smp::all_mask())
+        p.threads.lock().len(), own, shared, mask, ign, cat, c.inheritable, c.permitted, c.effective, c.bounding, c.ambient, t.no_new_privs.get() as u8, t.affinity.get() & smp::all_mask(), ranges(t.affinity.get() & smp::all_mask())
     )
 }
 fn limits(p: &Arc<Process>) -> String {
@@ -499,6 +498,7 @@ fn number(name: &[u8]) -> Res<i32> {
 }
 fn fd_file(t: &Weak<Thread>, fd: i32) -> Res<Arc<File>> {
     let t = t.upgrade().ok_or(ENOENT)?;
+    proc::may_look(&t.proc)?;
     let f = t.files.lock().clone().ok_or(ENOENT)?;
     let r = f.lock().get(fd).cloned().map_err(|_| ENOENT);
     r
@@ -640,7 +640,7 @@ impl Inode for P {
     }
     fn jump(&self) -> Option<Res<Arc<Dentry>>> {
         match &self.node {
-            Node::Jump(p, f) => Some(p.upgrade().ok_or(ENOENT).and_then(|p| f(&p))),
+            Node::Jump(p, f) => Some(p.upgrade().ok_or(ENOENT).and_then(|p| proc::may_look(&p).and_then(|_| f(&p)))),
             Node::Fd(t, n) => Some(fd_file(t, *n).map(|f| f.dentry.clone())),
             _ => None,
         }

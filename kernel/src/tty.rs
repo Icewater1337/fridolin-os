@@ -414,7 +414,7 @@ impl Tty {
         }
         let old = self.s.lock().session;
         if old != 0 && old != p.sid.get() {
-            if !force || proc::cred().euid != 0 {
+            if !force || !proc::cred().has(proc::cap::SYS_ADMIN) {
                 return Err(EPERM);
             }
             for q in proc::all() {

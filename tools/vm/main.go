@@ -40,6 +40,7 @@ func main() {
 	delay := flag.Int("cutdelay", 500, "microseconds each request to that disk may take")
 	mem := flag.String("mem", "3G", "memory of the machine")
 	out := flag.String("out", "out", "folder with the kernel and the program image")
+	image := flag.String("image", "", "program image, instead of the usual one in that folder")
 	more := flag.String("append", "", "more options for the kernel")
 	card := flag.String("net", "none", "network card: none, or as QEMU's -netdev takes it, such as user or user,hostfwd=tcp:127.0.0.1:8080-:80")
 	line2 := flag.String("cable", "", "network card on a cable with these faults (see cable.go), such as perfect or loss=2,delay=10; its other end is the outside world, or the -peer")
@@ -73,7 +74,10 @@ func main() {
 			accel, cpu = "kvm", "host"
 		}
 	}
-	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *out + "/root-" + *arch + ".img",
+	if *image == "" {
+		*image = *out + "/root-" + *arch + ".img"
+	}
+	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *image,
 		"-append", line, "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none"}
 	args = append(args, "-device", "virtio-rng-pci")
 	common, at := len(args), slices.Index(args, line)

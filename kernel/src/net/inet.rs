@@ -26,6 +26,13 @@ impl Addr {
         ip[12..].copy_from_slice(&a);
         Addr { ip, port }
     }
+    /// The low ports belong to the system.
+    fn allowed(&self) -> Res<()> {
+        if self.port != 0 && self.port < 1024 && !crate::proc::cred().has(crate::proc::cap::NET_BIND_SERVICE) {
+            return Err(EACCES);
+        }
+        Ok(())
+    }
     fn is_v4(&self) -> bool {
         self.ip[..12] == MAPPED
     }
@@ -217,6 +224,7 @@ impl Tcp {
         }
     }
     fn take_port(&self, mut a: Addr) -> Res<()> {
+        a.allowed()?;
         let mut l = TCP.lock();
         let live: Vec<Arc<Tcp>> = l.iter().filter_map(|w| w.upgrade()).collect();
         if a.port == 0 {
@@ -509,6 +517,7 @@ impl Udp {
         self.options.flag(41, 26)
     }
     fn take_port(&self, mut a: Addr) -> Res<()> {
+        a.allowed()?;
         let mut l = UDP.lock();
         let live: Vec<Arc<Udp>> = l.iter().filter_map(|w| w.upgrade()).collect();
         if a.port == 0 {

@@ -12,6 +12,7 @@ use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::File;
 use crate::mm::user;
+use crate::proc::cap;
 use crate::sched;
 use crate::sync::{Mutex, Var};
 use crate::time;
@@ -428,6 +429,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[0] != 0 {
                 return Err(EINVAL);
             }
+            crate::proc::right(cap::SYS_TIME)?;
             // Far enough from the end of the count that it never gets there.
             let t = time::get_spec(a[1])?;
             if t > i64::MAX as u64 / 2 {
@@ -458,6 +460,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         uname => process::uname(a[0]),
         sysinfo => process::sysinfo(a[0]),
         sethostname => {
+            crate::proc::right(cap::SYS_ADMIN)?;
             let mut b = vec![0u8; a[1].min(64)];
             user::read(a[0], &mut b)?;
             *HOSTNAME.lock() = String::from_utf8_lossy(&b).into_owned();
@@ -471,7 +474,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         }
         reboot => match a[2] as u32 {
             _ if a[0] as u32 != 0xfee1_dead => Err(EINVAL),
-            _ if crate::proc::cred().euid != 0 => Err(EPERM),
+            _ if !crate::proc::cred().has(cap::SYS_BOOT) => Err(EPERM),
             0x4321_fedc => arch::power_off(a[3] as u8), // our own use of the last argument: a test's result
             0xcdef_0123 => arch::power_off(0),
             0x0123_4567 => arch::restart(),

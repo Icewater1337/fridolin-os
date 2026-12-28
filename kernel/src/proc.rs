@@ -31,20 +31,90 @@ pub struct Cred {
     pub sgid: u32,
     pub fsgid: u32,
     pub groups: Vec<u32>,
-    pub caps: u64,
+    /// Single rights, one bit each: what counts now, what may be switched on,
+    /// what is handed on, and the most there can ever be.
+    pub effective: u64,
+    pub permitted: u64,
+    pub inheritable: u64,
+    pub ambient: u64,
     pub bounding: u64,
+    /// "securebits": bit 0 root is nobody special, 2 a change of user changes
+    /// no rights, 4 it leaves the permitted ones, 6 no new ambient ones.
+    /// Each has a lock in the bit above it.
+    pub bits: u32,
+}
+/// The single rights that root's power is made of, numbered as in the manual
+/// page capabilities(7), from which the rules here come, too.
+pub mod cap {
+    pub const CHOWN: u32 = 0;
+    pub const DAC_OVERRIDE: u32 = 1;
+    pub const DAC_READ_SEARCH: u32 = 2;
+    pub const FOWNER: u32 = 3;
+    pub const FSETID: u32 = 4;
+    pub const KILL: u32 = 5;
+    pub const SETGID: u32 = 6;
+    pub const SETUID: u32 = 7;
+    pub const SETPCAP: u32 = 8;
+    pub const NET_BIND_SERVICE: u32 = 10;
+    pub const NET_ADMIN: u32 = 12;
+    pub const SYS_CHROOT: u32 = 18;
+    pub const SYS_PTRACE: u32 = 19;
+    pub const SYS_ADMIN: u32 = 21;
+    pub const SYS_BOOT: u32 = 22;
+    pub const SYS_NICE: u32 = 23;
+    pub const SYS_RESOURCE: u32 = 24;
+    pub const SYS_TIME: u32 = 25;
+    pub const MKNOD: u32 = 27;
+    /// Those that are about files: they follow the user that counts for files.
+    pub const FILES: u64 = 1 << 32 | 1 << MKNOD | 1 << 9 | 0b11111;
 }
 pub const ALL_CAPS: u64 = (1 << 41) - 1;
 impl Cred {
+    pub fn has(&self, right: u32) -> bool {
+        self.effective >> right & 1 != 0
+    }
+    /// After a change of user: `was` is how it was before.
+    pub fn user_changed(&mut self, was: &Cred) {
+        if self.bits & 4 != 0 {
+            return;
+        }
+        let root = |c: &Cred| c.uid == 0 || c.euid == 0 || c.suid == 0;
+        if root(was) && !root(self) {
+            if self.bits & 16 == 0 {
+                self.permitted = 0;
+            }
+            self.ambient = 0;
+        }
+        if was.euid == 0 && self.euid != 0 {
+            self.effective = 0;
+        } else if was.euid != 0 && self.euid == 0 {
+            self.effective = self.permitted;
+        } else if was.fsuid == 0 && self.fsuid != 0 {
+            self.effective &= !cap::FILES;
+        } else if was.fsuid != 0 && self.fsuid == 0 {
+            self.effective |= self.permitted & cap::FILES;
+        }
+        self.effective &= self.permitted;
+    }
+    /// The rights of a new program. `limited`: it may not gain any.
+    pub fn exec(&mut self, was: &Cred, limited: bool) {
+        if self.euid != was.euid || self.egid != was.egid {
+            self.ambient = 0;
+        }
+        if self.bits & 1 == 0 && (self.uid == 0 || self.euid == 0) {
+            self.permitted = self.inheritable | self.bounding;
+            if limited {
+                self.permitted &= was.permitted;
+            }
+            self.effective = if self.euid == 0 { self.permitted } else { self.ambient };
+        } else {
+            self.permitted = self.ambient;
+            self.effective = self.ambient;
+        }
+        self.bits &= !16;
+    }
     /// May this user do `want` (4 read, 2 write, 1 execute or enter)?
     pub fn check(&self, s: &Stat, want: u32) -> Res<()> {
-        if self.fsuid == 0 {
-            let dir = s.mode & crate::fs::S_IFMT == crate::fs::S_IFDIR;
-            if want & 1 != 0 && !dir && s.mode & 0o111 == 0 {
-                return Err(EACCES);
-            }
-            return Ok(());
-        }
         let shift = if self.fsuid == s.uid {
             6
         } else if self.fsgid == s.gid || self.groups.contains(&s.gid) {
@@ -53,24 +123,70 @@ impl Cred {
             0
         };
         if (s.mode >> shift) & want == want {
+            return Ok(());
+        }
+        let dir = s.mode & crate::fs::S_IFMT == crate::fs::S_IFDIR;
+        let all = self.has(cap::DAC_OVERRIDE) && (dir || want & 1 == 0 || s.mode & 0o111 != 0);
+        let look = self.has(cap::DAC_READ_SEARCH) && (want == 4 || dir && want & 2 == 0);
+        if all || look {
             Ok(())
         } else {
             Err(EACCES)
         }
     }
     pub fn check_sticky(&self, dir: &Stat, s: &Stat) -> Res<()> {
-        if dir.mode & 0o1000 != 0 && self.fsuid != 0 && self.fsuid != s.uid && self.fsuid != dir.uid {
+        if dir.mode & 0o1000 != 0 && !self.has(cap::FOWNER) && self.fsuid != s.uid && self.fsuid != dir.uid {
             Err(EPERM)
         } else {
             Ok(())
         }
     }
     pub fn owns(&self, s: &Stat) -> Res<()> {
-        if self.fsuid == 0 || self.fsuid == s.uid {
+        if self.has(cap::FOWNER) || self.fsuid == s.uid {
             Ok(())
         } else {
             Err(EPERM)
         }
+    }
+}
+
+/// Does the caller have this right?
+pub fn right(which: u32) -> Res<()> {
+    if cred().has(which) {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+/// May the caller change how another program runs? If it is its own, or with
+/// that right.
+pub fn may_change(p: &Arc<Process>, which: u32) -> Res<()> {
+    if Arc::ptr_eq(p, &sched::current().proc) {
+        return Ok(());
+    }
+    let c = cred();
+    let o = p.leader().map(|t| t.cred.lock().clone());
+    if o.is_some_and(|o| c.euid == o.uid || c.euid == o.euid) {
+        return Ok(());
+    }
+    right(which)
+}
+/// May the caller look inside another program: its memory, its environment,
+/// its open files? ptrace(2) has the rules.
+pub fn may_look(p: &Arc<Process>) -> Res<()> {
+    if Arc::ptr_eq(p, &sched::current().proc) {
+        return Ok(());
+    }
+    let c = cred();
+    if c.has(cap::SYS_PTRACE) {
+        return Ok(());
+    }
+    let Some(o) = p.leader().map(|t| t.cred.lock().clone()) else { return Ok(()) };
+    let same = [o.uid, o.euid, o.suid] == [c.fsuid; 3] && [o.gid, o.egid, o.sgid] == [c.fsgid; 3];
+    if same && o.permitted & !c.permitted == 0 && p.dumpable.get() == 1 {
+        Ok(())
+    } else {
+        Err(EACCES)
     }
 }
 
@@ -273,7 +389,7 @@ pub fn cred() -> Arc<Cred> {
     sched::try_current().map_or_else(root_cred, |t| t.cred.lock().clone())
 }
 fn root_cred() -> Arc<Cred> {
-    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), caps: ALL_CAPS, bounding: ALL_CAPS })
+    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), effective: ALL_CAPS, permitted: ALL_CAPS, inheritable: 0, ambient: 0, bounding: ALL_CAPS, bits: 0 })
 }
 pub fn limit(which: usize) -> u64 {
     sched::try_current().map_or(1024, |t| t.proc.limits.lock()[which].0)
@@ -482,6 +598,10 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
     }
     if fl & CLONE_SIGHAND != 0 && fl & CLONE_VM == 0 || fl & CLONE_THREAD != 0 && fl & CLONE_SIGHAND == 0 {
         return Err(EINVAL);
+    }
+    // The processor would refuse such an address at the first switch to it.
+    if cfg!(target_arch = "x86_64") && fl & CLONE_SETTLS != 0 && a.tls >= arch::USER_TOP {
+        return Err(EPERM);
     }
     let is_thread = fl & CLONE_THREAD != 0;
     if thread_count() > 30000 {
