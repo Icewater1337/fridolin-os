@@ -174,6 +174,13 @@ impl Frame {
         A.get().info[pa / PAGE].refs = 1;
         Some(Frame(pa))
     }
+    /// From the reserve, for work that frees memory in the end or must not stop
+    /// half way. The caller limits how many there are at a time.
+    pub fn spare() -> Frame {
+        let pa = alloc_block(0).expect("memory for the kernel");
+        A.get().info[pa / PAGE].refs = 1;
+        Frame(pa)
+    }
     pub fn zeroed() -> Option<Frame> {
         let f = Frame::new()?;
         unsafe { ptr::write_bytes(f.ptr(), 0, PAGE) };

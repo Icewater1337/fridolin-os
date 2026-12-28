@@ -269,15 +269,7 @@ impl Socket for Tcp {
             Role::Listening { waiting, .. } => waiting.pop_front().ok_or(EAGAIN),
             _ => Err(EINVAL),
         };
-        let s = if f.nonblock() {
-            op()?
-        } else {
-            wait::until(|a| a(&self.changed), deadline, || match op() {
-                Err(EAGAIN) => None,
-                r => Some(r),
-            })
-            .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))?
-        };
+        let s = wait::retry_for(f.nonblock(), deadline, |a| a(&self.changed), op)?;
         self.changed.wake();
         Ok(file(s, flags))
     }
@@ -490,7 +482,7 @@ impl Socket for Udp {
     }
     fn recv(&self, f: &File, buf: &mut Buf, flags: u32) -> Res<Received> {
         let deadline = self.options.timeout(20).map(crate::time::deadline);
-        let mut op = || {
+        let op = || {
             let e = self.err.replace(0);
             if e != 0 {
                 return Err(Errno(e));
@@ -504,14 +496,7 @@ impl Socket for Udp {
             }
             Ok(r)
         };
-        if f.nonblock() || flags & MSG_DONTWAIT != 0 {
-            return op();
-        }
-        wait::until(|a| a(&self.q), deadline, || match op() {
-            Err(EAGAIN) => None,
-            r => Some(r),
-        })
-        .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))
+        wait::retry_for(f.nonblock() || flags & MSG_DONTWAIT != 0, deadline, |a| a(&self.q), op)
     }
     fn shutdown(&self, _how: u32) -> Res {
         if self.there.get().is_none() {

@@ -237,32 +237,27 @@ fn page_fault(f: &mut TrapFrame, esr: usize, code: bool) {
         space::R
     };
     let r = match esr & 0x3c {
-        0x04 | 0x08 | 0x0c if va < USER_TOP && (user || copy) => match sched::current().space() {
-            Some(s) => {
-                let r = s.inner.lock().fault(va, want);
-                r
-            }
-            None => Err(space::Fault::NotMapped),
-        },
+        0x04 | 0x08 | 0x0c if va < USER_TOP && (user || copy) => space::serve(va, want),
         0x00 | 0x04 | 0x08 | 0x0c => Err(space::Fault::NotMapped),
         _ if copy => Err(space::Fault::Denied),
         _ => return exception(f, SIGBUS, if esr & 0x3f == 0x21 { 1 } else { 2 }, far),
     };
     let Err(e) = r else { return };
     if copy {
+        if matches!(e, space::Fault::NoMemory) {
+            proc::out_of_memory();
+        }
         f.pc = arm_ucopy_fixup as *const () as usize;
         return;
     }
     let (sig, code) = match e {
         space::Fault::NotMapped => (SIGSEGV, 1),
         space::Fault::Denied => (SIGSEGV, 2),
-        space::Fault::PastEnd => (SIGBUS, 2),
         space::Fault::NoMemory if user => {
-            println!("out of memory: ending process {}", sched::current().proc.pid);
-            proc::exit_group(&sched::current().proc, SIGKILL);
+            proc::out_of_memory();
             return;
         }
-        space::Fault::NoMemory => (SIGBUS, 2),
+        _ => (SIGBUS, 2),
     };
     exception(f, sig, code, far);
 }
@@ -420,6 +415,21 @@ pub fn sync_code(pa: usize) {
         }
         asm!("dsb ish", "isb", options(nostack));
     }
+}
+
+/// The checksum CRC-32C, which the processor computes by itself.
+pub fn crc32c(start: u32, data: &[u8]) -> u32 {
+    let mut c = !start;
+    let (words, rest) = data.as_chunks::<8>();
+    unsafe {
+        for w in words {
+            asm!(".arch_extension crc", "crc32cx {0:w}, {0:w}, {1:x}", inout(reg) c, in(reg) u64::from_le_bytes(*w), options(nomem, nostack));
+        }
+        for b in rest {
+            asm!(".arch_extension crc", "crc32cb {0:w}, {0:w}, {1:w}", inout(reg) c, in(reg) *b as u32, options(nomem, nostack));
+        }
+    }
+    !c
 }
 
 static PAN: Var<bool> = Var::new(false);

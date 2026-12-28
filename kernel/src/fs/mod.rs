@@ -11,11 +11,13 @@ pub mod notify;
 pub mod pipe;
 pub mod procfs;
 pub mod ram;
+pub mod store;
 
 use crate::errno::*;
 use crate::mm::frame::Frame;
 use crate::mm::user::Buf;
 use crate::sync::{Global, Mutex, Var};
+use crate::wait::Turn;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -106,6 +108,7 @@ pub trait Inode: Send + Sync {
     fn read_at(&self, _off: u64, _buf: &mut Buf) -> Res {
         Err(EINVAL)
     }
+    /// `file::END` as the place means behind the last byte.
     fn write_at(&self, _off: u64, _buf: &mut Buf) -> Res {
         Err(EINVAL)
     }
@@ -116,8 +119,32 @@ pub trait Inode: Send + Sync {
     fn punch(&self, _off: u64, _len: u64) -> Res<()> {
         Err(EOPNOTSUPP)
     }
+    /// EAGAIN: only after `bring`, which may take a while.
     fn page(&self, _idx: u64, _write: bool) -> Res<Frame> {
         Err(ENODEV)
+    }
+    fn bring(&self, _idx: u64, _write: bool) -> Res<()> {
+        Err(EIO)
+    }
+    /// Does this file have to be told about writes to its shared pages?
+    fn watched(&self) -> bool {
+        false
+    }
+    /// If so: this page can now be written at this address.
+    fn written(&self, _space: u64, _va: usize, _idx: u64) {}
+    /// Returns once everything written so far would survive a power cut.
+    fn sync(&self) -> Res<()> {
+        Ok(())
+    }
+    /// All blocks and free blocks of the file system, if it has its own.
+    fn blocks(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// A new file without a name in this folder's file system.
+    fn nameless(&self, mode: u32, uid: u32, gid: u32) -> Res<Arc<dyn Inode>> {
+        let f = ram::Ram::nameless_on(self.stat().dev, 0);
+        f.set_attr(Attr { mode: Some(mode), uid: Some(uid), gid: Some(gid), ..Default::default() })?;
+        Ok(f)
     }
     fn cached_page(&self, _idx: u64) -> Option<Frame> {
         None
@@ -134,6 +161,9 @@ pub trait Inode: Send + Sync {
         false
     }
     fn ram(&self) -> Option<&ram::Ram> {
+        None
+    }
+    fn stored(&self) -> Option<&store::file::Ino> {
         None
     }
     fn fs_type(&self) -> u32 {
@@ -155,7 +185,11 @@ pub struct Dentry {
     covers: Mutex<Option<Arc<Dentry>>>,
     gone: Var<bool>,
     ro: Var<bool>,
+    recent: Var<bool>,
 }
+/// Held while names change or are fetched from a disk, so that the names in
+/// memory are those of the file system.
+static NAMES: Turn = Turn::new();
 impl Dentry {
     pub fn new(inode: Arc<dyn Inode>, parent: Option<Arc<Dentry>>, name: Name) -> Arc<Dentry> {
         Arc::new(Dentry {
@@ -166,6 +200,7 @@ impl Dentry {
             covers: Mutex::new(None),
             gone: Var::new(false),
             ro: Var::new(false),
+            recent: Var::new(true),
         })
     }
     pub fn read_only(&self) -> bool {
@@ -185,7 +220,22 @@ impl Dentry {
             return Err(ENAMETOOLONG);
         }
         if let Some(d) = self.children.lock().get(name) {
+            d.recent.set(true);
             return Ok(d.clone());
+        }
+        if self.inode.changing() {
+            return self.child_now(name);
+        }
+        let _names = NAMES.take();
+        self.child_now(name)
+    }
+    /// The same for who holds NAMES.
+    fn child_now(self: &Arc<Self>, name: &[u8]) -> Res<Arc<Dentry>> {
+        if let Some(d) = self.children.lock().get(name) {
+            return Ok(d.clone());
+        }
+        if self.gone.get() {
+            return Err(ENOENT);
         }
         let inode = self.inode.lookup(name)?;
         let d = Dentry::new(inode, Some(self.clone()), name.to_vec());
@@ -273,6 +323,36 @@ impl Dentry {
             d.gone.set(true);
         }
     }
+    /// Lets go of names below that nobody uses and that were not looked up
+    /// lately. Returns how many.
+    fn prune(&self) -> usize {
+        let all: Vec<Arc<Dentry>> = self.children.lock().values().cloned().collect();
+        let mut n = 0;
+        for d in all {
+            n += d.prune();
+            let used = d.recent.replace(false) || Arc::strong_count(&d) > 2 || d.mounted.lock().is_some() || !d.children.lock().is_empty();
+            if !used {
+                let name = d.name();
+                let old = self.children.lock().remove(&name);
+                drop(old);
+                n += 1;
+            }
+        }
+        n
+    }
+}
+/// Memory is short: gives back what can be read again. Not with a lock held.
+pub fn make_room() -> bool {
+    let mut n = store::shrink(1024);
+    if n == 0 && store::sync_all().is_ok() {
+        n = store::shrink(1024);
+    }
+    n + prune() > 0 && n > 0
+}
+/// Forgets names of files on disks that are not in use.
+pub fn prune() -> usize {
+    let all = MOUNTS.lock().clone();
+    all.iter().filter(|m| m.inode.watched()).map(|m| m.prune()).sum()
 }
 
 /// A name for something that is not in the tree: a pipe, a socket, an epoll.
@@ -420,6 +500,7 @@ pub fn create(f: &Found, what: New, mode: u32) -> Res<Arc<Dentry>> {
     if f.name.len() > 255 {
         return Err(ENAMETOOLONG);
     }
+    let _names = NAMES.take();
     may_change(&f.parent)?;
     let c = crate::proc::cred();
     let dir = matches!(what, New::Dir);
@@ -427,7 +508,7 @@ pub fn create(f: &Found, what: New, mode: u32) -> Res<Arc<Dentry>> {
     let gid = if ps.mode & 0o2000 != 0 { ps.gid } else { c.fsgid };
     let mode = if ps.mode & 0o2000 != 0 && dir { mode | 0o2000 } else { mode };
     f.parent.inode.create(&f.name, what, mode, c.fsuid, gid)?;
-    let d = f.parent.child(&f.name)?;
+    let d = f.parent.child_now(&f.name)?;
     notify::event(&f.parent, notify::CREATE, &f.name, dir, 0);
     Ok(d)
 }
@@ -441,6 +522,7 @@ pub fn link(old: &Arc<Dentry>, new: &Found) -> Res<()> {
     if old.inode.stat().dev != new.parent.inode.stat().dev {
         return Err(EXDEV);
     }
+    let _names = NAMES.take();
     may_change(&new.parent)?;
     new.parent.inode.link(&new.name, &old.inode)?;
     notify::event(&new.parent, notify::CREATE, &new.name, false, 0);
@@ -450,7 +532,11 @@ pub fn unlink(f: &Found, dir: bool) -> Res<()> {
     if f.dots {
         return Err(if !dir { EISDIR } else if f.name == b"." { EINVAL } else { ENOTEMPTY });
     }
-    let Some(d) = &f.dentry else { return Err(ENOENT) };
+    if f.dentry.is_none() {
+        return Err(ENOENT);
+    }
+    let _names = NAMES.take();
+    let d = &f.parent.child_now(&f.name)?.into_mount(); // it may be another by now
     if d.covers.lock().is_some() {
         return Err(EBUSY);
     }
@@ -473,7 +559,19 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     if old.dots || new.dots {
         return Err(EBUSY);
     }
-    let od = old.dentry.clone().ok_or(ENOENT)?;
+    if old.dentry.is_none() {
+        return Err(ENOENT);
+    }
+    let _names = NAMES.take();
+    let od = old.parent.child_now(&old.name)?.into_mount();
+    let nd = match new.parent.child_now(&new.name) {
+        Ok(d) => Some(d.into_mount()),
+        Err(ENOENT) => None,
+        Err(e) => return Err(e),
+    };
+    if od.covers.lock().is_some() || nd.as_ref().is_some_and(|d| d.covers.lock().is_some()) {
+        return Err(EBUSY);
+    }
     if old.parent.inode.stat().dev != new.parent.inode.stat().dev {
         return Err(EXDEV);
     }
@@ -482,7 +580,7 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     }
     may_change(&old.parent)?;
     may_change(&new.parent)?;
-    if let Some(nd) = &new.dentry {
+    if let Some(nd) = &nd {
         if same_inode(&nd.inode, &od.inode) {
             return Ok(());
         }
@@ -540,6 +638,20 @@ pub fn mount(at: &Arc<Dentry>, root: Arc<Dentry>) {
     *root.covers.lock() = Some(at.clone());
     *at.mounted.lock() = Some(root.clone());
     MOUNTS.lock().push(root);
+}
+/// Takes away what is mounted at `root`. Files that are open stay usable.
+pub fn unmount(root: &Arc<Dentry>) -> Res<()> {
+    let at = root.covers.lock().take().ok_or(EINVAL)?;
+    *at.mounted.lock() = None;
+    MOUNTS.lock().retain(|m| !Arc::ptr_eq(m, root));
+    // What is remembered below holds what is above it and the other way round,
+    // so it would stay in memory for ever. Files still open keep working.
+    let mut all = Vec::from([root.clone()]);
+    while let Some(d) = all.pop() {
+        let below = core::mem::take(&mut *d.children.lock());
+        all.extend(below.into_values());
+    }
+    Ok(())
 }
 pub static MOUNTS: Mutex<Vec<Arc<Dentry>>> = Mutex::new(Vec::new());
 static ROOT: Global<Option<Arc<Dentry>>> = Global::new(None);

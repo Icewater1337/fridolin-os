@@ -1,6 +1,6 @@
 //! Open files and the table of file numbers.
 use super::*;
-use crate::wait::WaitQueue;
+use crate::wait::{Turn, WaitQueue};
 use alloc::sync::Weak;
 
 pub const O_ACCMODE: u32 = 3;
@@ -15,6 +15,9 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_PATH: u32 = 0o10000000;
 pub const O_TMPFILE: u32 = 0o20000000;
+pub const O_DSYNC: u32 = 0o10000; // O_SYNC has it, too
+/// The place behind the last byte of a file, wherever that is.
+pub const END: u64 = u64::MAX;
 
 pub const POLLIN: u32 = 1;
 pub const POLLPRI: u32 = 2;
@@ -72,6 +75,7 @@ pub struct File {
     pub ops: Arc<dyn Ops>,
     pub flags: Var<u32>,
     pub pos: Var<u64>,
+    pub turn: Turn, // of threads that use the position
     pub dentry: Arc<Dentry>,
     pub listing: Mutex<Option<Vec<Entry>>>,
     pub id: u64,
@@ -87,6 +91,7 @@ impl File {
             ops,
             flags: Var::new(flags & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)),
             pos: Var::new(0),
+            turn: Turn::new(),
             dentry,
             listing: Mutex::new(None),
             id: *NEXT_ID.get(),
@@ -128,6 +133,7 @@ impl File {
     }
     pub fn read(&self, buf: &mut Buf, at: Option<u64>) -> Res {
         self.can_read()?;
+        let _turn = (at.is_none() && self.ops.seekable()).then(|| self.turn.take());
         let off = at.unwrap_or(self.pos.get());
         if at.is_some() && !self.ops.seekable() {
             return Err(ESPIPE);
@@ -149,16 +155,20 @@ impl File {
         if at.is_some() && !seekable {
             return Err(ESPIPE);
         }
+        let _turn = (at.is_none() && seekable).then(|| self.turn.take());
         let mut off = at.unwrap_or(self.pos.get());
-        if seekable && self.flags.get() & O_APPEND != 0 {
-            off = self.dentry.inode.stat().size;
+        if seekable && self.flags.get() & O_APPEND != 0 && self.ops.size().is_none() {
+            off = END;
         }
         let n = self.ops.write(self, buf, off)?;
         if seekable {
             if at.is_none() {
-                self.pos.set(off + n as u64);
+                self.pos.set(if off == END { self.dentry.inode.stat().size } else { off + n as u64 });
             }
             if n > 0 {
+                if self.flags.get() & O_DSYNC != 0 {
+                    self.ops.sync(self)?;
+                }
                 notify::file_event(self, notify::MODIFY);
             }
         }
@@ -212,6 +222,9 @@ impl Ops for Regular {
     }
     fn seekable(&self) -> bool {
         true
+    }
+    fn sync(&self, f: &File) -> Res<()> {
+        f.dentry.inode.sync()
     }
     fn map(&self, f: &File) -> Res<Option<Arc<Dentry>>> {
         if self.dir {

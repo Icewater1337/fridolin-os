@@ -128,6 +128,7 @@ pub struct Thread {
     pub restarted: Var<bool>,
     pub last_call: Var<usize>,
     pub last_args: Var<[usize; 6]>,
+    pub absent: Var<Option<(usize, u8)>>, // the address a copy could not wait for
     pub death_signal: Var<i32>,
     pub no_new_privs: Var<bool>,
     job: Mutex<Option<Job>>, // of a thread that never becomes a program
@@ -379,6 +380,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         restarted: Var::new(false),
         last_call: Var::new(0),
         last_args: Var::new([0; 6]),
+        absent: Var::new(None),
         death_signal: Var::new(0),
         no_new_privs: Var::new(like.is_some_and(|t| t.no_new_privs.get())),
         job: Mutex::new(None),
@@ -396,6 +398,13 @@ pub fn idle_thread(p: &Arc<Process>, cpu: usize) -> Arc<Thread> {
     t.cpu.set(Some(cpu));
     t.last.set(cpu);
     Arc::new(t)
+}
+/// There is no memory for a page the current program needs. It ends on its way
+/// out of the kernel.
+pub fn out_of_memory() {
+    let p = &sched::current().proc;
+    println!("out of memory: ending process {}", p.pid);
+    exit_group(p, signal::SIGKILL);
 }
 /// Starts a thread of the kernel's own.
 pub fn kernel_thread(name: &str, job: impl FnOnce() + Send + 'static) {
@@ -583,11 +592,20 @@ pub fn wait_uninterrupted(q: &WaitQueue, ready: impl Fn() -> bool) {
 }
 fn write_child(t: &Thread, addr: usize, v: i32) {
     let Some(s) = t.space() else { return };
-    let mut i = s.inner.lock();
-    let ok = i.pt.find(addr).is_some_and(|e| arch::pte::present(*e) && arch::pte::writable(*e));
-    if addr % 4 == 0 && addr < arch::USER_TOP && (ok || i.fault(addr, crate::mm::space::W).is_ok()) {
-        let pa = arch::pte::addr(*i.pt.find(addr).unwrap()) + addr % 4096;
-        unsafe { *(arch::phys_to_virt(pa) as *mut i32) = v };
+    if addr % 4 != 0 || addr >= arch::USER_TOP {
+        return;
+    }
+    loop {
+        let i = s.inner.lock();
+        if let Some(e) = i.pt.find(addr).filter(|e| arch::pte::present(**e) && arch::pte::writable(**e)) {
+            let pa = arch::pte::addr(*e) + addr % 4096;
+            unsafe { *(arch::phys_to_virt(pa) as *mut i32) = v };
+            return;
+        }
+        drop(i);
+        if s.fault(addr, crate::mm::space::W).is_err() {
+            return;
+        }
     }
 }
 

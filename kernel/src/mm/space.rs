@@ -5,8 +5,8 @@ use super::pagetable::PageTable;
 use super::{page_down, page_up, PAGE};
 use crate::arch::{self, pte, USER_TOP};
 use crate::errno::*;
-use crate::fs::Dentry;
-use crate::sync::{Global, Mutex};
+use crate::fs::{Dentry, Inode};
+use crate::sync::{Global, Mutex, HELD};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -46,6 +46,10 @@ impl Area {
     fn page_index(&self, start: usize, va: usize) -> u64 {
         (self.back.as_ref().map_or(0, |b| b.off) + (va - start) as u64) / PAGE as u64
     }
+    /// Is this a file whose file system wants to know who writes to it?
+    fn watched(&self) -> bool {
+        self.shared && self.back.as_ref().is_some_and(|b| b.dentry.inode.watched())
+    }
     fn joins(&self, start: usize, next: &Area) -> bool {
         self.prot == next.prot
             && self.shared == next.shared
@@ -69,6 +73,9 @@ pub struct Layout {
     pub data: (usize, usize),
 }
 pub struct Inner {
+    id: u64,
+    /// After `Fault::Absent`: what has to be brought in.
+    missing: Option<(Arc<dyn Inode>, u64, bool)>,
     pub pt: PageTable,
     pub areas: BTreeMap<usize, Area>,
     pub brk_start: usize,
@@ -91,6 +98,8 @@ pub enum Fault {
     Denied,
     PastEnd,
     NoMemory,
+    /// It has to come from a disk first, and nobody can wait here.
+    Absent,
 }
 
 static ALL: Mutex<BTreeMap<u64, Weak<Space>>> = Mutex::new(BTreeMap::new());
@@ -203,8 +212,44 @@ impl Inner {
         self.rss += 1;
         self.peak = self.peak.max(self.rss);
     }
+    /// A page of a file, if it is in memory.
+    fn page_of(&mut self, inode: &Arc<dyn Inode>, idx: u64, write: bool) -> Result<Frame, Fault> {
+        inode.page(idx, write).map_err(|e| match e {
+            ENOMEM => Fault::NoMemory,
+            EAGAIN => {
+                self.missing = Some((inode.clone(), idx, write));
+                Fault::Absent
+            }
+            _ => Fault::PastEnd,
+        })
+    }
+    /// The first write to a page of a watched file since it was last saved.
+    fn write_watched(&mut self, start: usize, va: usize) -> Result<(), Fault> {
+        let area = &self.areas[&start];
+        let (prot, idx) = (area.prot, area.page_index(start, va));
+        let inode = area.back.as_ref().unwrap().dentry.inode.clone();
+        let root = self.pt.root;
+        let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
+        if pte::present(*e) && pte::writable(*e) {
+            arch::tlb_more(root, va);
+            return Ok(());
+        }
+        let page = self.page_of(&inode, idx, true)?;
+        inode.written(self.id, va, idx);
+        if pte::present(*e) {
+            let old = pte::addr(*e);
+            *e = 0;
+            arch::tlb_flush(root, va, va + PAGE);
+            drop(unsafe { Frame::from_raw(old) });
+        } else {
+            self.count();
+        }
+        *e = pte::user(page.into_raw(), prot, true);
+        arch::tlb_added();
+        Ok(())
+    }
     /// Serves one page. `want` is what the program tried to do there.
-    pub fn fault(&mut self, va: usize, want: u8) -> Result<(), Fault> {
+    fn fault(&mut self, va: usize, want: u8) -> Result<(), Fault> {
         let va = page_down(va);
         let Some((start, area)) = self.area_at(va) else { return Err(Fault::NotMapped) };
         if area.prot & want == 0 && !(want == R && area.prot != 0) {
@@ -212,6 +257,11 @@ impl Inner {
         }
         let (prot, shared, end) = (area.prot, area.shared, area.end);
         let write = want == W;
+        let watched = area.watched();
+        if write && watched {
+            return self.write_watched(start, va);
+        }
+        let area = &self.areas[&start];
         let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
         if pte::present(*e) {
             let pa = pte::addr(*e);
@@ -254,7 +304,7 @@ impl Inner {
         };
         let inode = back.dentry.inode.clone();
         let idx = area.page_index(start, va);
-        let page = inode.page(idx, shared && prot & W != 0).map_err(|e| if e == ENOMEM { Fault::NoMemory } else { Fault::PastEnd })?;
+        let page = self.page_of(&inode, idx, false)?;
         if write && !shared {
             let f = Frame::copy_of(page.pa()).ok_or(Fault::NoMemory)?;
             *e = pte::user(f.into_raw(), prot, true);
@@ -265,7 +315,7 @@ impl Inner {
         if prot & X != 0 {
             arch::sync_code(page.pa());
         }
-        *e = pte::user(page.into_raw(), prot, shared && prot & W != 0);
+        *e = pte::user(page.into_raw(), prot, shared && prot & W != 0 && !watched);
         self.count();
         // Neighbours of a file page usually follow: map those that are there.
         if !shared {
@@ -314,6 +364,8 @@ impl Space {
             id,
             root: pt.root,
             inner: Mutex::new(Inner {
+                id,
+                missing: None,
                 pt,
                 areas: BTreeMap::new(),
                 brk_start: 0,
@@ -414,11 +466,11 @@ impl Space {
                 return Err(EACCES);
             }
             a.prot = prot;
-            let shared = a.shared;
+            let (shared, watched) = (a.shared, a.watched());
             let zero = *ZERO.get();
             i.pt.each(s, e, |_, p| {
                 let pa = pte::addr(*p);
-                let w = prot & W != 0 && (shared || (pa != zero && refs(pa) == 1));
+                let w = prot & W != 0 && ((shared && (!watched || pte::writable(*p))) || (!shared && pa != zero && refs(pa) == 1));
                 if prot & X != 0 {
                     arch::sync_code(pa);
                 }
@@ -440,15 +492,30 @@ impl Space {
             Ok(())
         })
     }
+    /// Serves a fault, and waits for the disk if it has to and can.
+    pub fn fault(&self, va: usize, want: u8) -> Result<(), Fault> {
+        let mut tries = 0;
+        loop {
+            let r = self.inner.lock().fault(va, want);
+            let may_wait = *HELD.get() == 0;
+            match r {
+                Err(Fault::Absent) if may_wait => {
+                    let Some((inode, idx, write)) = self.inner.lock().missing.take() else { continue };
+                    inode.bring(idx, write).map_err(|e| if e == ENOMEM { Fault::NoMemory } else { Fault::PastEnd })?;
+                }
+                Err(Fault::NoMemory) if may_wait && tries < 3 && crate::fs::make_room() => tries += 1,
+                r => return r,
+            }
+        }
+    }
     /// Touches every page of the range.
     pub fn populate(&self, addr: usize, len: usize, want: u8) -> Res {
         let mut va = page_down(addr);
         let end = addr.checked_add(len).ok_or(EINVAL)?;
-        let mut i = self.inner.lock();
         while va < end {
-            let done = i.pt.find(va).is_some_and(|e| pte::present(*e) && (want != W || pte::writable(*e)));
+            let done = self.inner.lock().pt.find(va).is_some_and(|e| pte::present(*e) && (want != W || pte::writable(*e)));
             if !done {
-                i.fault(va, want).map_err(|f| match f {
+                self.fault(va, want).map_err(|f| match f {
                     Fault::NotMapped | Fault::NoMemory => ENOMEM,
                     _ => EFAULT,
                 })?;
@@ -503,8 +570,10 @@ impl Space {
         let mut a = i.areas.get(&old).unwrap().clone();
         let keep = old_len.min(new_len);
         let mut moved = Vec::new();
+        // At its new place a page counts as not written yet.
+        let watched = a.watched();
         i.pt.each(old, old + keep, |va, e| {
-            moved.push((va - old + new, *e));
+            moved.push((va - old + new, if watched { pte::user(pte::addr(*e), a.prot, false) } else { *e }));
             *e = 0;
         });
         arch::tlb_flush(i.pt.root, old, old + keep);
@@ -558,6 +627,7 @@ impl Space {
                 }
                 let mut failed = false;
                 let mut rss = 0;
+                let watched = a.watched();
                 i.pt.each(*s, a.end, |va, e| {
                     let pa = pte::addr(*e);
                     if !a.shared && pte::writable(*e) {
@@ -565,7 +635,7 @@ impl Space {
                     }
                     match n.pt.entry(va) {
                         Some(t) => {
-                            *t = *e;
+                            *t = if watched { pte::user(pa, a.prot, false) } else { *e };
                             Frame::share(pa).into_raw();
                             if pa != zero {
                                 rss += 1;
@@ -587,13 +657,16 @@ impl Space {
     /// Reads another program's memory, for /proc.
     pub fn peek(&self, mut va: usize, buf: &mut [u8]) -> usize {
         let mut done = 0;
-        let mut i = self.inner.lock();
         while done < buf.len() && va < USER_TOP {
-            let ok = i.pt.find(va).is_some_and(|e| pte::present(*e));
-            if !ok && i.fault(va, R).is_err() {
-                break;
-            }
-            let pa = pte::addr(*i.pt.find(va).unwrap()) + va % PAGE;
+            let i = self.inner.lock();
+            let Some(e) = i.pt.find(va).filter(|e| pte::present(**e)) else {
+                drop(i);
+                if self.fault(va, R).is_err() {
+                    break;
+                }
+                continue;
+            };
+            let pa = pte::addr(*e) + va % PAGE;
             let n = (PAGE - va % PAGE).min(buf.len() - done);
             unsafe { core::ptr::copy_nonoverlapping(arch::phys_to_virt(pa) as *const u8, buf[done..].as_mut_ptr(), n) };
             done += n;
@@ -612,6 +685,57 @@ impl Drop for Space {
         }
         drop(i);
         drop(areas);
+    }
+}
+/// Serves a fault of the running program. Where a lock is held it cannot wait:
+/// then it notes what is missing, for `wait::retry`.
+pub fn serve(va: usize, want: u8) -> Result<(), Fault> {
+    let Some(s) = crate::sched::current().space() else { return Err(Fault::NotMapped) };
+    let r = s.fault(va, want);
+    if r == Err(Fault::Absent) {
+        crate::sched::current().absent.set(Some((va, want)));
+    }
+    r
+}
+/// Before a page of a watched file is saved: from now on the next write to it
+/// is noticed again.
+pub fn stop_writes(space: u64, va: usize, pa: usize) {
+    let Some(s) = ALL.lock().get(&space).and_then(|w| w.upgrade()) else { return };
+    let i = s.inner.lock();
+    let Some(e) = i.pt.find(va) else { return };
+    if !pte::present(*e) || !pte::writable(*e) || pte::addr(*e) != pa {
+        return;
+    }
+    let Some((_, a)) = i.area_at(va) else { return };
+    *e = pte::user(pa, a.prot, false);
+    arch::tlb_flush(i.pt.root, va, va + PAGE);
+}
+/// Takes pages of a file (their place in it, their address in memory) out of
+/// every address space. Who still needs one gets it back with a page fault.
+pub fn let_go(inode: &dyn crate::fs::Inode, pages: &[(u64, usize)]) {
+    let all: Vec<Arc<Space>> = ALL.lock().values().filter_map(|w| w.upgrade()).collect();
+    for s in all {
+        let mut i = s.inner.lock();
+        let i = &mut *i;
+        let mut gone: Vec<Frame> = Vec::new();
+        let (mut lo, mut hi) = (usize::MAX, 0);
+        for (start, a) in i.areas.iter().filter(|(_, a)| a.back.as_ref().is_some_and(|b| core::ptr::addr_eq(Arc::as_ptr(&b.dentry.inode), inode))) {
+            let first = a.page_index(*start, *start);
+            for (idx, pa) in pages {
+                let Some(va) = idx.checked_sub(first).map(|n| *start + n as usize * PAGE).filter(|va| *va < a.end) else { continue };
+                let Some(e) = i.pt.find(va) else { continue };
+                // A program's own copy has another address.
+                if pte::present(*e) && !pte::writable(*e) && pte::addr(*e) == *pa {
+                    *e = 0;
+                    gone.push(unsafe { Frame::from_raw(*pa) });
+                    (lo, hi) = (lo.min(va), hi.max(va + PAGE));
+                }
+            }
+        }
+        if !gone.is_empty() {
+            arch::tlb_flush(i.pt.root, lo, hi);
+            i.rss -= gone.len();
+        }
     }
 }
 /// A file became shorter: pages past its new end leave every address space.

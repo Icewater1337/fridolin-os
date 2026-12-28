@@ -88,6 +88,13 @@ pub fn handle(f: &mut TrapFrame) {
             Err(ENOSYS)
         }
     };
+    let r = match r {
+        Err(EABSENT) => {
+            println!("{:?}: a copy with a lock held was not repeated", nr);
+            Err(EFAULT)
+        }
+        r => r,
+    };
     if trace > 0 {
         match r {
             Err(e) if trace > 1 || !matches!(e, ENOENT | EAGAIN | ERESTART | ETIMEDOUT) => {
@@ -197,7 +204,10 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             let f = file(a[0])?;
             f.ops.sync(&f).map(|_| 0)
         }
-        sync => Ok(0),
+        sync => {
+            let _ = crate::fs::store::sync_all();
+            Ok(0)
+        }
         fadvise64 | readahead => file(a[0]).map(|_| 0),
         getxattr => files::getxattr(a[0], a[1], true),
         lgetxattr => files::getxattr(a[0], a[1], false),
@@ -277,7 +287,11 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[0] % crate::mm::PAGE != 0 || a[2] & !7 != 0 || a[2] & 5 == 5 {
                 return Err(EINVAL);
             }
-            memory::mapped(a[0], a[1]).map(|_| 0)
+            if a[2] & 4 != 0 {
+                memory::msync(a[0], a[1])
+            } else {
+                memory::mapped(a[0], a[1]).map(|_| 0)
+            }
         }
         mincore => memory::mincore(a[0], a[1], a[2]),
         mlock | munlock | mlockall | munlockall | mlock2 => Ok(0),

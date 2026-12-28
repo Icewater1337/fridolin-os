@@ -22,6 +22,7 @@ pub fn populate() {
         ("tty", 5, 0),
         ("console", 5, 1),
         ("ptmx", 5, 2),
+        ("store", 10, 200),
     ] {
         fs::make_node(&format!("/dev/{}", name), New::Node(fs::S_IFCHR, major << 8 | minor), 0o666);
     }
@@ -53,6 +54,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         (5, 0) => return tty::open_own(flags),
         (5, 1) => return tty::open_console(flags),
         (5, 2) => return tty::open_ptmx(),
+        (10, 200) => Arc::new(fs::store::control::Control),
         _ => return Err(ENXIO),
     })
 }

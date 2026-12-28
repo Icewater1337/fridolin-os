@@ -51,10 +51,10 @@ impl Group {
         Arc::new(Group { left: Var::new(0), bad: Var::new(false), queue: WaitQueue::new() })
     }
     pub fn send(self: &Arc<Self>, d: &dyn Disk, op: Op, block: u64, pages: Vec<Frame>) {
-        self.left.set(self.left.get() + 1);
+        self.left.set(self.left.get() + pages.len().max(1));
         d.send(Request { op, block, pages, done: self.clone() });
     }
-    /// Until no more than `n` are under way.
+    /// Until no more than `n` pages are under way.
     pub fn wait(&self, n: usize) -> Res<()> {
         wait::surely(&self.queue, || self.left.get() <= n);
         if self.bad.get() {
@@ -65,8 +65,8 @@ impl Group {
     }
 }
 impl Done for Group {
-    fn done(&self, _: &Request, ok: bool) {
-        self.left.set(self.left.get() - 1);
+    fn done(&self, r: &Request, ok: bool) {
+        self.left.set(self.left.get() - r.pages.len().max(1));
         if !ok {
             self.bad.set(true);
         }
@@ -255,6 +255,9 @@ impl Ops for Raw {
         self.each(off, buf, false)
     }
     fn write(&self, _: &File, buf: &mut Buf, off: u64) -> Res {
+        if crate::fs::store::control::uses(&self.0) {
+            return Err(EBUSY);
+        }
         self.each(off, buf, true)
     }
     fn seekable(&self) -> bool {

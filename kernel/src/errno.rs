@@ -18,4 +18,8 @@ errnos! {
     // delivers signals turns these into a restart or into EINTR.
     ERESTART = 512,      // restart if the handler asks for it, else EINTR
     ERESTARTNOHAND = 514, // restart only if no handler ran, else EINTR
+    // Only inside the kernel: a copy from or to a program met memory that has
+    // to come from a disk first, and could not wait because of a lock. See
+    // `wait::retry`.
+    EABSENT = 600,
 }

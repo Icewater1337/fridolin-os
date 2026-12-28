@@ -168,7 +168,7 @@ approach works.
 | Where it runs | The GMKtec EVO-X1 Pro and virtual machines, from one image per processor type | Nothing else is supported at first. Virtual machines are a product target, not only a test tool |
 | Walls for brains | Cells: enforced by the kernel | Cheap, start in milliseconds, replace bubblewrap |
 | Walls for FrIDE buckets | Virtual machines running our own kernel | Buckets build and run unknown code. A young kernel will have bugs, and a crash in a bucket must not take WhatsApp down |
-| File system | Our own: never overwrites live data, checksums, snapshots, one volume per cell and bucket | Snapshots make updates, bucket copies and backups cheap |
+| File system | Our own: never overwrites live data, checksums, snapshots, one volume per cell and bucket ([how it works](DISK.md)) | Snapshots make updates, bucket copies and backups cheap |
 | Outside code in the kernel | None. Existing parts only above it: cryptography, Tailscale (already inside fridolin), programs from Debian | "From scratch" where it matters, no self-made cryptography |
 
 **Where "from scratch" ends.** Claude Code needs a normal set of programs

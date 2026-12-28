@@ -1,27 +1,39 @@
 # The checks, cheapest first: name, seconds allowed under emulation, command.
 # Each runs in a virtual machine of its own; exit status 0 is a pass.
 # "cpus=N" gives the machine that many processors, whatever is usual.
-# "disk" gives it an empty disk.
+# "disk" gives it an empty disk, "cutdisk" one whose power can be cut.
+# "kernel:X" starts the kernel with option X; "mem=X" is for its memory.
 # "host:" marks one that starts the system itself, from outside.
-# @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take.
+# @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take;
+# @CUTS@ and @CUTTIME@ the same for power cuts.
 boot            40   true
 shell           90   /tests/shell.sh
 calls          120   python3 /tests/calls.py
 many           150   cpus=4 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py
 disk            60   disk python3 /tests/disk.py
+store           90   disk python3 /tests/store.py 30
+cuts           @CUTTIME@ cutdisk python3 /tests/cuts.py @CUTS@
+volumes        150   cutdisk python3 /tests/volumes.py 30
+damage         150   cutdisk python3 /tests/damage.py 60
+big            200   disk mem=1G /tests/big.sh
+damage-in      150   cutdisk kernel:sums=off python3 /tests/damage.py 150
 typing          90   python3 /tests/typing.py
 console        240   host: python3 tests/console.py @ARCH@
 git            100   /tests/git.sh
 node            90   node /tests/node.js
 memory         120   /tests/memory.sh
+store-git      150   disk /tests/on-disk.sh /tests/git.sh
+store-node     120   disk /tests/on-disk.sh node /tests/node.js
 fuzz           120   python3 /tests/fuzz.py 45
 fuzz-many      120   cpus=4 python3 /tests/fuzz.py 45
 claude         @TIME@ /tests/claude-run/scripted.sh @RUNS@
 claude-terminal 120  SLOW=3 /tests/claude-run/interactive.sh
+store-claude   200   disk /tests/on-disk.sh /tests/claude-run/scripted.sh 3
 claude-mcp      90   /tests/claude-run/mcp.sh
 claude-three   150   /tests/claude-run/three.sh
 py-system      240   /tests/python.sh test_os test_posix test_select test_epoll test_poll test_mmap test_fcntl test_openpty test_pty test_ioctl test_tempfile test_shutil test_glob
+store-python   240   disk /tests/on-disk.sh /tests/python.sh test_os test_posix test_mmap test_fcntl test_tempfile test_shutil test_glob test_file test_fileio test_largefile test_pathlib test_zipfile test_dbm test_mailbox
 py-signal      240   /tests/python.sh test_signal test_threadsignals
 py-subprocess  240   /tests/python.sh test_subprocess
 py-server      240   /tests/python.sh test_selectors test_socketserver test_smtplib test_ftplib test_httpservers test_urllib2_localnet

@@ -17,7 +17,7 @@ pub fn read(addr: usize, buf: &mut [u8]) -> Res<()> {
     if arch::copy_user(buf.as_mut_ptr() as usize, addr, buf.len()) == 0 {
         Ok(())
     } else {
-        Err(EFAULT)
+        Err(failed())
     }
 }
 pub fn write(addr: usize, buf: &[u8]) -> Res<()> {
@@ -25,8 +25,26 @@ pub fn write(addr: usize, buf: &[u8]) -> Res<()> {
     if arch::copy_user(addr, buf.as_ptr() as usize, buf.len()) == 0 {
         Ok(())
     } else {
-        Err(EFAULT)
+        Err(failed())
     }
+}
+/// Why a copy ended early.
+fn failed() -> Errno {
+    if crate::sched::current().absent.get().is_some() {
+        EABSENT
+    } else {
+        EFAULT
+    }
+}
+/// After EABSENT and with no lock held: gets the memory, for a second try.
+pub fn bring() -> Res<()> {
+    let (va, want) = crate::sched::current().absent.replace(None).ok_or(EFAULT)?;
+    super::space::serve(va, want).map_err(|e| {
+        if matches!(e, super::space::Fault::NoMemory) {
+            crate::proc::out_of_memory();
+        }
+        EFAULT
+    })
 }
 /// Plain data that may cross the border in both directions.
 pub trait Plain: Copy {}
@@ -47,7 +65,7 @@ pub fn zero(addr: usize, len: usize) -> Res<()> {
     if arch::zero_user(addr, len) == 0 {
         Ok(())
     } else {
-        Err(EFAULT)
+        Err(failed())
     }
 }
 /// A zero-terminated string.
@@ -76,6 +94,7 @@ pub fn path(addr: usize) -> Res<Vec<u8>> {
 
 /// The memory a read fills or a write takes from: a program's, possibly in
 /// several pieces, or the kernel's own.
+#[derive(Clone)]
 pub struct Buf {
     kernel: bool,
     at: usize,
@@ -129,15 +148,31 @@ impl Buf {
         self.total -= n;
         self.next();
     }
+    /// A copy ended early: some of it counts, unless it will be tried again.
+    fn broke(&mut self, start: Option<Buf>, done: usize) -> Res<usize> {
+        let e = failed();
+        if e == EABSENT {
+            if let Some(s) = start {
+                *self = s;
+            }
+            return Err(e);
+        }
+        if done > 0 {
+            Ok(done)
+        } else {
+            Err(e)
+        }
+    }
     /// Kernel to buffer. Returns how much fitted.
     pub fn put(&mut self, mut data: &[u8]) -> Res<usize> {
+        let start = (!self.more.is_empty()).then(|| self.clone());
         let mut done = 0;
         while !data.is_empty() && self.left > 0 {
             let n = data.len().min(self.left);
             if self.kernel {
                 unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.at as *mut u8, n) };
             } else if arch::copy_user(self.at, data.as_ptr() as usize, n) != 0 {
-                return if done > 0 { Ok(done) } else { Err(EFAULT) };
+                return self.broke(start, done);
             }
             self.step(n);
             done += n;
@@ -147,13 +182,14 @@ impl Buf {
     }
     /// Buffer to kernel. Returns how much there was.
     pub fn take(&mut self, mut out: &mut [u8]) -> Res<usize> {
+        let start = (!self.more.is_empty()).then(|| self.clone());
         let mut done = 0;
         while !out.is_empty() && self.left > 0 {
             let n = out.len().min(self.left);
             if self.kernel {
                 unsafe { core::ptr::copy_nonoverlapping(self.at as *const u8, out.as_mut_ptr(), n) };
             } else if arch::copy_user(out.as_mut_ptr() as usize, self.at, n) != 0 {
-                return if done > 0 { Ok(done) } else { Err(EFAULT) };
+                return self.broke(start, done);
             }
             self.step(n);
             done += n;

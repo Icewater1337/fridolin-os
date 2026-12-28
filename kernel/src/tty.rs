@@ -649,18 +649,12 @@ impl Ops for Slave {
                 (c.cc[VMIN] as usize, (c.cc[VTIME] > 0).then_some(c.cc[VTIME] as u64 * 100_000_000))
             }
         };
-        let mut op = || {
+        let op = || {
             let mut g = t.s.lock();
             let s = &mut *g;
             if s.t.lflag & ICANON != 0 {
                 if let Some(n) = s.marks.front().copied() {
-                    let k = if n <= buf.left() {
-                        let mut tmp = vec![0u8; n];
-                        s.ready.drain(&mut Buf::kernel(tmp.as_mut_ptr(), n), false)?;
-                        buf.put(&tmp)?
-                    } else {
-                        s.ready.drain(buf, false)?
-                    };
+                    let k = s.ready.drain_some(buf, n, false)?;
                     if k == n {
                         s.marks.pop_front();
                     } else {
@@ -678,18 +672,10 @@ impl Ops for Slave {
             }
             Err(EAGAIN)
         };
-        if f.nonblock() {
-            return op();
-        }
         let deadline = limit.filter(|_| min == 0).map(time::deadline);
-        let r = wait::until(|a| a(&t.can_read), deadline, || match op() {
-            Err(EAGAIN) => None,
-            r => Some(r),
-        });
-        match r {
-            Err(ETIMEDOUT) => Ok(0),
-            Err(e) => Err(e),
-            Ok(r) => r,
+        match wait::retry_for(f.nonblock(), deadline, |a| a(&t.can_read), op) {
+            Err(EAGAIN) if !f.nonblock() => Ok(0), // the time is over
+            r => r,
         }
     }
     fn write(&self, f: &File, buf: &mut Buf, _: u64) -> Res {
@@ -752,14 +738,14 @@ impl Ops for Slave {
 impl Ops for Master {
     fn read(&self, f: &File, buf: &mut Buf, _: u64) -> Res {
         let t = &self.0;
+        let mut mark = 0; // in packet mode a zero goes first
         let n = wait::retry(f.nonblock(), |a| a(&t.master), || {
             let mut s = t.s.lock();
             if s.out.len() > 0 {
-                if s.packet {
-                    buf.put(&[0])?;
-                    return Ok(1 + s.out.drain(buf, false)?);
+                if s.packet && mark == 0 {
+                    mark = buf.put(&[0])?;
                 }
-                return s.out.drain(buf, false);
+                return Ok(mark + s.out.drain(buf, false)?);
             }
             if s.used && s.slaves == 0 {
                 return Err(EIO);

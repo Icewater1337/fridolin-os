@@ -48,9 +48,7 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
         if !d.is_dir() {
             return Err(ENOTDIR);
         }
-        let f = Ram::nameless_on(d.inode.stat().dev, 0);
-        let i: Arc<dyn fs::Inode> = f;
-        i.set_attr(Attr { mode: Some(mode & 0o7777 & !place.umask), uid: Some(cred.fsuid), gid: Some(cred.fsgid), ..Default::default() })?;
+        let i = d.inode.nameless(mode & 0o7777 & !place.umask, cred.fsuid, cred.fsgid)?;
         let l = fs::label(i, format!("/tmp/#{} (deleted)", fs::new_ino()));
         return new_fd(File::open(&l, flags & !(O_TMPFILE | O_DIRECTORY))?, flags);
     }
@@ -70,7 +68,12 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
             if f.slash {
                 return Err(EISDIR);
             }
-            (fs::create(&f, New::File, mode & 0o7777 & !place.umask)?, true)
+            match fs::create(&f, New::File, mode & 0o7777 & !place.umask) {
+                Ok(d) => (d, true),
+                // Another program was faster.
+                Err(EEXIST) if !excl => (find(dir, &path, flags & O_NOFOLLOW == 0)?.get()?, false),
+                Err(e) => return Err(e),
+            }
         }
     };
     let st = d.inode.stat();
@@ -351,7 +354,7 @@ pub fn statfs(path: Option<usize>, fd: usize, out: usize) -> Res {
         Some(p) => path_only(p)?,
         None => file(fd)?.dentry.clone(),
     };
-    let (total, free) = (crate::mm::frame::total_pages() as u64, crate::mm::frame::free_pages() as u64);
+    let (total, free) = d.inode.blocks().unwrap_or((crate::mm::frame::total_pages() as u64, crate::mm::frame::free_pages() as u64));
     let v: [u64; 15] = [d.inode.fs_type() as u64, 4096, total, free, free, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
     user::put(out, v)?;
     Ok(0)
@@ -376,8 +379,11 @@ pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
     if !f.dentry.is_dir() {
         return Err(ENOTDIR);
     }
-    let mut l = f.listing.lock();
-    if l.is_none() {
+    let _turn = f.turn.take();
+    let known = f.listing.lock().take();
+    let list = if let Some(l) = known {
+        l
+    } else {
         let me = f.dentry.inode.stat().ino;
         let up = f.dentry.up().inode.stat().ino;
         let mut v = vec![
@@ -385,10 +391,8 @@ pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
             fs::Entry { name: b"..".to_vec(), ino: up, mode: S_IFDIR },
         ];
         v.extend(f.dentry.inode.list()?);
-        *l = Some(v);
-    }
-    let list = l.take().unwrap();
-    drop(l);
+        v
+    };
     let mut b: Vec<u8> = Vec::new();
     let mut at = f.pos.get() as usize;
     while let Some(e) = list.get(at) {

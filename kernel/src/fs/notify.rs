@@ -187,7 +187,8 @@ impl Ops for Front {
             if s.events.is_empty() {
                 return Err(EAGAIN);
             }
-            while let Some(e) = s.events.front() {
+            let mut n = 0;
+            for e in s.events.iter() {
                 let pad = padded(&e.name);
                 if out.len() + 16 + pad > buf.left() {
                     break;
@@ -198,12 +199,14 @@ impl Ops for Front {
                 out.extend_from_slice(&(pad as u32).to_le_bytes());
                 out.extend_from_slice(&e.name);
                 out.resize(out.len() + pad - e.name.len(), 0);
-                s.events.pop_front();
+                n += 1;
             }
             if out.is_empty() {
                 return Err(EINVAL);
             }
-            buf.put(&out)
+            let k = buf.put(&out)?;
+            s.events.drain(..n);
+            Ok(k)
         })
     }
     fn poll(&self, _: &File) -> u32 {

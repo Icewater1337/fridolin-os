@@ -445,6 +445,7 @@ fn mounts(info: bool) -> String {
             0x9fa0 if i > 0 && m.path(&root) == b"/sys" => "sysfs",
             0x9fa0 => "proc",
             0x1cd1 => "devpts",
+            store::TYPE => "fos",
             _ => "tmpfs",
         };
         let path = String::from_utf8_lossy(&m.path(&root)).into_owned();

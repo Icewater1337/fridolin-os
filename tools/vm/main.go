@@ -29,10 +29,14 @@ func main() {
 	cpus := flag.Int("cpus", 2, "processors of the machine")
 	var disks list
 	flag.Var(&disks, "disk", "file to use as a disk, made with 4 GB if missing; may be given several times")
+	cutMB := flag.Int("cutdisk", 0, "megabytes of a disk whose power can be cut (see cut.go); 0 for none")
+	lies := flag.Int("lies", 0, "every how manieth time that disk says that things are safe when they are not; 0 for never")
+	delay := flag.Int("cutdelay", 500, "microseconds each request to that disk may take")
 	mem := flag.String("mem", "3G", "memory of the machine")
 	out := flag.String("out", "out", "folder with the kernel and the program image")
 	more := flag.String("append", "", "more options for the kernel")
 	slow := flag.Bool("emulate", false, "do not use the processor's own support for virtual machines")
+	monitor := flag.String("monitor", "none", "where QEMU takes commands, such as unix:FILE,server,nowait")
 	raw := flag.Bool("raw", false, "show the firmware's messages too")
 	flag.Parse()
 
@@ -55,8 +59,16 @@ func main() {
 		}
 	}
 	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *out + "/root-" + *arch + ".img",
-		"-append", line, "-no-reboot", "-display", "none", "-monitor", "none", "-nic", "none"}
+		"-append", line, "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none"}
 	args = append(args, "-device", "virtio-rng-pci")
+	end := func() error { return nil }
+	if *cutMB > 0 {
+		l, f, err := startCutDisk(*cutMB, *lies, time.Duration(*delay)*time.Microsecond)
+		if err != nil {
+			fail(err)
+		}
+		disks, end = append(disks, l...), f
+	}
 	for i, d := range disks {
 		if !strings.HasPrefix(d, "nbd") {
 			if _, err := os.Stat(d); errors.Is(err, os.ErrNotExist) {
@@ -131,6 +143,7 @@ func main() {
 	var tail last
 	io.Copy(io.MultiWriter(os.Stdout, &tail), r)
 	err = c.Wait()
+	end()
 	if expired {
 		fmt.Printf("\nvm: stopped after %d seconds\n", *limit)
 		os.Exit(124)

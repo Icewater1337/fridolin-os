@@ -377,6 +377,11 @@ fn exception(f: &mut TrapFrame, sig: i32, code: i32, addr: usize) {
 fn page_fault(f: &mut TrapFrame) {
     let va: usize;
     unsafe { asm!("mov {}, cr2", out(reg) va) };
+    if SMAP.get() {
+        // It may have come from a copy; whoever runs next must not inherit
+        // the permission. The way back restores it.
+        unsafe { asm!("clac", options(nostack)) };
+    }
     let want = if f.err & 2 != 0 {
         space::W
     } else if f.err & 16 != 0 {
@@ -387,31 +392,26 @@ fn page_fault(f: &mut TrapFrame) {
     let user = f.cs & 3 != 0;
     let copy = (&raw const __ucopy_start as usize..&raw const __ucopy_end as usize).contains(&f.rip);
     let r = if va < USER_TOP && (user || copy) {
-        match sched::current().space() {
-            Some(s) => {
-                let r = s.inner.lock().fault(va, want);
-                r
-            }
-            None => Err(space::Fault::NotMapped),
-        }
+        space::serve(va, want)
     } else {
         Err(space::Fault::NotMapped)
     };
     let Err(e) = r else { return };
     if copy && !user {
+        if matches!(e, space::Fault::NoMemory) {
+            proc::out_of_memory();
+        }
         f.rip = x86_ucopy_fixup as *const () as usize;
         return;
     }
     let (sig, code) = match e {
         space::Fault::NotMapped => (crate::signal::SIGSEGV, 1),
         space::Fault::Denied => (crate::signal::SIGSEGV, 2),
-        space::Fault::PastEnd => (crate::signal::SIGBUS, 2),
         space::Fault::NoMemory if user => {
-            println!("out of memory: ending process {}", sched::current().proc.pid);
-            proc::exit_group(&sched::current().proc, crate::signal::SIGKILL);
+            proc::out_of_memory();
             return;
         }
-        space::Fault::NoMemory => (crate::signal::SIGBUS, 2),
+        _ => (crate::signal::SIGBUS, 2),
     };
     exception(f, sig, code, va);
 }
@@ -534,6 +534,21 @@ pub fn prepare_program(_: &space::Space) -> Res<()> {
 /// Code and data caches are one here.
 #[inline]
 pub fn sync_code(_pa: usize) {}
+
+/// The checksum CRC-32C, which the processor computes by itself.
+pub fn crc32c(start: u32, data: &[u8]) -> u32 {
+    let mut c = !start as u64;
+    let (words, rest) = data.as_chunks::<8>();
+    unsafe {
+        for w in words {
+            asm!("crc32 {}, {}", inout(reg) c, in(reg) u64::from_le_bytes(*w), options(nomem, nostack));
+        }
+        for b in rest {
+            asm!("crc32 {:e}, {}", inout(reg) c, in(reg_byte) *b, options(nomem, nostack));
+        }
+    }
+    !(c as u32)
+}
 
 #[inline]
 fn with_access<T>(f: impl FnOnce() -> T) -> T {

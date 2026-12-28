@@ -20,7 +20,9 @@ import (
 type step struct {
 	name, command string
 	seconds, cpus int
-	disk          bool
+	disk          string // none, "disk" or "cutdisk"
+	options       string // for the kernel
+	mem           string
 }
 
 func main() {
@@ -29,6 +31,7 @@ func main() {
 	jobs := flag.Int("j", 0, "machines at once, 0 for as many as fill half the processors")
 	cpus := flag.Int("cpus", 2, "processors of each machine that does not say otherwise")
 	mem := flag.String("mem", "2G", "memory of each machine")
+	cuts := flag.Int("cuts", 200, "power cuts for the disk to survive")
 	more := flag.String("append", "", "more options for the kernel")
 	flag.Parse()
 	only := flag.Args()
@@ -41,7 +44,8 @@ func main() {
 		fail(err)
 	}
 	var steps []step
-	r := strings.NewReplacer("@ARCH@", *arch, "@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs))
+	r := strings.NewReplacer("@ARCH@", *arch, "@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs),
+		"@CUTS@", strconv.Itoa(*cuts), "@CUTTIME@", strconv.Itoa(60+*cuts/4))
 	for s := bufio.NewScanner(f); s.Scan(); {
 		w := strings.Fields(r.Replace(s.Text()))
 		if len(w) < 3 || w[0][0] == '#' {
@@ -52,19 +56,23 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own, disk := *cpus, false
+			own, disk, options, size := *cpus, "", *more, *mem
 			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
 				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
 					if own, err = strconv.Atoi(c); err != nil {
 						fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 					}
-				} else if w[2] == "disk" {
-					disk = true
+				} else if o, ok := strings.CutPrefix(w[2], "kernel:"); ok {
+					options += " " + o
+				} else if m, ok := strings.CutPrefix(w[2], "mem="); ok {
+					size = m
+				} else if w[2] == "disk" || w[2] == "cutdisk" {
+					disk = w[2]
 				} else {
 					break
 				}
 			}
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk})
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size})
 		}
 	}
 	if len(steps) == 0 {
@@ -92,8 +100,10 @@ func main() {
 				fail(err)
 			}
 			defer log.Close()
-			args := []string{"-arch", *arch, "-mem", *mem, "-cpus", strconv.Itoa(s.cpus), "-append", *more, "-time", strconv.Itoa(s.seconds), "-job", s.command}
-			if s.disk {
+			args := []string{"-arch", *arch, "-mem", s.mem, "-cpus", strconv.Itoa(s.cpus), "-append", s.options, "-time", strconv.Itoa(s.seconds), "-job", s.command}
+			if s.disk == "cutdisk" {
+				args = append(args, "-cutdisk", "64")
+			} else if s.disk != "" {
 				// An empty one each time.
 				d := filepath.Join(logs, s.name+".disk")
 				if err := os.Truncate(d, 0); err == nil {
