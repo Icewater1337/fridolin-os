@@ -1,9 +1,12 @@
-// init is the first program. In milestone 0 it runs one job, prints how it
-// ended and switches the machine off:
+// init is the first program. It brings the system up and keeps it running:
+// the data disk, the network, the clock, the services and the console.
 //
-//	init=/sbin/init args=run,/tests/check.sh     run a program
-//	init=/sbin/init args=job,ZWNobyBoaQo=        run a shell command, in base64
-//	init=/sbin/init                              a shell on the console
+//	init=/sbin/init                              the whole system, and a shell on the console
+//	init=/sbin/init args=up,job,ZWNobyBoaQo=     the whole system, then a shell command in base64; off with its result
+//	init=/sbin/init args=job,ZWNobyBoaQo=        only that command: what most checks use
+//	init=/sbin/init args=shell                   only a shell
+//
+// Called by its other name, sys, it tells the running one what to do.
 package main
 
 import (
@@ -11,69 +14,183 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
 func main() {
-	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root", "LANG=C.UTF-8", "TERM=xterm-256color"}
-	args := os.Args[1:]
-	run := len(args) > 1
-	if run && args[0] == "job" {
-		b, err := base64.StdEncoding.DecodeString(args[1])
-		if err != nil {
-			fmt.Println("init: job:", err)
-			off(1)
-		}
-		args = []string{"/bin/bash", "-c", string(b)}
-	} else if run {
-		args = args[1:]
-	} else {
-		args = []string{"/bin/bash", "-l"}
+	if os.Getpid() != 1 || filepath.Base(os.Args[0]) == "sys" {
+		os.Exit(ask(os.Args[1:]))
 	}
-	// Ctrl-C belongs to the job. Caught, not ignored: the job would inherit that.
+	// Ctrl-C belongs to the job. Caught, not ignored: what we start would
+	// inherit that.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGHUP)
+	args := os.Args[1:]
+	whole := len(args) == 0 || args[0] == "up"
+	if len(args) > 0 && args[0] == "up" {
+		args = args[1:]
+	}
+	home := "/root"
+	go reap()
+	if whole {
+		syscall.Sethostname([]byte("fridolin"))
+		openData()
+		if mounted("/data") {
+			if os.MkdirAll("/data/root", 0o700) == nil {
+				home = "/data/root"
+			}
+		}
+		go network()
+		go keepTime()
+		startServices()
+		go listen()
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM)
+		go func() { <-term; shutDown(0, false) }()
+	}
+	if _, err := os.Stat(home); err != nil {
+		home = "/"
+	}
+	env := []string{"PATH=" + path, "HOME=" + home, "USER=root", "LANG=C.UTF-8", "TERM=xterm-256color"}
+	if len(args) > 1 {
+		if args[0] == "job" {
+			b, err := base64.StdEncoding.DecodeString(args[1])
+			if err != nil {
+				say("job: %v", err)
+				off(1, false)
+			}
+			args = []string{"/bin/bash", "-c", string(b)}
+		} else {
+			args = args[1:]
+		}
+		code := onConsole(args, env, home)
+		fmt.Printf("\nRESULT %d\n", code)
+		shutDown(code, false)
+	}
+	for {
+		began := time.Now()
+		code := onConsole([]string{"/bin/bash", "-l"}, env, home)
+		if !whole {
+			off(code, false)
+		}
+		// Services go on without anybody at the console.
+		if time.Since(began) < time.Second {
+			time.Sleep(time.Second)
+		}
+	}
+}
+
+const path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// onConsole runs a program with the console as its terminal, to its end.
+func onConsole(args, env []string, dir string) int {
 	con, err := os.OpenFile("/dev/console", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		con = os.Stdin
+	} else {
+		defer con.Close()
 	}
-	dir := "/root"
-	if _, err := os.Stat(dir); err != nil {
-		dir = "/"
-	}
-	p, err := os.StartProcess(args[0], args, &os.ProcAttr{
+	end, _, err := start(args, &os.ProcAttr{
 		Dir: dir, Env: env, Files: []*os.File{con, con, con},
 		Sys: &syscall.SysProcAttr{Setsid: true, Setctty: true},
 	})
 	if err != nil {
-		fmt.Println("init:", err)
-		off(1)
+		say("%v", err)
+		return 127
 	}
+	return <-end
+}
+
+// ---- processes: the first program inherits all orphans, so only one place
+// may wait for children ----
+
+var children = struct {
+	sync.Mutex
+	ends map[int]chan int
+	new  *sync.Cond
+}{ends: map[int]chan int{}}
+
+func init() { children.new = sync.NewCond(&children) }
+
+// start begins a program. Its exit status comes over the channel; killed by a
+// signal counts as 128 and its number.
+func start(args []string, a *os.ProcAttr) (chan int, int, error) {
+	children.Lock()
+	defer children.Unlock()
+	p, err := os.StartProcess(args[0], args, a)
+	if err != nil {
+		return nil, 0, err
+	}
+	pid := p.Pid
+	p.Release()
+	end := make(chan int, 1)
+	children.ends[pid] = end
+	children.new.Signal()
+	return end, pid, nil
+}
+func reap() {
 	for {
 		var st syscall.WaitStatus
 		pid, err := syscall.Wait4(-1, &st, 0, nil)
 		if err == syscall.EINTR {
 			continue
 		}
+		children.Lock()
 		if err != nil {
-			fmt.Println("init: wait:", err)
-			off(1)
+			// Nobody there. Until somebody is.
+			for len(children.ends) == 0 {
+				children.new.Wait()
+			}
+			children.Unlock()
+			continue
 		}
-		if pid != p.Pid {
-			continue // an orphan
+		if end, ok := children.ends[pid]; ok {
+			delete(children.ends, pid)
+			code := st.ExitStatus()
+			if st.Signaled() {
+				code = 128 + int(st.Signal())
+			}
+			end <- code
 		}
-		code := st.ExitStatus()
-		if st.Signaled() {
-			code = 128 + int(st.Signal())
-		}
-		if run {
-			fmt.Printf("\nRESULT %d\n", code)
-		}
-		off(code)
+		children.Unlock()
 	}
 }
 
-func off(code int) {
-	const magic1, magic2, powerOff = 0xfee1dead, 672274793, 0x4321fedc
-	syscall.RawSyscall6(syscall.SYS_REBOOT, magic1, magic2, powerOff, uintptr(code&0x7f), 0, 0)
+// ---- the end ----
+
+var ending sync.Mutex // taken once and never given back
+
+// shutDown ends everything in order: services, all other programs, the disk.
+func shutDown(code int, again bool) {
+	ending.Lock()
+	stopServices()
+	syscall.Kill(-1, syscall.SIGTERM)
+	for range 20 {
+		if syscall.Kill(-1, 0) != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	syscall.Kill(-1, syscall.SIGKILL)
+	time.Sleep(20 * time.Millisecond)
+	closeData()
+	off(code, again)
+}
+func off(code int, again bool) {
+	const magic1, magic2, powerOff, restart = 0xfee1dead, 672274793, 0x4321fedc, 0x01234567
+	how := uintptr(powerOff)
+	if again {
+		how = restart
+	}
+	syscall.Sync()
+	syscall.RawSyscall6(syscall.SYS_REBOOT, magic1, magic2, how, uintptr(code&0x7f), 0, 0)
 	select {}
+}
+
+// say writes to the console.
+func say(f string, a ...any) {
+	fmt.Println("system: " + strings.TrimSpace(fmt.Sprintf(f, a...)))
 }

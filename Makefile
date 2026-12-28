@@ -17,7 +17,7 @@ TOOLS = out/mkimage out/vm out/check
 all: out/kernel-$(ARCH) $(IMAGE) $(TOOLS)
 
 run: all
-	@out/vm -arch $(ARCH)
+	@out/vm -arch $(ARCH) -net user -disk out/data-$(ARCH).disk
 
 check: all
 	@out/check -arch $(ARCH) -runs $(RUNS) -j $(JOBS) $(ONLY)
@@ -35,7 +35,7 @@ out/vm: tools/vm/cut.go tools/vm/cable.go
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
 
-out/init-$(ARCH): init/main.go go.mod | out
+out/init-$(ARCH): $(wildcard init/*.go) go.mod | out
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags=-s -o $@ ./init
 
 # Docker only fetches and unpacks the ordinary programs.

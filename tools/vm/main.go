@@ -1,7 +1,8 @@
 // vm boots the system in QEMU and ends with the result of its job.
 //
-//	vm                          a shell on this terminal
-//	vm -job 'command' -time 60  runs a command, 124 when time is up
+//	vm -net user -disk FILE     the whole system, with a shell on this terminal
+//	vm -job 'command' -time 60  runs only a command, 124 when time is up
+//	vm -up -job 'command' ...   the same in the whole system
 //	vm -job ... -peer 'command' -cable loss=2
 //	                            with a second machine at the other end of a
 //	                            network cable that loses packets
@@ -29,6 +30,7 @@ import (
 func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	job := flag.String("job", "", "shell command to run instead of a login shell")
+	up := flag.Bool("up", false, "with -job: start the whole system first")
 	limit := flag.Int("time", 0, "seconds until the machine is stopped, 0 for never")
 	cpus := flag.Int("cpus", 2, "processors of the machine")
 	var disks list
@@ -51,7 +53,11 @@ func main() {
 	var ending []func() error
 	line := "init=/sbin/init"
 	if *job != "" {
-		line += " args=job," + base64.StdEncoding.EncodeToString([]byte(*job))
+		line += " args="
+		if *up {
+			line += "up,"
+		}
+		line += "job," + base64.StdEncoding.EncodeToString([]byte(*job))
 	} else if w, h, ok := termSize(); ok {
 		line += fmt.Sprintf(" term=%dx%d", w, h)
 	}
