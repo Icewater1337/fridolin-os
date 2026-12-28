@@ -65,5 +65,5 @@ m.plug()                                                    # no goodbye at all
 m = Machine("until [ -e /data/off ]; do sleep .2; [ $SECONDS -gt 12 ] && touch /data/off; done; sys; free -m | head -2; ps -eo rss,comm | sort -n | tail -2; rm /data/off")
 second = m.healthy(); m.expect(ask("GET", "/api/brains")[0] == 200, "the login is gone"); m.expect(setting(m) == "America/New_York", "the setting is gone after pulling the plug"); setting(m, "Asia/Tokyo"); m.end()
 m.expect("power off (0)" in m.said[-1], "no orderly end: " + m.said[-1]); print("\n".join(m.said[-12:]))
-m = Machine("sleep 5"); third = m.healthy(); m.expect(setting(m) == "Asia/Tokyo", "the setting is gone after switching off"); m.end()
+m = Machine(open("tests/tools.sh").read()); third = m.healthy(); m.expect(setting(m) == "Asia/Tokyo", "the setting is gone after switching off"); m.end(); m.expect("TOOLS PASS" in m.said, "a tool does not work")
 print(f"FRIDOLIN PASS, {len(files) + 1} files of the page; from starting the machine to the dashboard: {first:.1f} s with an empty disk, then {second:.1f} s and {third:.1f} s")

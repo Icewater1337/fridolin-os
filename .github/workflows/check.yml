@@ -34,7 +34,7 @@ jobs:
       # What we expect must be what a real Linux does.
       - name: rights and odd addresses, on a real Linux
         if: always()
-        run: sudo python3 tests/rights.py && sudo python3 tests/odd.py
+        run: cp -r tests /tmp/tests && sudo python3 /tmp/tests/rights.py && sudo python3 /tmp/tests/odd.py # where any user may read
       - if: always()
         uses: actions/upload-artifact@v4
         with:
