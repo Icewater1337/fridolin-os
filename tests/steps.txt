@@ -7,6 +7,7 @@ calls          120   python3 /tests/calls.py
 git            100   /tests/git.sh
 node            90   node /tests/node.js
 memory         120   /tests/memory.sh
+fuzz           120   python3 /tests/fuzz.py 45
 claude         @TIME@ /tests/claude-run/scripted.sh @RUNS@
 claude-terminal 120  SLOW=3 /tests/claude-run/interactive.sh
 claude-mcp      90   /tests/claude-run/mcp.sh

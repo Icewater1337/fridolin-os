@@ -25,10 +25,13 @@ type step struct {
 func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	runs := flag.Int("runs", 3, "runs of Claude Code in a row")
-	jobs := flag.Int("j", max(1, min(runtime.NumCPU()/2, 5)), "machines at once")
+	jobs := flag.Int("j", 0, "machines at once, 0 for half the processors, at most 5")
 	mem := flag.String("mem", "2G", "memory of each machine")
 	flag.Parse()
 	only := flag.Args()
+	if *jobs < 1 {
+		*jobs = max(1, min(runtime.NumCPU()/2, 5))
+	}
 
 	f, err := os.Open("tests/steps.txt")
 	if err != nil {

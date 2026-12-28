@@ -441,7 +441,8 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
         *p.exe.lock() = me.proc.exe.lock().clone();
         p.nice.set(me.proc.nice.get());
         p.policy.set(me.proc.policy.get());
-        p.exit_signal.set(a.signal);
+        // A sibling reports to a parent that did not choose its signal.
+        p.exit_signal.set(if a.flags & CLONE_PARENT != 0 { me.proc.exit_signal.get() } else { a.signal });
         p.oom_adj.set(me.proc.oom_adj.get());
         p.dumpable.set(me.proc.dumpable.get());
         Arc::new(p)

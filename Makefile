@@ -5,6 +5,7 @@
 ARCH ?= amd64
 RUNS ?= 3
 ONLY ?=
+JOBS ?= 0
 export PATH := $(PATH):/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/go/bin
 
 TARGET_amd64 = x86_64-unknown-none
@@ -19,7 +20,7 @@ run: all
 	@out/vm -arch $(ARCH)
 
 check: all
-	@out/check -arch $(ARCH) -runs $(RUNS) $(ONLY)
+	@out/check -arch $(ARCH) -runs $(RUNS) -j $(JOBS) $(ONLY)
 
 # cargo knows itself what is out of date.
 out/kernel-$(ARCH): FORCE | out
