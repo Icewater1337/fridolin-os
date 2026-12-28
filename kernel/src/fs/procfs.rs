@@ -317,7 +317,8 @@ fn pid_stat(p: &Arc<Process>, t: &Arc<Thread>) -> String {
     let cpu = p.cpu_ns() / 10_000_000;
     let kids = p.used_children.get() / 10_000_000;
     let threads = p.threads.lock().len();
-    let (mask, pend) = (t.sig.lock().mask, crate::signal::pending_set(t));
+    let mask = t.sig.lock().mask;
+    let pend = crate::signal::pending_set(t);
     format!(
         "{} ({}) {} {} {} {} {} {} 4194304 0 0 0 0 {} 0 {} 0 20 0 {} 0 {} {} {} 18446744073709551615 {} {} {} 0 0 {} {} 0 0 0 0 0 {} 0 0 0 0 0 0 {} {} {} {} {} {} {} 0\n",
         t.tid.get(),

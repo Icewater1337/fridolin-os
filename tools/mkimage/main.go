@@ -46,6 +46,25 @@ func parents(p string) {
 	}
 }
 
+// real follows links in the folders of a path: /sbin/init is /usr/sbin/init.
+func real(p string) string {
+	at := ""
+	for i, c := range strings.Split(p, "/") {
+		at = path.Join(at, c)
+		if i == strings.Count(p, "/") {
+			break
+		}
+		for n := 0; tree[at] != nil && tree[at].kind == 'l' && n < 10; n++ {
+			t := tree[at].target
+			if !path.IsAbs(t) {
+				t = path.Join(path.Dir("/"+at), t)
+			}
+			at = strings.Trim(path.Clean(t), "/")
+		}
+	}
+	return at
+}
+
 type counter struct {
 	r io.Reader
 	n int64
@@ -110,6 +129,7 @@ func addPath(from, to string) {
 		if at == "" {
 			return nil
 		}
+		at = real(at)
 		i, err := d.Info()
 		if err != nil {
 			return err
@@ -117,7 +137,7 @@ func addPath(from, to string) {
 		e := &entry{mode: uint32(i.Mode().Perm()), mtime: i.ModTime().Unix()}
 		switch {
 		case d.IsDir():
-			if old := tree[at]; old != nil && old.kind == 'd' {
+			if old := tree[at]; old != nil && old.kind != 'f' {
 				return nil
 			}
 			e.kind, e.mode = 'd', 0o755

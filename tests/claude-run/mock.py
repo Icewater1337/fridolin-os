@@ -1,5 +1,14 @@
 # Fake Anthropic API: first turn asks for a Bash and a Write tool call, then answers.
-import json,http.server,socketserver,sys
+import json,re,http.server,socketserver,sys
+# What git, ls, Python and Node must have printed. Anything else is told as it came.
+WANT=re.compile(r"^[0-9a-f]{7} x\n-rw-r--r-- .* 3 .* a\.txt\n42\n2\s*$",re.M)
+def verdict(messages):
+    for m in messages:
+        for c in m["content"] if isinstance(m["content"],list) else []:
+            if c.get("type")=="tool_result":
+                t=c.get("content"); t=t if isinstance(t,str) else "".join(x.get("text","") for x in t or [])
+                return "done" if not c.get("is_error") and WANT.search(t) else "wrong tool output: "+repr(t)
+    return "done"
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
     def log_message(self,*a): pass
@@ -14,7 +23,7 @@ class H(http.server.BaseHTTPRequestHandler):
         tools=[t.get("name") for t in d.get("tools",[])]
         if "Bash" in tools and "tool_result" not in s:
             blocks=[("tool_use","t1","Bash",{"command":"cd /work && git init -q . && echo hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.com commit -qm x && git log --oneline && ls -la | grep a.txt && python3 -c 'print(6*7)' && node -e 'console.log(1+1)'","description":"try"})]; stop="tool_use"
-        else: blocks=[("text","done")]; stop="end_turn"
+        else: blocks=[("text",verdict(d.get("messages",[])))]; stop="end_turn"
         ev=[("message_start",{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":d.get("model","x"),"content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":1,"output_tokens":1}}})]
         for i,b in enumerate(blocks):
             if b[0]=="text":
