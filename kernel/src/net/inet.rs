@@ -265,7 +265,7 @@ impl Socket for Tcp {
     }
     fn accept(&self, f: &File, flags: u32) -> Res<Arc<File>> {
         let deadline = self.options.timeout(20).filter(|_| !f.nonblock()).map(crate::time::deadline);
-        let mut op = || match &mut *self.role.lock() {
+        let op = || match &mut *self.role.lock() {
             Role::Listening { waiting, .. } => waiting.pop_front().ok_or(EAGAIN),
             _ => Err(EINVAL),
         };

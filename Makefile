@@ -23,9 +23,13 @@ check: all
 	@out/check -arch $(ARCH) -runs $(RUNS) -j $(JOBS) $(ONLY)
 
 # cargo knows itself what is out of date.
-out/kernel-$(ARCH): FORCE | out
+out/kernel-amd64: FORCE | out
 	@cd kernel && cargo build --quiet --release --target $(TARGET)
 	@cmp -s kernel/target/$(TARGET)/release/kernel $@ || cp kernel/target/$(TARGET)/release/kernel $@
+
+out/kernel-arm64: FORCE out/mkimage | out
+	@cd kernel && cargo build --quiet --release --target $(TARGET)
+	@out/mkimage -flat kernel/target/$(TARGET)/release/kernel -o $@
 
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*

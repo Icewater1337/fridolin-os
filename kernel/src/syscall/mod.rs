@@ -198,7 +198,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         fadvise64 | readahead => file(a[0]).map(|_| 0),
         getxattr => files::getxattr(a[0], a[1], true),
         lgetxattr => files::getxattr(a[0], a[1], false),
-        fgetxattr => file(a[0]).and_then(|_| Err(ENODATA)),
+        fgetxattr => file(a[0]).map_or_else(Err, |_| Err(ENODATA)),
         listxattr => files::path_only(a[0]).map(|_| 0),
         llistxattr => files::getxattr(a[0], 0, false).or_else(|e| if e == ENODATA { Ok(0) } else { Err(e) }),
         flistxattr => file(a[0]).map(|_| 0),

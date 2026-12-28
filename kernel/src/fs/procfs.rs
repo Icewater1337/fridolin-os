@@ -15,7 +15,7 @@ enum Node {
     Root,
     Folder(&'static [(&'static str, Fixed)]),
     File(fn() -> String),
-    Pid(Weak<Process>, bool), // and: is it a thread's folder
+    Pid(Weak<Process>),
     Task(Weak<Process>),
     Text(Weak<Process>, Weak<Thread>, Text),
     Write(Weak<Process>, &'static str),
@@ -245,6 +245,7 @@ fn maps(p: &Arc<Process>, detail: bool) -> Vec<u8> {
                 match a.tag {
                     space::Tag::Heap => b"[heap]".to_vec(),
                     space::Tag::Stack => b"[stack]".to_vec(),
+                    space::Tag::Helpers => b"[vdso]".to_vec(),
                     space::Tag::None => Vec::new(),
                 },
             ),
@@ -497,7 +498,7 @@ impl Inode for P {
             _ => (S_IFREG | 0o444, 1),
         };
         let owner = match &self.node {
-            Node::Pid(p, _) | Node::Text(p, ..) | Node::Write(p, _) | Node::Task(p) => {
+            Node::Pid(p) | Node::Text(p, ..) | Node::Write(p, _) | Node::Task(p) => {
                 p.upgrade().and_then(|p| p.leader()).map(|t| t.cred.lock().clone())
             }
             Node::Fds(t) | Node::Fd(t, _) => t.upgrade().map(|t| t.cred.lock().clone()),
@@ -518,13 +519,13 @@ impl Inode for P {
                 _ => match number(name) {
                     Ok(n) => {
                         let p = proc::process(n).or_else(|| proc::thread(n).map(|t| t.proc.clone())).ok_or(ENOENT)?;
-                        Ok(node(Node::Pid(Arc::downgrade(&p), false), n as u64 * 100_000))
+                        Ok(node(Node::Pid(Arc::downgrade(&p)), n as u64 * 100_000))
                     }
                     Err(_) => self.fixed(ROOT, name),
                 },
             },
             Node::Folder(l) => self.fixed(l, name),
-            Node::Pid(w, _) => {
+            Node::Pid(w) => {
                 let p = w.upgrade().ok_or(ENOENT)?;
                 let t = p.leader();
                 let tw = t.as_ref().map_or(Weak::new(), Arc::downgrade);
@@ -687,7 +688,7 @@ impl Inode for ThreadFolder {
         if name == b"task" {
             return Err(ENOENT);
         }
-        P { node: Node::Pid(self.0.clone(), true), ino: self.2 }.lookup(name)
+        P { node: Node::Pid(self.0.clone()), ino: self.2 }.lookup(name)
     }
     fn list(&self) -> Res<Vec<Entry>> {
         Ok(pid_entries(self.2))

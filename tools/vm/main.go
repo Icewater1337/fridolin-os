@@ -55,7 +55,7 @@ func main() {
 	bin := "qemu-system-x86_64"
 	if *arch == "arm64" {
 		bin = "qemu-system-aarch64"
-		args = append(args, "-M", "virt,gic-version=max", "-semihosting-config", "enable=on,target=native")
+		args = append(args, "-M", "virt,gic-version=3")
 	} else {
 		// The firmware's network boot would only cost time.
 		args = append(args, "-M", "q35", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04")
@@ -106,7 +106,10 @@ func main() {
 		}
 		fmt.Print("fridolin-os kernel")
 	}
-	io.Copy(os.Stdout, r)
+	// ARM machines have no way to report a result, so it is read from the
+	// kernel's last line.
+	var tail last
+	io.Copy(io.MultiWriter(os.Stdout, &tail), r)
 	err = c.Wait()
 	if expired {
 		fmt.Printf("\nvm: stopped after %d seconds\n", *limit)
@@ -123,6 +126,24 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	if *arch == "arm64" {
+		code := 125 // it ended without a word
+		if i := bytes.LastIndex(tail.b, []byte("power off (")); i >= 0 {
+			fmt.Sscanf(string(tail.b[i:]), "power off (%d)", &code)
+		}
+		os.Exit(code)
+	}
+}
+
+// last keeps the end of what is written to it.
+type last struct{ b []byte }
+
+func (l *last) Write(b []byte) (int, error) {
+	l.b = append(l.b, b...)
+	if n := len(l.b) - 200; n > 0 {
+		l.b = append(l.b[:0], l.b[n:]...)
+	}
+	return len(b), nil
 }
 
 func termSize() (int, int, bool) {

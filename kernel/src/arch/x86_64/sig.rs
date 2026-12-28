@@ -1,7 +1,7 @@
 //! The stack frame a signal handler sees, as the x86-64 ABI fixes it.
 use super::*;
 use crate::mm::user;
-use crate::signal::{Action, Alt, Info, SA_SIGINFO};
+use crate::signal::{Action, Alt, Info};
 
 /// Programs may use this much below their stack pointer.
 pub const RED_ZONE: usize = 128;
@@ -47,7 +47,6 @@ pub fn push_signal(f: &mut TrapFrame, t: &Thread, i: &Info, a: &Action, mask: u6
     w[38] = mask as usize;
     user::write(at, unsafe { core::slice::from_raw_parts(w.as_ptr() as *const u8, 39 * 8) })?;
     user::write(at.wrapping_add(312), &i.bytes())?;
-    let _ = SA_SIGINFO;
     f.rdi = i.signo as usize;
     f.rsi = at + 312;
     f.rdx = at + 8;

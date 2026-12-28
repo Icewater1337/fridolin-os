@@ -62,7 +62,7 @@ pub fn unlock(f: &File, owner: Owner, start: u64, end: u64) {
     CHANGED.wake();
 }
 pub fn lock(f: &File, l: Lock, block: bool) -> Res {
-    let mut attempt = || {
+    let attempt = || {
         if conflict(f, &l).is_some() {
             return None;
         }

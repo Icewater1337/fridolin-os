@@ -5,8 +5,9 @@ import ctypes, os, random, resource, signal, sys, time, platform, tempfile
 C = ctypes.CDLL(None, use_errno=True)
 X86 = platform.machine() == "x86_64"
 seconds, seed = float(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else int(time.time())
-# Never: ending or freezing the machine is allowed to root, so not interesting.
-SKIP = {169, 34, 162} if X86 else {142, 81}
+# Never: ending or freezing the machine is allowed to root, so not interesting;
+# nor signals through a handle to whoever runs this test.
+SKIP = {169, 34, 162, 424} if X86 else {142, 81, 424}
 TOP = 462
 print("seed", seed, flush=True)
 def one(s):

@@ -90,9 +90,6 @@ impl Ring {
     pub fn clear(&mut self) {
         self.skip(self.len);
     }
-    pub fn at(&self, i: usize) -> u8 {
-        self.buf[(self.head + i) % self.buf.len()]
-    }
 }
 
 const ATOMIC: usize = 4096;

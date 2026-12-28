@@ -1,4 +1,5 @@
 //! Error numbers as programs know them.
+#![allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Errno(pub i32);
 pub type Res<T = usize> = Result<T, Errno>;

@@ -118,7 +118,6 @@ pub fn opt_deadline(addr: usize) -> Res<Option<u64>> {
     Ok(Some(deadline(get_spec(addr)?)))
 }
 
-pub const REALTIME: i32 = 0;
 /// Reads one of the clocks by number.
 pub fn clock(id: i32) -> Res<u64> {
     let t = sched::current();

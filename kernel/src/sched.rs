@@ -127,11 +127,15 @@ pub fn yield_now(last: bool) {
     drop(t);
     pick();
 }
+/// A thread that sleeps for a time may sleep a little longer. Without that,
+/// one that asks for a microsecond again and again takes the processor from
+/// the thread it waits for. Linux uses the same 50 microseconds.
+const SLACK: u64 = 50_000;
 /// Sleeps until somebody calls `wake`. The caller has set its state to
 /// Sleeping and checked its condition after that.
 pub fn block(deadline: Option<u64>) {
     assert!(*HELD.get() == 0, "sleeping with a lock held");
-    let timer = deadline.map(|d| time::add(d, time::What::Wake(current_arc())));
+    let timer = deadline.map(|d| time::add(d.saturating_add(SLACK), time::What::Wake(current_arc())));
     account(current());
     if current().state.get() == State::Sleeping {
         pick();

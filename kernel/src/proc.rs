@@ -199,9 +199,6 @@ impl Process {
     pub fn space(&self) -> Option<Arc<Space>> {
         self.leader().and_then(|t| t.space())
     }
-    pub fn name(&self) -> Short {
-        self.leader().map_or(Short::new(b"?"), |t| t.name.get())
-    }
 }
 impl Thread {
     pub fn cpu_ns(&self) -> u64 {

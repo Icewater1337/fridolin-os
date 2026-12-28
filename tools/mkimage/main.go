@@ -2,6 +2,7 @@
 // It reads tar files and folders; later ones replace files of earlier ones.
 //
 //	mkimage -o out/root.img tree.tar tests=/tests
+//	mkimage -flat kernel -o out/kernel    turns a kernel into a flat file
 //
 // The layout is described in kernel/src/fs/image.rs, which reads it.
 package main
@@ -9,6 +10,8 @@ package main
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"flag"
 	"io"
@@ -22,6 +25,27 @@ import (
 )
 
 const page = 4096
+
+// flat writes the parts of a program file as they lie in memory. That is the
+// form in which ARM machines start a kernel.
+func flat(from, to string) {
+	f, err := elf.Open(from)
+	check(err)
+	var out []byte
+	base := f.Progs[0].Vaddr
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_LOAD && p.Filesz > 0 {
+			b := make([]byte, p.Filesz)
+			_, err := p.ReadAt(b, 0)
+			check(err)
+			out = append(out, make([]byte, int(p.Vaddr-base)-len(out))...)
+			out = append(out, b...)
+		}
+	}
+	if old, err := os.ReadFile(to); err != nil || !bytes.Equal(old, out) {
+		check(os.WriteFile(to, out, 0o644))
+	}
+}
 
 type entry struct {
 	kind       byte // d folder, f file, l link, h hard link, n device
@@ -166,7 +190,12 @@ func check(err error) {
 func main() {
 	out := flag.String("o", "", "image to write")
 	drop := flag.String("drop", "", "paths to leave out, separated by commas")
+	kernel := flag.String("flat", "", "kernel to turn into a flat file, instead of an image")
 	flag.Parse()
+	if *kernel != "" {
+		flat(*kernel, *out)
+		return
+	}
 	for _, a := range flag.Args() {
 		if from, to, ok := strings.Cut(a, "="); ok {
 			addPath(from, to)

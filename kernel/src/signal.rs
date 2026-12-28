@@ -46,7 +46,6 @@ const CORE: u64 = FAULTS | bit(SIGQUIT) | bit(6) | bit(24) | bit(25) | bit(31);
 
 pub const SA_NOCLDSTOP: u64 = 1;
 pub const SA_NOCLDWAIT: u64 = 2;
-pub const SA_SIGINFO: u64 = 4;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
@@ -498,7 +497,7 @@ impl Alarm for Timer {
             let now = time::now();
             let missed = now.saturating_sub(at) / every;
             over = missed as i32;
-            let id = time::add(at + (missed + 1) * every, What::Ring(self.clone()));
+            let id = time::add(at.saturating_add((missed + 1).saturating_mul(every)), What::Ring(self.clone()));
             self.state.lock().next = Some(id);
         }
         if self.signo == 0 {

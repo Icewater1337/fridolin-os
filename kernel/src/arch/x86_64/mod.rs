@@ -78,9 +78,6 @@ impl TrapFrame {
     pub fn args(&self) -> [usize; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
     }
-    pub fn ret(&self) -> usize {
-        self.rax
-    }
     pub fn set_ret(&mut self, v: usize) {
         self.rax = v
     }
@@ -355,7 +352,7 @@ fn page_fault(f: &mut TrapFrame) {
         space::R
     };
     let user = f.cs & 3 != 0;
-    let copy = unsafe { (&raw const __ucopy_start as usize..&raw const __ucopy_end as usize).contains(&f.rip) };
+    let copy = (&raw const __ucopy_start as usize..&raw const __ucopy_end as usize).contains(&f.rip);
     let r = if va < USER_TOP && (user || copy) {
         match sched::current().space() {
             Some(s) => {
@@ -452,6 +449,10 @@ pub fn tlb_flush(root: usize, start: usize, end: usize) {
 /// New entries are seen without any action on this processor.
 #[inline]
 pub fn tlb_added() {}
+/// Nothing special in a program's memory here.
+pub fn prepare_program(_: &space::Space) -> Res<()> {
+    Ok(())
+}
 /// Code and data caches are one here.
 #[inline]
 pub fn sync_code(_pa: usize) {}

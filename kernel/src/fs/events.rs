@@ -84,7 +84,7 @@ impl Alarm for TimerFd {
         let mut n = 1;
         if every > 0 {
             n += time::now().saturating_sub(at) / every;
-            let id = time::add(at + n * every, What::Ring(self.clone()));
+            let id = time::add(at.saturating_add(n.saturating_mul(every)), What::Ring(self.clone()));
             self.s.lock().next = Some(id);
         }
         self.s.lock().ticks += n;

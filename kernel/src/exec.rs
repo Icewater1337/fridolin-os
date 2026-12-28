@@ -228,6 +228,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Arc<Dentry>, name: Vec<u8>, mut argv: Vec<
         for (a, l) in clear {
             user::zero(a, l)?;
         }
+        arch::prepare_program(&space)?;
         let mut sp = stack_top;
         let push = |sp: &mut usize, b: &[u8]| -> Res<usize> {
             *sp -= b.len();

@@ -6,7 +6,7 @@ use super::{page_down, page_up, PAGE};
 use crate::arch::{self, pte, USER_TOP};
 use crate::errno::*;
 use crate::fs::Dentry;
-use crate::sync::{Global, Mutex, Var};
+use crate::sync::{Global, Mutex};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -25,6 +25,9 @@ pub enum Tag {
     None,
     Heap,
     Stack,
+    /// What a processor needs in every program.
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    Helpers,
 }
 #[derive(Clone)]
 pub struct Area {
@@ -79,7 +82,6 @@ pub struct Inner {
 pub struct Space {
     pub id: u64,
     pub root: usize,
-    pub asid: Var<u64>,
     pub inner: Mutex<Inner>,
 }
 /// Why a fault could not be served.
@@ -293,7 +295,6 @@ impl Space {
         let s = Arc::new(Space {
             id,
             root: pt.root,
-            asid: Var::new(0),
             inner: Mutex::new(Inner {
                 pt,
                 areas: BTreeMap::new(),

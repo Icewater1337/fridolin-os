@@ -125,7 +125,6 @@ pub trait Inode: Send + Sync {
     fn set_attr(&self, _a: Attr) -> Res<()> {
         Err(EPERM)
     }
-    fn touched(&self) {}
     /// Devices, pipes and generated files bring their own behaviour.
     fn open(&self, _dentry: &Arc<Dentry>, _flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         Ok(None)
@@ -139,9 +138,6 @@ pub trait Inode: Send + Sync {
     }
     fn fs_type(&self) -> u32 {
         0x0102_1994
-    }
-    fn socket(&self) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
-        None
     }
 }
 pub fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {

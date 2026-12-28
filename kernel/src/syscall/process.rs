@@ -467,7 +467,7 @@ pub fn prctl(a: [usize; 6]) -> Res {
         38 => t.no_new_privs.set(true),
         39 => return Ok(t.no_new_privs.get() as usize),
         41 | 42 => return Ok(0),
-        47 => return if a[1] == 4 { Ok(0) } else if a[1] == 1 { Ok(0) } else { Err(EPERM) },
+        47 => return if a[1] == 4 || a[1] == 1 { Ok(0) } else { Err(EPERM) },
         0x53564d41 => {} // names for areas of memory
         _ => return Err(EINVAL),
     }

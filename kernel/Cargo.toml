@@ -22,3 +22,13 @@ codegen-units = 8
 
 [profile.dev]
 panic = "abort"
+
+# Matters of taste that would not make this code clearer.
+[lints.clippy]
+precedence = "allow"
+manual_is_multiple_of = "allow"
+needless_range_loop = "allow"
+manual_checked_ops = "allow"
+chunks_exact_to_as_chunks = "allow"
+misnamed_getters = "allow"
+new_without_default = "allow"

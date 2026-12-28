@@ -55,9 +55,6 @@ pub trait Ops: Send + Sync {
     fn socket(&self) -> Option<&dyn crate::net::Socket> {
         None
     }
-    fn tty(&self) -> Option<Arc<crate::tty::Tty>> {
-        None
-    }
     fn pollable(&self) -> bool {
         true
     }

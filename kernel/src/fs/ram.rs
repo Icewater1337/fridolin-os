@@ -413,7 +413,4 @@ impl Inode for Ram {
     fn ram(&self) -> Option<&Ram> {
         Some(self)
     }
-    fn socket(&self) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
-        None
-    }
 }

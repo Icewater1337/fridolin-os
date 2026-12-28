@@ -748,9 +748,6 @@ impl Ops for Slave {
     fn any(&self) -> &dyn core::any::Any {
         self
     }
-    fn tty(&self) -> Option<Arc<Tty>> {
-        Some(self.0.clone())
-    }
 }
 impl Ops for Master {
     fn read(&self, f: &File, buf: &mut Buf, _: u64) -> Res {
@@ -819,9 +816,6 @@ impl Ops for Master {
     }
     fn any(&self) -> &dyn core::any::Any {
         self
-    }
-    fn tty(&self) -> Option<Arc<Tty>> {
-        Some(self.0.clone())
     }
 }
 

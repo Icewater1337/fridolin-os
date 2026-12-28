@@ -22,9 +22,6 @@ impl<T> Mutex<T> {
     pub const fn new(v: T) -> Self {
         Mutex { holder: Cell::new(None), data: UnsafeCell::new(v) }
     }
-    pub fn into_inner(self) -> T {
-        self.data.into_inner()
-    }
 }
 impl<T: ?Sized> Mutex<T> {
     #[track_caller]
@@ -36,9 +33,6 @@ impl<T: ?Sized> Mutex<T> {
         self.holder.set(Some(Location::caller()));
         *HELD.get() += 1;
         Guard { m: self }
-    }
-    pub fn is_locked(&self) -> bool {
-        self.holder.get().is_some()
     }
 }
 pub struct Guard<'a, T: ?Sized> {
