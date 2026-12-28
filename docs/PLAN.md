@@ -1,8 +1,8 @@
 # Plan: a native OS for fridolin
 
-28 December 2026. Status: started, for one PC model (GMKtec EVO-X1 Pro) and for
-virtual machines. The FrIDE side is a plan of its own (FRIDE-BUCKETS.md) and is
-not started.
+28 December 2026. Status: **milestone 0 passed**, on x86-64 and on ARM. M1 has
+not begun. Started on this day, for one PC model (GMKtec EVO-X1 Pro) and for
+virtual machines. The FrIDE side is a plan of its own (FRIDE-BUCKETS.md).
 
 ## The short version
 
@@ -17,8 +17,9 @@ not started.
 - FrIDE's buckets ("private", "work", "fridolin") are small virtual
   machines that run **our own kernel again**. A crash or break-in inside one
   bucket stops at that bucket.
-- The first milestone answers the one question that can kill the project:
-  does the unmodified Claude Code run on our kernel? If not, we stop there.
+- The first milestone answered the one question that could have killed the
+  project: does the unmodified Claude Code run on our kernel? **It does.** See
+  "Milestone 0: the result".
 - It is built for two places, and both stay supported: the GMKtec EVO-X1 Pro,
   and a virtual machine. All development and testing happens in virtual
   machines; the PC joins in milestone 4.
@@ -41,7 +42,82 @@ and Node.
 
 Limits of the measurement: one short run, no real AI server, no MCP servers,
 no FrIDE agent in a terminal. Terminals (PTYs), voice notes, backups and the
-site were not traced. Milestone 0 repeats it with these.
+site were not traced. Milestone 0 repeated it on x86-64 with a terminal and an
+MCP server (`docs/measurements/`). Voice notes, backups and the site come with
+fridolin itself, in M1.
+
+## Milestone 0: the result
+
+Claude Code 2.1.351, the unmodified Linux program, runs on our own kernel. The
+kernel is about 15,000 lines of Rust without outside code. `make run` builds and
+starts it, `make check` runs the checks ([README](../README.md)).
+
+| Check | x86-64, real virtualization (GitHub, AMD EPYC) | x86-64, emulated on the Mac | ARM, on the Mac |
+| --- | --- | --- | --- |
+| Scripted Claude Code run, in a row | 100 of 100, 23 s | 100 of 100, 226 s | 100 of 100, 19 s |
+| Interactive session in a terminal | passes | passes | passes |
+| Same, typed at the machine's own console | passes | passes | passes |
+| With an MCP server; three sessions at once | passes | passes | passes |
+| Python's own tests: processes, signals, threads, files, sockets, terminals (about 4,800, of which some 540 skip themselves) | pass | pass | pass |
+| Random input against every call, 45 s | passes | passes | passes |
+| The same for 5 minutes, several at once: 300 million calls in all | not run | passes | passes |
+| All checks together | 23 of 23 in 214 s | 23 of 23 in 243 s | 23 of 23 in 104 s |
+
+From starting the virtual machine to a finished first command: about 0.3 to 0.5 s,
+and 0.7 s for `claude --version` in emulation. The
+kernel file for ARM has 0.75 MB. After 100 runs of Claude Code 33 MB
+more memory are in use than before, 27 MB of them files the runs left behind.
+
+**What turned out different**
+
+- **More calls than expected.** The plan said about 180. The kernel now answers
+  about 250, because Python's tests use far more than Claude Code does. Claude
+  Code and its tools alone, with a terminal and an MCP server, use 113.
+- **ARM was cheap.** The part that depends on the processor is about 1,400 lines.
+  All checks passed on ARM on the first day.
+- **GitHub's machines have real virtualization**, so x86-64 is not only tested in
+  slow emulation. That mattered: one fault showed up only there. A thread that
+  asked to sleep for a microsecond again and again kept the processor from the
+  thread it waited for. Sleeps now last up to 50 microseconds longer, as on Linux.
+- **The worst fault was in our scheduler**: when one clock interrupt woke two
+  threads, one of them was forgotten and the program hung. 100 scripted runs in a
+  row had passed with that fault; the interactive session found it. So both kinds
+  of check stay.
+- **Random input found about ten ways** for any program to stop the whole system
+  with one odd number, or to end the first process. A read through the code for
+  the same mistake found as many again. All are fixed, and the check stays. It
+  should run for hours before the system is trusted with real work.
+
+**Known gaps**
+
+| Gap | Matters when |
+| --- | --- |
+| One processor only. The kernel's locks are made for that | M1, see below |
+| Files live in memory and are gone after switching off | M1 |
+| No network beyond the machine itself | M1 |
+| Random numbers are good enough for tests, not for keys | Before the first real connection, M1 |
+| No debugger interface (`strace`, `gdb`), no extra file attributes, no `io_uring`, no system call filters (`seccomp`) | Refused cleanly. fridolin's sandbox uses `seccomp` on Linux; cells replace it in M2 |
+| Two rare network features: UDP-Lite, extra data on IPv6 packets | Probably never |
+| Processor time is not split into program and kernel time | Cosmetic |
+| Tested with a fake AI server only | M1, with a real account |
+
+**What M1 needs**
+
+1. **More than one processor, first.** Everything built later depends on how the
+   kernel locks its data, and the PC has 24 threads. Doing it after the file
+   system and network would mean doing those twice.
+2. A random number generator fit for keys, built from a published design.
+3. Drivers for the virtual disk and network card (virtio), found over PCI.
+4. The file system, with shared file memory that is written back: SQLite's
+   write-ahead log needs it.
+5. The network: TCP that copes with loss, IPv4 and IPv6, name lookups, time from
+   the network.
+6. A first program that starts and watches services, in place of today's `init`.
+7. Checks in the style of M0 for each: power cuts, lost and reordered packets,
+   random input.
+
+**Recommendation: go on with M1.** Nothing in M0 failed for a reason that could
+not be fixed.
 
 ## What we take from Capybara
 
@@ -157,7 +233,8 @@ Tailscale needs no driver: fridolin already carries its own copy inside
 
 Each ends with a check that either passes or does not.
 
-**M0: Claude Code runs on our kernel (go or no-go).**
+**M0: Claude Code runs on our kernel (go or no-go). Passed on 28 December
+2026.**
 In virtual machines: x86-64 decides, ARM follows. Start-up, memory, processes,
 threads, signals, pipes, local sockets, terminals, a file system in memory, the
 parts of `/proc` that programs read.
@@ -167,7 +244,7 @@ interactive session works in a terminal. *If it fails for a reason we cannot
 fix, we stop and decide again.*
 
 **M1: disk and network.** Our file system and network stack, on the
-emulator's devices.
+emulator's devices. "What M1 needs" above lists what comes with it.
 *Done when* fridolin's dashboard opens from the Mac, Claude Code answers over
 the real internet (a person types the login), and SQLite survives 10,000 simulated
 power cuts without a lost confirmed write.
@@ -206,15 +283,19 @@ image with Claude Code, FrIDE and tools under 1.5 GB (today's core image is
 
 - Everything is developed in virtual machines (QEMU) on the Mac: x86-64 in
   emulation, which is slow but behaves like a PC, and ARM at nearly full speed.
-- GitHub's Linux machines may run x86-64 virtual machines fast. Whether they
-  allow it for a private repository is checked first thing in M0.
+- GitHub's Linux machines run x86-64 virtual machines at full speed, also for
+  this private repository, on AMD processors (EPYC, relatives of the PC's). Every
+  push runs all checks there, with 100 runs of Claude Code in a row.
 - QEMU also emulates AMD's virtualization with its nested page tables. So
   buckets for the PC can be developed on a Mac, without the PC. To be
   confirmed with a small test before M3. The final check is on the PC.
 - QEMU emulates NVMe and USB, but not the PC's network chip (I226-V), only an
   older relative (`igb`). That one driver needs the PC to be tested.
 - On every change: start in a virtual machine and run the checks of the
-  milestones passed so far.
+  milestones passed so far (`make check`). The same checks run on real Linux in
+  a container, which tells us what is right.
+- Python brings thousands of tests of its own that know Linux's behaviour in
+  detail. They run on our kernel and are compared with real Linux.
 - Every new Claude Code version runs the M0 test on our system before it is
   installed there.
 - Random, malformed input against every kernel call, the file system and the
@@ -240,7 +321,8 @@ chip. That list decides the drivers for M4. From then on, each new version
 is also started once on the PC, from a stick, without installing anything.
 
 **In a virtual machine** the system uses the usual virtual devices (virtio) for
-disk, network and screen. Those drivers come first, in M0 and M1.
+disk, network and screen. Those drivers come first, in M1. M0 needed none: the
+programs arrive in memory with the kernel, and the serial port is the screen.
 
 ## Risks
 
