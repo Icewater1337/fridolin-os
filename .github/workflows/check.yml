@@ -29,6 +29,7 @@ jobs:
       - run: make all
       - run: make check RUNS=${{ inputs.runs || '100' }} JOBS=2
       - name: network, with a real Linux at the other end
+        if: always()
         run: mkdir -p out/check-amd64; tests/linux.sh amd64 2>&1 | tee out/check-amd64/linux.log; grep -c "NET PASS" out/check-amd64/linux.log | grep -qx 2
       # What we expect must be what a real Linux does.
       - name: rights and odd addresses, on a real Linux
