@@ -38,10 +38,11 @@ pub fn console_put(b: u8) {
     wr(UART, b as u32);
 }
 fn serial_interrupt() {
+    // Clear first: a byte that comes after the loop must interrupt again.
+    wr(UART + 0x44, 0x50);
     while rd(UART + 0x18) & 0x10 == 0 {
         crate::tty::console_input(rd(UART) as u8);
     }
-    wr(UART + 0x44, 0x50);
 }
 pub fn interrupt() {
     loop {

@@ -1,0 +1,3 @@
+{"hasCompletedOnboarding": true, "theme": "dark", "bypassPermissionsModeAccepted": true,
+ "customApiKeyResponses": {"approved": ["dummy-not-a-key"], "rejected": []},
+ "projects": {"/work": {"hasTrustDialogAccepted": true, "allowedTools": []}}}

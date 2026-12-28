@@ -38,7 +38,7 @@ func main() {
 		fail(err)
 	}
 	var steps []step
-	r := strings.NewReplacer("@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs))
+	r := strings.NewReplacer("@ARCH@", *arch, "@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs))
 	for s := bufio.NewScanner(f); s.Scan(); {
 		w := strings.Fields(r.Replace(s.Text()))
 		if len(w) < 3 || w[0][0] == '#' {
@@ -78,6 +78,11 @@ func main() {
 			}
 			defer log.Close()
 			c := exec.Command("out/vm", "-arch", *arch, "-mem", *mem, "-time", strconv.Itoa(s.seconds), "-job", s.command)
+			if own, ok := strings.CutPrefix(s.command, "host: "); ok {
+				// Ends with an error of its own when it takes too long.
+				a := strings.Fields(own)
+				c = exec.Command(a[0], a[1:]...)
+			}
 			c.Stdout, c.Stderr = log, log
 			err = c.Run()
 			lock.Lock()
