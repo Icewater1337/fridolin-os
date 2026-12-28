@@ -143,7 +143,7 @@ const NET: &[(&str, Fixed)] = &[
     ("unix", Fixed::Str("Num       RefCount Protocol Flags    Type St Inode Path\n")),
 ];
 fn uuid() -> String {
-    let (a, b) = (crate::arch::random(), crate::arch::random());
+    let (a, b) = (crate::random::number(), crate::random::number());
     format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}\n", a as u32, a >> 32 & 0xffff, a >> 48 & 0xfff, b & 0x3fff | 0x8000, b >> 16)
 }
 fn meminfo() -> String {

@@ -332,6 +332,14 @@ arm_uzero:                      // (dst, len)
     b 2b
 3:  mov x0, xzr
     ret
+// (ptr, out *value) -> 0, or not 0 after a fault
+.global arm_uload
+arm_uload:
+    mov x9, #1
+    ldar w4, [x0]
+    str w4, [x1]
+    mov x0, xzr
+    ret
 // (ptr, expected, new, out *old) -> 0, or not 0 after a fault
 .global arm_ucmpxchg
 arm_ucmpxchg:

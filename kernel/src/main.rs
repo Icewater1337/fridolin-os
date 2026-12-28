@@ -15,6 +15,7 @@ mod futex;
 mod mm;
 mod net;
 mod proc;
+mod random;
 mod sched;
 mod signal;
 mod smp;
@@ -42,6 +43,7 @@ pub fn start(boot: Boot) -> ! {
     println!("fridolin-os kernel {} ({})", env!("CARGO_PKG_VERSION"), arch::NAME);
     println!("memory: {} MB free, program image: {} MB", mm::frame::free_pages() / 256, boot.image.len() >> 20);
     time::init();
+    random::init();
     if let Some(t) = option("trace") {
         syscall::TRACE.set(t.parse().unwrap_or(1));
     }

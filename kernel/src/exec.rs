@@ -7,6 +7,7 @@ use crate::mm::space::{Back, MapRequest, Space, Tag, R, W, X};
 use crate::mm::user::{self, Buf};
 use crate::mm::{page_down, page_up, PAGE};
 use crate::proc::{self, Short};
+use crate::random;
 use crate::sched;
 use crate::sync::Mutex;
 use alloc::sync::Arc;
@@ -186,7 +187,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Arc<Dentry>, name: Vec<u8>, mut argv: Vec<
     // Build the new address space beside the old one.
     let space = Space::new()?;
     let mut clear = Vec::new();
-    let entropy = arch::random();
+    let entropy = random::number();
     let stack_top = arch::USER_TOP - ((entropy as usize & 0xffff) << 12) - PAGE;
     let stack_size = (t.proc.limits.lock()[proc::RLIMIT_STACK].0.clamp(1 << 20, 64 << 20)) as usize & !(PAGE - 1);
     space.map(MapRequest { addr: stack_top - stack_size, len: stack_size, prot: R | W, shared: false, fixed: true, no_replace: false, low: false, back: None, tag: Tag::Stack })?;
@@ -262,8 +263,8 @@ pub fn exec(f: &mut TrapFrame, mut d: Arc<Dentry>, name: Vec<u8>, mut argv: Vec<
         plat.push(0);
         let platform = push(&mut sp, &plat)?;
         sp &= !15;
-        let mut rnd = arch::random().to_le_bytes().to_vec();
-        rnd.extend_from_slice(&arch::random().to_le_bytes());
+        let mut rnd = [0; 16];
+        random::fill(&mut rnd);
         let random = push(&mut sp, &rnd)?;
         let phdr = elf
             .segs

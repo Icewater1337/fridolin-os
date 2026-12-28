@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # Random and malformed input against every kernel call. Nothing here may stop
 # the system. usage: fuzz.py seconds [seed]
-import ctypes, os, random, resource, signal, sys, time, platform, tempfile
+import ctypes, os, random, resource, signal, sys, threading, time, platform, tempfile
 C = ctypes.CDLL(None, use_errno=True)
 X86 = platform.machine() == "x86_64"
 seconds, seed = float(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else int(time.time())
@@ -30,6 +30,13 @@ def one(s):
         if k == 9:                                          # numbers and pointers inside the buffer, for structures
             ctypes.memmove(base + 8 * r.randrange(8000), ctypes.byref(ctypes.c_uint64(r.choice(odd + [base + r.randrange(65536)]))), 8); return base + 8 * r.randrange(8000)
         return r.choice(odd)
+    if s % 4 == 0:
+        # Another thread changes the same memory while the kernel reads it.
+        q = random.Random(s); words = [(base + 8 * q.randrange(8000), ctypes.byref(ctypes.c_uint64(q.choice(odd + fds + [base + q.randrange(65536)])))) for _ in range(500)]; stop = time.time() + 0.1
+        def change():
+            while time.time() < stop:
+                for a, w in words: ctypes.memmove(a, w, 8)
+        threading.Thread(target=change, daemon=True).start()
     f = open("/dev/shm/last-%d" % (s % 8), "w", buffering=1) if len(sys.argv) > 3 else None
     for _ in range(400):
         n = r.randrange(TOP)

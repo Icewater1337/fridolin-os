@@ -96,7 +96,7 @@ static NEXT_PORT: Global<u16> = Global::new(0);
 fn free_port(used: impl Fn(u16) -> bool) -> Res<u16> {
     let n = NEXT_PORT.get();
     if *n == 0 {
-        *n = 32768 + (crate::arch::random() % 20000) as u16;
+        *n = 32768 + (crate::random::number() % 20000) as u16;
     }
     for _ in 0..28000 {
         *n = if *n >= 60999 { 32768 } else { *n + 1 };

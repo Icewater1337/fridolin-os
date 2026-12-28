@@ -1,6 +1,5 @@
 //! The devices every PC has: serial port, clocks, interrupt controller.
 use super::*;
-use crate::sync::Mutex;
 
 pub const TIMER_VECTOR: usize = 0x40;
 pub const SERIAL_VECTOR: usize = 0x41;
@@ -229,32 +228,38 @@ pub fn restart() -> ! {
         }
     }
 }
-static MIX: Mutex<u64> = Mutex::new(0x9e37_79b9_7f4a_7c15);
-/// Random bits: the processor's generator, stirred with the clock.
-pub fn random() -> u64 {
-    let mut v = tsc();
-    if cpuid_has_rdrand() {
-        let mut r: u64;
-        let mut ok: u8;
-        for _ in 0..32 {
-            unsafe { asm!("rdrand {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack)) };
-            if ok != 0 {
-                v ^= r;
-                break;
+/// A counter that runs as fast as the processor.
+pub fn cycles() -> u64 {
+    tsc()
+}
+/// 64 bits from the processor's own generator, if it has one. Always the
+/// 64-bit instruction: AMD's Zen 5 processors have a fault in which the shorter
+/// ones report success and deliver zero (AMD-SB-7055).
+pub fn hardware_random() -> Option<u64> {
+    static HAS: Var<(bool, bool, bool)> = Var::new((false, false, false));
+    if !HAS.get().0 {
+        HAS.set((true, cpuid(7, 0)[1] >> 18 & 1 != 0, cpuid(1, 0)[2] >> 30 & 1 != 0));
+    }
+    let (_, seed, rand) = HAS.get();
+    for _ in 0..64 {
+        let (mut r, mut ok) = (0u64, 0u8);
+        unsafe {
+            if seed {
+                asm!("rdseed {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack));
+            }
+            if ok == 0 && rand {
+                asm!("rdrand {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack));
             }
         }
+        if ok != 0 && r != 0 && r != u64::MAX {
+            return Some(r);
+        }
+        if !seed && !rand {
+            return None;
+        }
+        core::hint::spin_loop();
     }
-    let mut m = MIX.lock();
-    *m = (*m ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    *m ^= *m >> 32;
-    *m ^ v
-}
-fn cpuid_has_rdrand() -> bool {
-    static HAS: Var<u8> = Var::new(0);
-    if HAS.get() == 0 {
-        HAS.set(1 + (cpuid(1, 0)[2] >> 30 & 1) as u8);
-    }
-    HAS.get() == 2
+    None
 }
 pub fn cpuinfo() -> alloc::string::String {
     let mut name = alloc::vec::Vec::new();

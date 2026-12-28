@@ -183,6 +183,17 @@ pub fn yield_now(last: bool) {
     drop(t);
     pick();
 }
+/// For work inside the kernel that takes long: lets others in, and says
+/// whether the caller should come to an end. Only where no lock is held and
+/// nothing looked at before still has to be true.
+pub fn breathe() -> bool {
+    if need_resched() {
+        yield_now(false);
+    } else {
+        smp::let_in();
+    }
+    current().interrupted()
+}
 /// A thread that sleeps for a time may sleep a little longer. Without that,
 /// one that asks for a microsecond again and again takes the processor from
 /// the thread it waits for. Linux uses the same 50 microseconds.

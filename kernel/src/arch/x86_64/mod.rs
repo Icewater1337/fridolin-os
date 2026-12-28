@@ -101,6 +101,7 @@ extern "C" {
     fn x86_switch(save: *mut usize, sp: usize);
     fn x86_ucopy(dst: usize, src: usize, len: usize) -> usize;
     fn x86_uzero(dst: usize, len: usize) -> usize;
+    fn x86_uload(p: usize, seen: *mut u32) -> usize;
     fn x86_ucmpxchg(p: usize, old: u32, new: u32, seen: *mut u32) -> usize;
     fn x86_ucopy_fixup();
     static __ucopy_start: u8;
@@ -549,6 +550,16 @@ pub fn copy_user(dst: usize, src: usize, len: usize) -> usize {
 }
 pub fn zero_user(dst: usize, len: usize) -> usize {
     with_access(|| unsafe { x86_uzero(dst, len) })
+}
+/// A number in one piece, whatever other threads do to it meanwhile.
+pub fn load_user(p: usize) -> Res<u32> {
+    crate::mm::user::check(p, 4)?;
+    let mut v = 0;
+    if with_access(|| unsafe { x86_uload(p, &mut v) }) == 0 {
+        Ok(v)
+    } else {
+        Err(EFAULT)
+    }
 }
 pub fn cmpxchg_user(p: usize, old: u32, new: u32) -> Res<u32> {
     crate::mm::user::check(p, 4)?;

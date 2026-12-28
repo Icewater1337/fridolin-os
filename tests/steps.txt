@@ -1,16 +1,20 @@
 # The checks, cheapest first: name, seconds allowed under emulation, command.
 # Each runs in a virtual machine of its own; exit status 0 is a pass.
+# "cpus=N" gives the machine that many processors, whatever is usual.
 # "host:" marks one that starts the system itself, from outside.
 # @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take.
 boot            40   true
 shell           90   /tests/shell.sh
 calls          120   python3 /tests/calls.py
+many           150   cpus=4 python3 /tests/many.py 3
+random          90   python3 /tests/random.py
 typing          90   python3 /tests/typing.py
 console        240   host: python3 tests/console.py @ARCH@
 git            100   /tests/git.sh
 node            90   node /tests/node.js
 memory         120   /tests/memory.sh
 fuzz           120   python3 /tests/fuzz.py 45
+fuzz-many      120   cpus=4 python3 /tests/fuzz.py 45
 claude         @TIME@ /tests/claude-run/scripted.sh @RUNS@
 claude-terminal 120  SLOW=3 /tests/claude-run/interactive.sh
 claude-mcp      90   /tests/claude-run/mcp.sh

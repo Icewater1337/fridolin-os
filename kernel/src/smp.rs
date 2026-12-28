@@ -129,6 +129,14 @@ pub fn leave() {
     TAKEN.store(false, Release);
 }
 
+/// Lets a processor in that waits, if there is one.
+pub fn let_in() {
+    if URGENT.load(Relaxed) != 0 {
+        leave();
+        enter();
+    }
+}
+
 // ---- messages ----
 /// Makes another processor come into the kernel, if it is not on its way.
 pub fn kick(c: &Cpu) {

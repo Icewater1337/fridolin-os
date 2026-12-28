@@ -1,10 +1,9 @@
-//! /dev: the small character devices, and random numbers.
-use crate::arch;
+//! /dev: the small character devices.
 use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::{self, Dentry, New};
 use crate::mm::user::Buf;
-use crate::sync::Mutex;
+use crate::random;
 use crate::tty;
 use alloc::sync::Arc;
 
@@ -43,7 +42,7 @@ impl Ops for Mem {
     fn read(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
         match self.0 {
             3 | 11 => Ok(0),
-            8 | 9 => fill_random(buf),
+            8 | 9 => random::read(buf),
             _ => {
                 let n = buf.left();
                 buf.put_zeros(n)
@@ -57,6 +56,13 @@ impl Ops for Mem {
                 let b = buf.take_all()?;
                 print!("{}", alloc::string::String::from_utf8_lossy(&b));
                 Ok(b.len())
+            }
+            8 | 9 => {
+                // Welcome, but who writes it may know it: it counts for nothing.
+                let mut b = [0; 512];
+                let n = buf.take(&mut b)?;
+                random::add(&b[..n], 0);
+                Ok(n)
             }
             _ => {
                 let n = buf.left();
@@ -78,61 +84,4 @@ impl Ops for Mem {
     fn any(&self) -> &dyn core::any::Any {
         self
     }
-}
-
-// Random numbers come from ChaCha20 (RFC 8439), keyed from the processor's
-// generator and the clock, and keyed anew from its own output every time.
-static KEY: Mutex<([u32; 8], bool)> = Mutex::new(([0; 8], false));
-fn block(key: &[u32; 8], n: u64) -> [u32; 16] {
-    let mut s = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574, 0, 0, 0, 0, 0, 0, 0, 0, n as u32, (n >> 32) as u32, 0, 0];
-    s[4..12].copy_from_slice(key);
-    let start = s;
-    let mut quarter = |a: usize, b: usize, c: usize, d: usize| {
-        for (x, y, z, r) in [(a, b, d, 16), (c, d, b, 12), (a, b, d, 8), (c, d, b, 7)] {
-            s[x] = s[x].wrapping_add(s[y]);
-            s[z] = (s[z] ^ s[x]).rotate_left(r);
-        }
-    };
-    for _ in 0..10 {
-        quarter(0, 4, 8, 12);
-        quarter(1, 5, 9, 13);
-        quarter(2, 6, 10, 14);
-        quarter(3, 7, 11, 15);
-        quarter(0, 5, 10, 15);
-        quarter(1, 6, 11, 12);
-        quarter(2, 7, 8, 13);
-        quarter(3, 4, 9, 14);
-    }
-    for i in 0..16 {
-        s[i] = s[i].wrapping_add(start[i]);
-    }
-    s
-}
-pub fn fill_random(buf: &mut Buf) -> Res {
-    let mut key = {
-        let mut k = KEY.lock();
-        for i in 0..4 {
-            let r = arch::random();
-            k.0[2 * i] ^= r as u32;
-            k.0[2 * i + 1] ^= (r >> 32) as u32;
-        }
-        k.1 = true;
-        k.0
-    };
-    let mut done = 0;
-    let mut n = 1;
-    let next = block(&key, 0);
-    while buf.left() > 0 {
-        let b = block(&key, n);
-        let b = unsafe { core::slice::from_raw_parts(b.as_ptr() as *const u8, 64) };
-        match buf.put(&b[..buf.left().min(64)]) {
-            Ok(k) => done += k,
-            Err(e) if done == 0 => return Err(e),
-            Err(_) => break,
-        }
-        n += 1;
-    }
-    KEY.lock().0.copy_from_slice(&next[..8]);
-    key.fill(0);
-    Ok(done)
 }

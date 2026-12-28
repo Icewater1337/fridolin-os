@@ -450,7 +450,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[2] & !7 != 0 {
                 return Err(EINVAL);
             }
-            crate::dev::fill_random(&mut user::Buf::user(a[0], a[1])?)
+            crate::random::read(&mut user::Buf::user(a[0], a[1])?)
         }
         reboot => match a[2] as u32 {
             _ if a[0] as u32 != 0xfee1_dead => Err(EINVAL),

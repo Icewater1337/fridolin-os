@@ -1,7 +1,6 @@
 //! The devices of QEMU's "virt" machine: serial port, clocks, interrupt
 //! controller (version 3), power.
 use super::*;
-use crate::sync::Mutex;
 
 const UART: usize = 0x0900_0000;
 const RTC: usize = 0x0901_0000;
@@ -179,21 +178,20 @@ pub fn restart() -> ! {
         unsafe { asm!("wfi") };
     }
 }
-pub static MIX: Mutex<u64> = Mutex::new(0x9e37_79b9_7f4a_7c15);
-/// Random bits: the start value from the machine, the processor's generator
-/// where there is one, stirred with the clock.
-pub fn random() -> u64 {
-    let mut v = ticks();
-    if sysreg!("id_aa64isar0_el1") >> 60 != 0 {
-        v ^= sysreg!("S3_3_C2_C4_0") as u64;
+/// The fastest counter there is.
+pub fn cycles() -> u64 {
+    ticks()
+}
+/// 64 bits from the processor's own generator, if it has one.
+pub fn hardware_random() -> Option<u64> {
+    if sysreg!("id_aa64isar0_el1") >> 60 == 0 {
+        return None;
     }
-    let mut m = MIX.lock();
-    *m = (*m ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    *m ^= *m >> 32;
-    let mut z = (*m).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ z >> 31
+    (0..64).find_map(|_| {
+        let (r, ok): (u64, u64);
+        unsafe { asm!("mrs {}, S3_3_C2_C4_1", "cset {}, ne", out(reg) r, out(reg) ok, options(nomem, nostack)) };
+        (ok != 0 && r != 0).then_some(r)
+    })
 }
 /// What this processor can do: (bit in AT_HWCAP, name).
 fn abilities() -> alloc::vec::Vec<(u32, &'static str)> {

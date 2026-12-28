@@ -14,7 +14,7 @@ mod machine;
 pub mod pte;
 mod sig;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
-pub use machine::{clocks_init, console_put, cpuinfo, hwcaps, idle, irq_off, now, power_off, random, restart, set_timer, stop_others, wall_clock};
+pub use machine::{clocks_init, console_put, cpuinfo, cycles, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
 use super::{PhysAddr, USER_TOP};
@@ -98,6 +98,7 @@ extern "C" {
     fn arm_fpu_load(p: *const u8);
     fn arm_ucopy(dst: usize, src: usize, len: usize) -> usize;
     fn arm_uzero(dst: usize, len: usize) -> usize;
+    fn arm_uload(p: usize, seen: *mut u32) -> usize;
     fn arm_ucmpxchg(p: usize, old: u32, new: u32, seen: *mut u32) -> usize;
     fn arm_ucopy_fixup();
     static __ucopy_start: u8;
@@ -340,7 +341,10 @@ fn new_number() -> u64 {
                 let s = slot(c.root.get());
                 *s = (GENERATION.get() << 16 | *s >> 1 & 0xffff) << 1;
             }
-            unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+            // Nor may this processor go on filling its memory under the number
+            // of the program before: the empty tables have number 0, which
+            // nobody else gets.
+            unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1is", "dsb ish", "isb", in(reg) EMPTY.get(), options(nostack)) };
         }
         let n = NUMBER.get();
         let taken = |c: &Cpu| c.id.get() != smp::me().id.get() && *slot(c.root.get()) >> 1 & 0xffff == n;
@@ -439,6 +443,19 @@ pub fn copy_user(dst: usize, src: usize, len: usize) -> usize {
 pub fn zero_user(dst: usize, len: usize) -> usize {
     with_access(|| unsafe { arm_uzero(dst, len) })
 }
+/// A number in one piece, whatever other threads do to it meanwhile.
+pub fn load_user(p: usize) -> Res<u32> {
+    user::check(p, 4)?;
+    if p % 4 != 0 {
+        return Err(EINVAL);
+    }
+    let mut v = 0;
+    if with_access(|| unsafe { arm_uload(p, &mut v) }) == 0 {
+        Ok(v)
+    } else {
+        Err(EFAULT)
+    }
+}
 pub fn cmpxchg_user(p: usize, old: u32, new: u32) -> Res<u32> {
     user::check(p, 4)?;
     if p % 4 != 0 {
@@ -503,6 +520,9 @@ pub fn interrupt_cpu(c: &Cpu, what: usize) {
 }
 static COUNT: Var<usize> = Var::new(1);
 pub fn cpu_count() -> usize {
+    if let Some(n) = crate::option("numbers").and_then(|n| n.parse::<u64>().ok()) {
+        MANY.set(n.clamp(smp::MAX as u64 + 2, MANY.get()));
+    }
     COUNT.get()
 }
 // What a starting processor finds before it can find anything else.
@@ -582,10 +602,8 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
                         len = v.iter().position(|&b| b == 0).unwrap_or(v.len()).min(line.len());
                         line[..len].copy_from_slice(&v[..len]);
                     }
-                    b"rng-seed" => {
-                        let mut m = machine::MIX.lock();
-                        v.chunks(8).for_each(|c| *m = m.rotate_left(17).wrapping_mul(0xff51_afd7_ed55_8ccd) ^ num(c) as u64);
-                    }
+                    // Chance from the machine below, 32 bytes or more.
+                    b"rng-seed" => crate::random::add(v, 8 * v.len()),
                     _ => {}
                 }
             }

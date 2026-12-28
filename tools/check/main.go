@@ -19,18 +19,20 @@ import (
 
 type step struct {
 	name, command string
-	seconds       int
+	seconds, cpus int
 }
 
 func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	runs := flag.Int("runs", 3, "runs of Claude Code in a row")
-	jobs := flag.Int("j", 0, "machines at once, 0 for half the processors, at most 5")
+	jobs := flag.Int("j", 0, "machines at once, 0 for as many as fill half the processors")
+	cpus := flag.Int("cpus", 2, "processors of each machine that does not say otherwise")
 	mem := flag.String("mem", "2G", "memory of each machine")
+	more := flag.String("append", "", "more options for the kernel")
 	flag.Parse()
 	only := flag.Args()
 	if *jobs < 1 {
-		*jobs = max(1, min(runtime.NumCPU()/2, 5))
+		*jobs = max(1, (runtime.NumCPU()/2+*cpus-1) / *cpus)
 	}
 
 	f, err := os.Open("tests/steps.txt")
@@ -49,7 +51,14 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n})
+			own := *cpus
+			if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
+				if own, err = strconv.Atoi(c); err != nil {
+					fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
+				}
+				w = append(w[:2], w[3:]...)
+			}
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own})
 		}
 	}
 	if len(steps) == 0 {
@@ -59,7 +68,7 @@ func main() {
 	if err := os.MkdirAll(logs, 0o755); err != nil {
 		fail(err)
 	}
-	fmt.Printf("%d checks on %s, %d at once, logs in %s\n", len(steps), *arch, *jobs, logs)
+	fmt.Printf("%d checks on %s, %d at once with %d processors each, logs in %s\n", len(steps), *arch, *jobs, *cpus, logs)
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	slots := make(chan bool, *jobs)
@@ -77,7 +86,7 @@ func main() {
 				fail(err)
 			}
 			defer log.Close()
-			c := exec.Command("out/vm", "-arch", *arch, "-mem", *mem, "-time", strconv.Itoa(s.seconds), "-job", s.command)
+			c := exec.Command("out/vm", "-arch", *arch, "-mem", *mem, "-cpus", strconv.Itoa(s.cpus), "-append", *more, "-time", strconv.Itoa(s.seconds), "-job", s.command)
 			if own, ok := strings.CutPrefix(s.command, "host: "); ok {
 				// Ends with an error of its own when it takes too long.
 				a := strings.Fields(own)

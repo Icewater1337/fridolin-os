@@ -338,6 +338,14 @@ x86_uzero:                      // (dst, len) -> bytes not cleared
     rep stosb
     movq %rcx, %rax
     ret
+// (ptr, out *value) -> 0, or not 0 after a fault
+.global x86_uload
+x86_uload:
+    movl $1, %ecx
+    movl (%rdi), %eax
+    movl %eax, (%rsi)
+    xorl %eax, %eax
+    ret
 // (ptr, expected, new, out *old) -> 0, or not 0 after a fault
 .global x86_ucmpxchg
 x86_ucmpxchg:
