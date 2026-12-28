@@ -1,0 +1,30 @@
+# Two questions for milestone 0, started by hand: do GitHub's ordinary Linux
+# machines offer /dev/kvm to this repository, and which kernel calls do the
+# x86-64 programs make?
+name: probe
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: KVM and processor
+        run: |
+          mkdir -p out
+          { ls -l /dev/kvm; nproc; free -h; uname -r; grep -m1 'model name' /proc/cpuinfo; grep -m1 flags /proc/cpuinfo; } 2>&1 | tee out/machine.txt
+      - name: Record kernel calls
+        run: |
+          docker build -q -t root image
+          docker run --rm --cap-add SYS_PTRACE -v "$PWD/tests/claude-run:/s:ro" -v "$PWD/out:/t" root bash /s/record.sh 2>&1 | tee out/record.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recording
+          path: out
+          retention-days: 7
