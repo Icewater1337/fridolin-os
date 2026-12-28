@@ -64,7 +64,7 @@ pub fn clone(f: &TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             Clone {
                 flags,
                 signal: sig as i32,
-                stack: (stack + size) as usize,
+                stack: stack.wrapping_add(size) as usize,
                 parent_tid: ptid as usize,
                 child_tid: ctid as usize,
                 tls: tls as usize,
@@ -89,6 +89,7 @@ pub fn wait4(pid: i32, status: usize, options: u32, ru: usize) -> Res {
     let who = match pid {
         -1 => Who::Any,
         0 => Who::Group(sched::current().proc.pgid.get()),
+        i32::MIN => return Err(ESRCH),
         p if p < 0 => Who::Group(-p),
         p => Who::Pid(p),
     };

@@ -398,8 +398,8 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         s.mask &= !UNBLOCKABLE;
         (old, s.alt)
     };
-    let on_alt = alt.size > 0 && f.sp() > alt.sp && f.sp() <= alt.sp + alt.size;
-    let sp = if a.flags & SA_ONSTACK != 0 && alt.size > 0 && !on_alt { alt.sp + alt.size } else { f.sp() - arch::RED_ZONE };
+    let on_alt = f.sp() > alt.sp && f.sp() - alt.sp <= alt.size;
+    let sp = if a.flags & SA_ONSTACK != 0 && alt.size > 0 && !on_alt { alt.sp.wrapping_add(alt.size) } else { f.sp().wrapping_sub(arch::RED_ZONE) };
     let shown = Alt { flags: if on_alt { 1 } else { alt.flags }, ..alt };
     if arch::push_signal(f, t, &i, &a, old, sp, &shown).is_err() {
         // No room for the handler's stack frame: the process ends.
@@ -449,6 +449,7 @@ pub struct Timer {
 #[derive(Default)]
 pub struct TimerState {
     pub next: Option<TimerId>,
+    pub due: u64,
     pub every: u64,
     pub overruns: i32,
 }
@@ -476,6 +477,7 @@ impl Timer {
         let id = first.map(|at| time::add(at, What::Ring(self.clone())));
         let mut s = self.state.lock();
         s.next = id;
+        s.due = first.unwrap_or(0);
         s.every = every;
         s.overruns = 0;
         old
@@ -488,17 +490,15 @@ impl Timer {
 impl Alarm for Timer {
     fn ring(self: Arc<Self>) {
         let Some(p) = self.owner.upgrade() else { return };
-        let (at, every) = {
-            let mut s = self.state.lock();
-            (s.next.take().map_or(0, |n| n.0), s.every)
-        };
         let mut over = 0;
-        if every > 0 {
-            let now = time::now();
-            let missed = now.saturating_sub(at) / every;
-            over = missed as i32;
-            let id = time::add(at.saturating_add((missed + 1).saturating_mul(every)), What::Ring(self.clone()));
-            self.state.lock().next = Some(id);
+        {
+            let mut s = self.state.lock();
+            s.next = None;
+            if s.every > 0 {
+                let (n, due, at) = time::again(s.due, s.every);
+                (over, s.due) = ((n - 1).min(i32::MAX as u64) as i32, due);
+                s.next = Some(time::add(at, What::Ring(self.clone())));
+            }
         }
         if self.signo == 0 {
             return;

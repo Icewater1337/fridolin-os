@@ -35,6 +35,9 @@ pub fn mmap(a: [usize; 6]) -> Res {
     if len == 0 || off % PAGE != 0 {
         return Err(EINVAL);
     }
+    if off > i64::MAX as usize - len.min(i64::MAX as usize) {
+        return Err(EOVERFLOW);
+    }
     let prot = (prot & 7) as u8;
     room(len)?;
     let back = if flags & 0x20 != 0 {

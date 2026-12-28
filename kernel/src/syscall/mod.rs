@@ -393,12 +393,12 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         rt_sigpending => signals::pending(a[0]),
         rt_sigsuspend => signals::suspend(a[0]),
         rt_sigtimedwait => signals::timedwait(a),
-        rt_sigqueueinfo => signals::queue(a[0] as i32, 0, a[1] as i32, a[2]),
-        rt_tgsigqueueinfo => signals::queue(a[0] as i32, a[1] as i32, a[2] as i32, a[3]),
+        rt_sigqueueinfo => signals::queue(a[0] as i32, None, a[1] as i32, a[2]),
+        rt_tgsigqueueinfo => signals::queue(a[0] as i32, Some(a[1] as i32), a[2] as i32, a[3]),
         sigaltstack => signals::altstack(f.sp(), a[0], a[1]),
         kill => signals::kill(a[0] as i32, a[1] as i32),
-        tkill => signals::tgkill(0, a[0] as i32, a[1] as i32),
-        tgkill => signals::tgkill(a[0] as i32, a[1] as i32, a[2] as i32),
+        tkill => signals::tgkill(None, a[0] as i32, a[1] as i32),
+        tgkill => signals::tgkill(Some(a[0] as i32), a[1] as i32, a[2] as i32),
         pidfd_send_signal => signals::pidfd_send(a[0], a[1] as i32),
         signalfd => signals::signalfd(a[0] as i32, a[1], 0),
         signalfd4 => signals::signalfd(a[0] as i32, a[1], a[3] as u32),
@@ -427,7 +427,12 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[0] != 0 {
                 return Err(EINVAL);
             }
-            time::set_real(time::get_spec(a[1])? as i64);
+            // Far enough from the end of the count that it never gets there.
+            let t = time::get_spec(a[1])?;
+            if t > i64::MAX as u64 / 2 {
+                return Err(EINVAL);
+            }
+            time::set_real(t as i64);
             Ok(0)
         }
         gettimeofday => {

@@ -441,7 +441,7 @@ impl Space {
     }
     pub fn remap(&self, old: usize, old_len: usize, new_len: usize, may_move: bool, fixed: Option<usize>) -> Res<usize> {
         let (old_len, new_len) = (page_up(old_len), page_up(new_len));
-        if old % PAGE != 0 || new_len == 0 || new_len > USER_TOP || old > USER_TOP - old_len {
+        if old % PAGE != 0 || new_len == 0 || new_len > USER_TOP || old_len > USER_TOP || old > USER_TOP - old_len {
             return Err(EINVAL);
         }
         let mut i = self.inner.lock();

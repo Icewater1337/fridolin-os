@@ -77,7 +77,7 @@ fn parse(i: &Arc<dyn Inode>) -> Res<Elf> {
         }
         if s.kind == 1 {
             let end = s.va.checked_add(s.mem).ok_or(ENOEXEC)?;
-            if s.file > s.mem || end > arch::USER_TOP || s.va % PAGE != s.off as usize % PAGE {
+            if s.file > s.mem || end > arch::USER_TOP || s.off > i64::MAX as u64 - s.file as u64 || s.va % PAGE != s.off as usize % PAGE {
                 return Err(ENOEXEC);
             }
             if s.mem > 0 {

@@ -27,7 +27,7 @@ pub fn push_signal(f: &mut TrapFrame, t: &Thread, i: &Info, a: &Action, mask: u6
     user::put(fp.wrapping_add(size), 0x4650_5845u32)?;
     b[464..512].fill(0);
 
-    let at = (fp.checked_sub(440).ok_or(EFAULT)? & !15) - 8;
+    let at = (fp.checked_sub(440).ok_or(EFAULT)? & !15).checked_sub(8).ok_or(EFAULT)?;
     let mut w = [0usize; 39];
     w[0] = a.restorer;
     w[1] = 7; // extended state present, stack segment valid

@@ -231,10 +231,14 @@ fn range_lock(f: &Arc<File>, cmd: i32, arg: usize) -> Res {
         2 => f.dentry.inode.stat().size as i64,
         _ => return Err(EINVAL),
     };
-    let mut s = base.checked_add(start).ok_or(EOVERFLOW)?;
-    let mut e = if len == 0 { i64::MAX } else { s.checked_add(len - 1).ok_or(EOVERFLOW)? };
-    if len < 0 {
-        (s, e) = (s + len, s - 1);
+    let at = base as i128 + start as i128;
+    let (s, e) = match len {
+        0 => (at, i64::MAX as i128),
+        l if l > 0 => (at, at + l as i128 - 1),
+        l => (at + l as i128, at - 1),
+    };
+    if s > i64::MAX as i128 || e > i64::MAX as i128 {
+        return Err(EOVERFLOW);
     }
     if s < 0 {
         return Err(EINVAL);

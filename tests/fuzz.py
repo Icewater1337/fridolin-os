@@ -39,18 +39,20 @@ def one(s):
         # Signals only to itself and its own group.
         if n in ((62, 129, 200, 234, 297) if X86 else (129, 130, 131, 138, 240)): a[0] = r.choice([0, os.getpid()])
         C.syscall(ctypes.c_long(n), *[ctypes.c_ulong(x) for x in a])
+# Random calls also set the clock, so time is measured with the other one.
+time.time = time.monotonic
 end = time.time() + seconds; count = 0; live = {}
 while time.time() < end or live:
-    while len(live) < 4 and time.time() < end:
+    while len(live) < 8 and time.time() < end:
         s = seed + count; count += 1; p = os.fork()
         if p == 0:
             try:
-                signal.alarm(3); d = os.open("/dev/null", os.O_RDWR); [os.dup2(d, i) for i in range(3)]; one(s)
+                signal.signal(signal.SIGALRM, lambda *_: None); signal.setitimer(signal.ITIMER_REAL, 0.2, 0.2); d = os.open("/dev/null", os.O_RDWR); [os.dup2(d, i) for i in range(3)]; one(s)
             finally: os._exit(0)
         live[p] = time.time()
     time.sleep(0.01)
     for p, t in list(live.items()):
-        if time.time() - t > 5:
+        if time.time() - t > 3:
             for q in (-p, p):
                 try: os.kill(q, 9)
                 except OSError: pass

@@ -66,6 +66,7 @@ impl Ops for Counter {
 #[derive(Default)]
 struct TimerState {
     next: Option<TimerId>,
+    due: u64,
     every: u64,
     ticks: u64,
 }
@@ -77,17 +78,16 @@ struct TimerFd {
 struct TimerFront(Arc<TimerFd>);
 impl Alarm for TimerFd {
     fn ring(self: Arc<Self>) {
-        let (at, every) = {
-            let mut s = self.s.lock();
-            (s.next.take().map_or(0, |n| n.0), s.every)
-        };
-        let mut n = 1;
-        if every > 0 {
-            n += time::now().saturating_sub(at) / every;
-            let id = time::add(at.saturating_add(n.saturating_mul(every)), What::Ring(self.clone()));
-            self.s.lock().next = Some(id);
+        let mut s = self.s.lock();
+        s.next = None;
+        let mut times = 1;
+        if s.every > 0 {
+            let (n, due, at) = time::again(s.due, s.every);
+            (times, s.due) = (n, due);
+            s.next = Some(time::add(at, What::Ring(self.clone())));
         }
-        self.s.lock().ticks += n;
+        s.ticks = s.ticks.saturating_add(times);
+        drop(s);
         self.q.wake();
     }
 }
@@ -110,11 +110,9 @@ pub fn timerfd_set(f: &File, new: Option<(u64, u64, bool)>) -> Res<(u64, u64)> {
         if let Some(p) = prev {
             time::remove(p);
         }
-        let next = (first != 0).then(|| {
-            let at = if absolute { time::to_mono(t.clock, first) } else { time::now().saturating_add(first) };
-            time::add(at, What::Ring(t.clone()))
-        });
-        *t.s.lock() = TimerState { next, every, ticks: 0 };
+        let due = if absolute { time::to_mono(t.clock, first) } else { time::now().saturating_add(first) };
+        let next = (first != 0).then(|| time::add(due, What::Ring(t.clone())));
+        *t.s.lock() = TimerState { next, due, every, ticks: 0 };
     }
     Ok(old)
 }

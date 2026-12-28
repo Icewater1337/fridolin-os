@@ -75,7 +75,9 @@ pub fn arm() {
     let mut end = if QUEUE.get().is_empty() { u64::MAX } else { SLICE_END.get() };
     for c in &current().proc.cpu_clocks {
         if c.get().0 > 0 {
-            end = end.min(current().started.get() + c.get().0);
+            // Not at once, or the program would never get to run.
+            let due = current().started.get().saturating_add(c.get().0);
+            end = end.min(due.max(time::now() + 50_000));
         }
     }
     time::arm((end != u64::MAX).then_some(end));

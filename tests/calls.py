@@ -11,8 +11,8 @@ C.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 C.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 C.sbrk.restype = ctypes.c_void_p; C.sbrk.argtypes = [ctypes.c_long]
 X86 = platform.machine() == "x86_64"
-NR = dict(futex=202, set_robust_list=273, tgkill=234, gettid=186, close_range=436, clone3=435, pidfd_open=434, renameat2=316, statx=332, membarrier=324) if X86 else \
-     dict(futex=98, set_robust_list=99, tgkill=131, gettid=178, close_range=436, clone3=435, pidfd_open=434, renameat2=276, statx=291, membarrier=283)
+NR = dict(futex=202, set_robust_list=273, tgkill=234, gettid=186, close_range=436, clone3=435, pidfd_open=434, renameat2=316, statx=332, membarrier=324, kill=62, wait4=61, tkill=200, queue=129) if X86 else \
+     dict(futex=98, set_robust_list=99, tgkill=131, gettid=178, close_range=436, clone3=435, pidfd_open=434, renameat2=276, statx=291, membarrier=283, kill=129, wait4=260, tkill=130, queue=138)
 P = 4096; R, W, X = 1, 2, 4; SHARED, PRIVATE, FIXED, ANON, NOREPLACE = 1, 2, 16, 32, 0x100000
 FAILED = 2**64 - 1
 
@@ -140,6 +140,41 @@ def signals_with_values():
     need([g.si_signo for g in got].count(signal.SIGRTMIN) == 3 and got[0].si_pid == os.getpid())
     need(signal.sigtimedwait([signal.SIGRTMIN, signal.SIGUSR1], 0.01) is None)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGRTMIN, signal.SIGUSR1])
+@test
+def signals_refused():
+    low = -2**31; me = os.getpid(); need(syscall("kill", low, 0) == -errno.ESRCH); need(syscall("wait4", low, 0, 1, 0) == -errno.ESRCH)
+    need(syscall("tgkill", 0, me, 0) == -errno.EINVAL); need(syscall("tgkill", me, 0, 0) == -errno.EINVAL); need(syscall("tkill", 0, 0) == -errno.EINVAL)
+    info = ctypes.create_string_buffer(128)
+    def stranger():
+        os.setresuid(65534, 65534, 65534)
+        for code in (-1, 0, -6): struct.pack_into("iii", info, 0, 12, 0, code); need(syscall("queue", me, 12, info) == -errno.EPERM, f"code {code}")
+        need(syscall("kill", me, 12) == -errno.EPERM)
+    need(child(stranger) == 0)
+    def forged(): struct.pack_into("iii", info, 0, 12, 0, 0); need(syscall("queue", me, 12, info) == -errno.EPERM)
+    need(child(forged) == 0)
+@test
+def absurd_numbers():
+    # None of these may do more than fail.
+    big = [2**64 - 1, 2**64 - 4096, 2**63 - 1, 2**63, 2**63 - 4096, 2**64 - 17, 2**48]
+    C.mremap.restype = ctypes.c_void_p; f = os.memfd_create("x"); os.ftruncate(f, 8192); a = new(2); s = socket.socket(socket.AF_UNIX); h = ctypes.create_string_buffer(256); at = ctypes.addressof(h)
+    for x in big:
+        need(C.mremap(a, x, P, 1, None) == FAILED); C.mmap(None, 2 * P, R, PRIVATE, f, ctypes.c_long(x)); C.mmap(None, x, R, PRIVATE | ANON, -1, 0); C.munmap(x & ~4095, x); C.mprotect(x & ~4095, x, R)
+        struct.pack_into("QQQQQQQ", h, 0, 0, 0, 0, 0, at + 100, x, 0); struct.pack_into("Qii", h, 100, x, 1, 1); need(C.sendmsg(s.fileno(), h, 0) == -1)
+        for l in big: struct.pack_into("hhqqi", h, 0, 0, 0, x - 2**64 if x >= 2**63 else x, l - 2**64 if l >= 2**63 else l, 0); C.fcntl(f, 5, h)
+        def stack():
+            signal.signal(signal.SIGUSR1, lambda *_: None); C.sigaltstack(struct.pack("QiQ", 4096, 0, x), None); C.sigaltstack(None, h); os.kill(os.getpid(), signal.SIGUSR1)
+        child(stack)
+        def times():
+            for w in (0, 1, 2): C.setitimer(w, struct.pack("qqqq", x & (2**63 - 1), 999999, x & (2**63 - 1), 999999), None); C.setitimer(w, h, None)
+        need(child(times) == 0)
+    need(C.munmap(a, 2 * P) == 0)
+    # A timer that is always due must leave time for others.
+    def storm():
+        signal.signal(signal.SIGALRM, signal.SIG_IGN); t = C.timerfd_create(1, 0); need(C.timerfd_settime(t, 0, struct.pack("qqqq", 0, 1, 0, 1), None) == 0)
+        e = time.monotonic() + 0.1; n = 0
+        while time.monotonic() < e: n += 1
+        need(n > 2000, f"only {n} rounds"); need(struct.unpack("Q", os.read(t, 8))[0] > 50_000_000)
+    need(child(storm) == 0)
 @test
 def futexes():
     m = mmap.mmap(-1, P); a = ctypes.addressof(ctypes.c_int.from_buffer(m)); ctypes.c_int.from_address(a).value = 5

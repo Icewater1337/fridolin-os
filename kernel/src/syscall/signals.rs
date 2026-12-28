@@ -98,6 +98,9 @@ fn may(p: &proc::Process) -> bool {
 }
 pub fn kill(pid: i32, s: i32) -> Res {
     valid(s)?;
+    if pid == i32::MIN {
+        return Err(ESRCH);
+    }
     let me = &sched::current().proc;
     let i = Info::kill(s, me.pid, 0);
     if pid > 0 {
@@ -128,26 +131,37 @@ pub fn kill(pid: i32, s: i32) -> Res {
         Err(if denied { EPERM } else { ESRCH })
     }
 }
-pub fn tgkill(pid: i32, tid: i32, s: i32) -> Res {
+/// Without `pid` it is the old call that takes any thread.
+pub fn tgkill(pid: Option<i32>, tid: i32, s: i32) -> Res {
     valid(s)?;
-    let t = proc::thread(tid).filter(|t| pid == 0 || t.proc.pid == pid).ok_or(ESRCH)?;
+    if tid <= 0 || pid.is_some_and(|p| p <= 0) {
+        return Err(EINVAL);
+    }
+    let t = proc::thread(tid).filter(|t| pid.is_none_or(|p| t.proc.pid == p)).ok_or(ESRCH)?;
     if !may(&t.proc) {
         return Err(EPERM);
     }
     signal::to_thread(&t, Info::kill(s, sched::current().proc.pid, -6));
     Ok(0)
 }
-pub fn queue(pid: i32, tid: i32, s: i32, at: usize) -> Res {
+pub fn queue(pid: i32, tid: Option<i32>, s: i32, at: usize) -> Res {
     valid(s)?;
+    if pid <= 0 || tid.is_some_and(|t| t <= 0) {
+        return Err(EINVAL);
+    }
     let w = user::get::<[u32; 8]>(at)?;
     let mut i = Info::kill(s, w[4] as i32, w[2] as i32);
     i.uid = w[5];
     i.value = w[6] as u64 | (w[7] as u64) << 32;
-    if tid != 0 {
-        let t = proc::thread(tid).filter(|t| t.proc.pid == pid).ok_or(ESRCH)?;
-        signal::to_thread(&t, i);
-    } else {
-        signal::to_process(&proc::process(pid).ok_or(ESRCH)?, i);
+    let p = proc::process(pid).ok_or(ESRCH)?;
+    // Only the kernel and `kill` may say that a signal is theirs.
+    let code = w[2] as i32;
+    if !may(&p) || (code >= 0 || code == -6) && pid != sched::current().proc.pid {
+        return Err(EPERM);
+    }
+    match tid {
+        Some(t) => signal::to_thread(&proc::thread(t).filter(|t| t.proc.pid == pid).ok_or(ESRCH)?, i),
+        None => signal::to_process(&p, i),
     }
     Ok(0)
 }
@@ -176,7 +190,7 @@ pub fn signalfd(fd: i32, mask: usize, flags: u32) -> Res {
 pub fn altstack(sp: usize, new: usize, old: usize) -> Res {
     let t = sched::current();
     let cur = t.sig.lock().alt;
-    let on = cur.size > 0 && sp > cur.sp && sp <= cur.sp + cur.size;
+    let on = sp > cur.sp && sp - cur.sp <= cur.size;
     let set = if new != 0 { Some(user::get::<[usize; 3]>(new)?) } else { None };
     if old != 0 {
         let fl = if cur.size == 0 { 2 } else { on as i32 };

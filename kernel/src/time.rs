@@ -47,6 +47,16 @@ pub fn add(at: u64, what: What) -> TimerId {
     TIMERS.lock().insert(id, what);
     id
 }
+/// For a repeating timer that rings now: how often it was due since the last
+/// time, when it is due next, and when to ring for that. It never rings more
+/// often than every 50 microseconds, or a program could keep the kernel busy
+/// with nothing else; what falls between is counted.
+pub fn again(due: u64, every: u64) -> (u64, u64, u64) {
+    let now = now();
+    let times = now.saturating_sub(due) / every + 1;
+    let next = due.saturating_add(times.saturating_mul(every));
+    (times, next, next.max(now + 50_000))
+}
 pub fn remove(id: TimerId) {
     let w = TIMERS.lock().remove(&id);
     drop(w);

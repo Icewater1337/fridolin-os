@@ -207,7 +207,7 @@ fn transfer(from: &File, to: &File, mut foff: Option<u64>, mut toff: Option<u64>
                 Err(e) => {
                     // What was read but not written goes back, if it can.
                     if foff.is_none() && from.ops.seekable() {
-                        from.pos.set(from.pos.get() - (n - put) as u64);
+                        from.pos.set(from.pos.get().saturating_sub((n - put) as u64));
                     }
                     return if done + put > 0 { Ok(done + put) } else { Err(e) };
                 }
