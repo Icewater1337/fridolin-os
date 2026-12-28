@@ -139,7 +139,7 @@ pub fn lseek(f: &File, off: i64, whence: u32) -> Res {
     if !f.ops.seekable() {
         return Err(ESPIPE);
     }
-    let size = f.dentry.inode.stat().size as i64;
+    let size = f.ops.size().unwrap_or_else(|| f.dentry.inode.stat().size) as i64;
     let base = match whence {
         0 => 0,
         1 => f.pos.get() as i64,

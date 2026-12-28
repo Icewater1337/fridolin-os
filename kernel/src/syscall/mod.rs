@@ -193,7 +193,10 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         truncate => files::truncate(a[0], a[1] as i64),
         ftruncate => files::ftruncate(a[0], a[1] as i64),
         fallocate => files::fallocate(a[0], a[1] as u32, a[2] as i64, a[3] as i64),
-        fsync | fdatasync | syncfs => file(a[0]).map(|_| 0),
+        fsync | fdatasync | syncfs => {
+            let f = file(a[0])?;
+            f.ops.sync(&f).map(|_| 0)
+        }
         sync => Ok(0),
         fadvise64 | readahead => file(a[0]).map(|_| 0),
         getxattr => files::getxattr(a[0], a[1], true),

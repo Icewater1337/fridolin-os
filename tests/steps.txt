@@ -1,13 +1,15 @@
 # The checks, cheapest first: name, seconds allowed under emulation, command.
 # Each runs in a virtual machine of its own; exit status 0 is a pass.
 # "cpus=N" gives the machine that many processors, whatever is usual.
+# "disk" gives it an empty disk.
 # "host:" marks one that starts the system itself, from outside.
 # @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take.
 boot            40   true
 shell           90   /tests/shell.sh
 calls          120   python3 /tests/calls.py
 many           150   cpus=4 python3 /tests/many.py 3
-random          90   python3 /tests/random.py
+chance          90   python3 /tests/chance.py
+disk            60   disk python3 /tests/disk.py
 typing          90   python3 /tests/typing.py
 console        240   host: python3 tests/console.py @ARCH@
 git            100   /tests/git.sh

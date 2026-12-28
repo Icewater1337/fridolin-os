@@ -68,6 +68,25 @@ pub fn until<T>(queues: impl Fn(&mut dyn FnMut(&WaitQueue)), deadline: Option<u6
     queues(&mut |q| q.remove(&w));
     r
 }
+/// Sleeps until `ready`, whatever happens. Only for what is sure to come soon,
+/// like the answer of a disk.
+pub fn surely(queue: &WaitQueue, mut ready: impl FnMut() -> bool) {
+    if ready() {
+        return;
+    }
+    let t = sched::current();
+    let w = Arc::new(Waiter::Thread(sched::current_arc()));
+    queue.add(&w);
+    loop {
+        t.state.set(State::Sleeping);
+        if ready() {
+            break;
+        }
+        sched::block(None);
+    }
+    t.state.set(State::Running);
+    queue.remove(&w);
+}
 /// The same for one queue and no time limit.
 pub fn on<T>(q: &WaitQueue, ready: impl FnMut() -> Option<T>) -> Res<T> {
     until(|add| add(q), None, ready)

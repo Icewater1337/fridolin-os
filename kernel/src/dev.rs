@@ -1,4 +1,8 @@
-//! /dev: the small character devices.
+//! Devices, and /dev with the small ones.
+pub mod disk;
+pub mod pci;
+pub mod virtio;
+
 use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::{self, Dentry, New};
@@ -21,6 +25,9 @@ pub fn populate() {
     ] {
         fs::make_node(&format!("/dev/{}", name), New::Node(fs::S_IFCHR, major << 8 | minor), 0o666);
     }
+    for (i, (name, _)) in disk::all().iter().enumerate() {
+        fs::make_node(&format!("/dev/{}", name), New::Node(fs::S_IFBLK, disk::MAJOR << 8 | 16 * i as u64), 0o600);
+    }
     fs::make_node("/dev/shm", New::Dir, 0o1777);
     fs::make_node("/dev/pts", New::Dir, 0o755);
     fs::mount(&fs::at("/dev/pts").unwrap(), Dentry::new(Arc::new(tty::PtsFolder), None, alloc::vec::Vec::new()));
@@ -28,9 +35,21 @@ pub fn populate() {
         fs::make_node(&format!("/dev/{}", name), New::Link(to.as_bytes()), 0o777);
     }
 }
+/// Finds the machine's devices. Before the other processors start: they get to
+/// know the devices' memory by then.
+pub fn start() {
+    for d in pci::find() {
+        match virtio::kind(&d) {
+            Some(2) => disk::start_virtual(&d),
+            Some(4) => virtio::ask_for_chance(&d),
+            _ => {}
+        }
+    }
+}
 pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
     Ok(match (rdev >> 8, rdev & 0xff) {
         (1, n @ (3 | 5 | 7 | 8 | 9 | 11)) => Arc::new(Mem(n as u8)),
+        (disk::MAJOR, n) => Arc::new(disk::Raw(disk::get(n as usize / 16).ok_or(ENXIO)?)),
         (5, 0) => return tty::open_own(flags),
         (5, 1) => return tty::open_console(flags),
         (5, 2) => return tty::open_ptmx(),

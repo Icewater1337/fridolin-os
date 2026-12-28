@@ -14,7 +14,7 @@ mod machine;
 pub mod pte;
 mod sig;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
-pub use machine::{clocks_init, console_put, cpuinfo, cycles, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
+pub use machine::{clocks_init, console_put, cpuinfo, cycles, enable_line, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
 use super::{PhysAddr, USER_TOP};
@@ -186,6 +186,7 @@ pub fn new_stack_frame(t: &Thread, f: &TrapFrame, sp: Option<usize>, tls: Option
 extern "C" fn arm_thread_begin(f: &mut TrapFrame) {
     sched::after_switch();
     if f.pc == 0 {
+        proc::kernel_job();
         crate::exec::init(f);
     }
     proc::before_user(f);
@@ -512,6 +513,59 @@ impl Tree<'_> {
     }
 }
 
+/// The devices' memory at `pa`, for the kernel.
+pub fn map_device(pa: usize, len: usize) -> usize {
+    const BIG: usize = 2 << 20;
+    let start = pa & !(BIG - 1);
+    let end = (pa + len).next_multiple_of(BIG);
+    ROOT.get().as_ref().expect("page tables").map_kernel(DIRECT + start, start, end - start, pte::Kernel::Device);
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+    phys_to_virt(pa)
+}
+/// One plain instruction each: a virtual machine has to be able to see from
+/// it what is meant.
+#[inline]
+pub unsafe fn device_read(a: usize, size: usize) -> u32 {
+    let v: u32;
+    match size {
+        1 => asm!("ldrb {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        2 => asm!("ldrh {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        _ => asm!("ldr {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+    }
+    v
+}
+#[inline]
+pub unsafe fn device_write(a: usize, size: usize, v: u32) {
+    match size {
+        1 => asm!("dmb osh", "strb {:w}, [{}]", in(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        2 => asm!("dmb osh", "strh {:w}, [{}]", in(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        _ => asm!("dmb osh", "str {:w}, [{}]", in(reg) v, in(reg) a, options(nostack, preserves_flags)),
+    }
+}
+/// The PCI bus as the device tree tells: window, free addresses, and the
+/// interrupt of each (slot and pin).
+struct Bus {
+    base: usize,
+    len: usize,
+    free: (usize, usize),
+    lines: [(usize, usize, usize); 16],
+    count: usize,
+}
+static BUS: Global<Bus> = Global::new(Bus { base: 0, len: 0, free: (0, 0), lines: [(0, 0, 0); 16], count: 0 });
+pub fn pci_host() -> Option<crate::dev::pci::Host> {
+    let b = BUS.get();
+    (b.base != 0).then_some(crate::dev::pci::Host { base: b.base, buses: b.len >> 20, free: b.free })
+}
+pub fn message_line() -> Option<usize> {
+    None // needs a further part of the interrupt controller; the lines will do
+}
+pub fn message(_line: usize) -> (u64, u32) {
+    unreachable!()
+}
+pub fn pci_line(slot: usize, pin: usize) -> usize {
+    let b = BUS.get();
+    b.lines[..b.count].iter().find(|l| l.0 == slot % 4 && l.1 == pin).map_or(0, |l| l.2)
+}
 /// What a message from another processor is about.
 pub const KICK: usize = 0;
 pub const ASK: usize = 1;
@@ -593,6 +647,27 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
                 if number != smp::me().arch.number.get() && COUNT.get() < smp::MAX {
                     smp::cpu(COUNT.get()).arch.number.set(number);
                     COUNT.set(COUNT.get() + 1);
+                }
+            } else if node.starts_with(b"pcie@") {
+                let b = BUS.get();
+                let cell = |i: usize| num(&v[4 * i..4 * i + 4]);
+                match name {
+                    b"reg" => (b.base, b.len) = (num(&v[..8]), num(&v[8..16])),
+                    // Of 7 numbers each; kind 2 is memory below 4 GB.
+                    b"ranges" => {
+                        for i in (0..v.len() / 4).step_by(7).filter(|i| cell(*i) >> 24 & 3 == 2) {
+                            let at = num(&v[4 * i + 12..4 * i + 20]);
+                            b.free = (at, at + num(&v[4 * i + 20..4 * i + 28]));
+                        }
+                    }
+                    // Of 10 numbers each: slot, pin, controller, line.
+                    b"interrupt-map" => {
+                        for i in (0..v.len() / 4).step_by(10).filter(|i| i + 10 <= v.len() / 4).take(16) {
+                            b.lines[b.count] = (cell(i) >> 11 & 31, cell(i + 3), 32 + cell(i + 8));
+                            b.count += 1;
+                        }
+                    }
+                    _ => {}
                 }
             } else if node == b"chosen" {
                 match name {

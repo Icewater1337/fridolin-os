@@ -4,7 +4,7 @@
 import ctypes, math, os, struct, threading, time
 C = ctypes.CDLL(None, use_errno=True)
 def need(ok, what=""):
-    if not ok: raise SystemExit(f"RANDOM FAIL {what}")
+    if not ok: raise SystemExit(f"CHANCE FAIL {what}")
 d = b"".join(os.getrandom(n) for n in (1, 63, 64, 65, 256, 4095, 4097)); need(len(d) == 8641)
 t = time.monotonic(); d = open("/dev/urandom", "rb", 0).read(16 << 20); t = time.monotonic() - t; need(len(d) == 16 << 20)
 # Bits, bytes and neighbouring bytes come up equally often: within 5 standard deviations.
@@ -32,4 +32,4 @@ need(len(set(got)) == len(got), "an answer came twice")
 # Odd requests, and giving some back.
 need(C.getrandom(None, 0, 0) == 0); need(C.getrandom(ctypes.c_void_p(1), 16, 0) == -1 and ctypes.get_errno() == 14); need(C.getrandom(ctypes.create_string_buffer(8), 8, 64) == -1 and ctypes.get_errno() == 22)
 need(open("/dev/urandom", "wb", 0).write(b"x" * 100) == 100)
-print(f"first bytes {os.getrandom(8).hex()}\nRANDOM PASS, {16 / t:.0f} MB/s")
+print(f"first bytes {os.getrandom(8).hex()}\nCHANCE PASS, {16 / t:.0f} MB/s")

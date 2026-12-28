@@ -11,6 +11,7 @@ use crate::sync::{Global, Mutex, Var};
 use crate::time;
 use crate::tty::Tty;
 use crate::wait::{self, WaitQueue};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -129,7 +130,9 @@ pub struct Thread {
     pub last_args: Var<[usize; 6]>,
     pub death_signal: Var<i32>,
     pub no_new_privs: Var<bool>,
+    job: Mutex<Option<Job>>, // of a thread that never becomes a program
 }
+type Job = Box<dyn FnOnce() + Send>;
 #[derive(Clone, Copy)]
 pub struct Short([u8; 16]);
 impl Short {
@@ -378,6 +381,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         last_args: Var::new([0; 6]),
         death_signal: Var::new(0),
         no_new_privs: Var::new(like.is_some_and(|t| t.no_new_privs.get())),
+        job: Mutex::new(None),
     })
 }
 
@@ -392,6 +396,25 @@ pub fn idle_thread(p: &Arc<Process>, cpu: usize) -> Arc<Thread> {
     t.cpu.set(Some(cpu));
     t.last.set(cpu);
     Arc::new(t)
+}
+/// Starts a thread of the kernel's own.
+pub fn kernel_thread(name: &str, job: impl FnOnce() + Send + 'static) {
+    static KERNEL: Global<Option<Arc<Process>>> = Global::new(None);
+    let p = KERNEL.get().get_or_insert_with(|| Arc::new(new_process(-1, [(u64::MAX, u64::MAX); 16]))).clone();
+    let t = new_thread(0, p, None).expect("memory");
+    t.name.set(Short::new(name.as_bytes()));
+    *t.job.lock() = Some(Box::new(job));
+    let t = Arc::new(t);
+    t.ksp.set(arch::new_stack_frame(&t, &unsafe { core::mem::zeroed() }, None, None));
+    sched::start(&t);
+}
+/// The first thing a new thread without a program does: its job, if it has one.
+pub fn kernel_job() {
+    let job = sched::current().job.lock().take();
+    if let Some(j) = job {
+        j();
+        sched::end();
+    }
 }
 /// Process number 1. It loads its program itself, as its first action.
 pub fn first() -> Arc<Thread> {

@@ -400,7 +400,7 @@ impl Inode for Ram {
         let Kind::Node(rdev, fifo) = &self.kind else { return Ok(None) };
         let mode = self.meta.lock().mode & S_IFMT;
         match mode {
-            S_IFCHR => crate::dev::open(*rdev, flags).map(Some),
+            S_IFCHR | S_IFBLK => crate::dev::open(*rdev, flags).map(Some),
             S_IFIFO => {
                 let mut g = fifo.lock();
                 let p = g.get_or_insert_with(|| pipe::Pipe::new_fifo()).clone();

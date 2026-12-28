@@ -27,6 +27,8 @@ func main() {
 	job := flag.String("job", "", "shell command to run instead of a login shell")
 	limit := flag.Int("time", 0, "seconds until the machine is stopped, 0 for never")
 	cpus := flag.Int("cpus", 2, "processors of the machine")
+	var disks list
+	flag.Var(&disks, "disk", "file to use as a disk, made with 4 GB if missing; may be given several times")
 	mem := flag.String("mem", "3G", "memory of the machine")
 	out := flag.String("out", "out", "folder with the kernel and the program image")
 	more := flag.String("append", "", "more options for the kernel")
@@ -54,6 +56,22 @@ func main() {
 	}
 	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *out + "/root-" + *arch + ".img",
 		"-append", line, "-no-reboot", "-display", "none", "-monitor", "none", "-nic", "none"}
+	args = append(args, "-device", "virtio-rng-pci")
+	for i, d := range disks {
+		if !strings.HasPrefix(d, "nbd") {
+			if _, err := os.Stat(d); errors.Is(err, os.ErrNotExist) {
+				f, err := os.Create(d)
+				if err == nil {
+					err = f.Truncate(4 << 30) // takes no space until it is written to
+					f.Close()
+				}
+				if err != nil {
+					fail(err)
+				}
+			}
+		}
+		args = append(args, "-drive", fmt.Sprintf("if=none,id=d%d,format=raw,file=%s", i, d), "-device", fmt.Sprintf("virtio-blk-pci,drive=d%d", i))
+	}
 	bin := "qemu-system-x86_64"
 	if *arch == "arm64" {
 		bin = "qemu-system-aarch64"
@@ -146,6 +164,14 @@ func (l *last) Write(b []byte) (int, error) {
 		l.b = append(l.b[:0], l.b[n:]...)
 	}
 	return len(b), nil
+}
+
+type list []string
+
+func (l *list) String() string { return strings.Join(*l, " ") }
+func (l *list) Set(s string) error {
+	*l = append(*l, s)
+	return nil
 }
 
 func termSize() (int, int, bool) {

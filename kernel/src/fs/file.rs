@@ -37,6 +37,14 @@ pub trait Ops: Send + Sync {
     fn seekable(&self) -> bool {
         false
     }
+    /// The end, for what is no file but has one: a disk.
+    fn size(&self) -> Option<u64> {
+        None
+    }
+    /// Returns once everything written so far is safe.
+    fn sync(&self, _f: &File) -> Res<()> {
+        Ok(())
+    }
     fn poll(&self, _f: &File) -> u32 {
         POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM
     }

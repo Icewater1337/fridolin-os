@@ -66,6 +66,8 @@ pub fn interrupt() -> bool {
         }
         if n == UART_IRQ {
             serial_interrupt();
+        } else if n >= 32 {
+            crate::dev::pci::interrupt(n as usize);
         }
         unsafe { asm!("msr S3_0_C12_C12_1, {}", "isb", in(reg) n as usize) };
         if n == TIMER_IRQ {
@@ -94,14 +96,19 @@ pub fn clocks_init() {
     unsafe {
         // Distributor: group 1, routing by processor.
         wr(GICD, 0x12);
-        wr(GICD + 0x84, 1 << (UART_IRQ - 32));
-        let p = phys_to_virt(GICD + 0x400 + UART_IRQ as usize) as *mut u8;
-        asm!("strb {:w}, [{}]", in(reg) 0xa0u32, in(reg) p);
-        wr(GICD + 0x6000 + 8 * UART_IRQ as usize, 0);
-        wr(GICD + 0x6004 + 8 * UART_IRQ as usize, 0);
-        wr(GICD + 0x104, 1 << (UART_IRQ - 32));
+        enable_line(UART_IRQ as usize);
         own_part();
     }
+}
+/// Lets a device's interrupt through, to the first processor.
+pub fn enable_line(n: usize) {
+    let bit = 1 << (n % 32);
+    let word = n / 32 * 4;
+    wr(GICD + 0x80 + word, rd(GICD + 0x80 + word) | bit);
+    unsafe { device_write(phys_to_virt(GICD + 0x400 + n), 1, 0xa0) };
+    wr(GICD + 0x6000 + 8 * n, 0);
+    wr(GICD + 0x6004 + 8 * n, 0);
+    wr(GICD + 0x100 + word, bit);
 }
 /// This processor's part of the interrupt controller: wake it, its timer and
 /// the messages in group 1. And its own timer.

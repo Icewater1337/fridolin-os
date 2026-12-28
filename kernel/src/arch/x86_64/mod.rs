@@ -335,6 +335,7 @@ pub fn new_stack_frame(t: &Thread, f: &TrapFrame, sp: Option<usize>, tls: Option
 extern "C" fn x86_thread_begin(f: &mut TrapFrame) {
     sched::after_switch();
     if f.cs == 0 {
+        proc::kernel_job();
         crate::exec::init(f);
     }
     proc::before_user(f);
@@ -429,7 +430,7 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
     let user = f.cs & 3 != 0;
     // In the kernel only an idle thread is interrupted, which has left the
     // lock. A fault there comes from a copy, with the lock held.
-    let enter = user || matches!(f.vec, TIMER_VECTOR | SERIAL_VECTOR | KICK | 255);
+    let enter = user || matches!(f.vec, TIMER_VECTOR | SERIAL_VECTOR | KICK | 255 | LINES..LINES_END);
     if enter {
         smp::enter();
     }
@@ -444,6 +445,10 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
             serial_interrupt();
         }
         KICK => eoi(),
+        LINES..LINES_END => {
+            eoi();
+            crate::dev::pci::interrupt(f.vec);
+        }
         255 => {}
         0 => exception(f, SIGFPE, 1, f.rip),
         1 => exception(f, SIGTRAP, 2, f.rip),
@@ -645,6 +650,67 @@ extern "C" fn x86_start(info: usize) -> ! {
         machine::clocks_init();
         let img = core::slice::from_raw_parts(phys_to_virt(image.0) as *const u8, image.1);
         crate::start(crate::Boot { cmdline: alloc::string::String::from_utf8_lossy(&line[..n]).into_owned(), image: img })
+    }
+}
+/// The devices' memory at `pa`, for the kernel. Only while the kernel starts:
+/// what programs share of its tables is copied from here.
+pub fn map_device(pa: usize, len: usize) -> usize {
+    const BIG: usize = 2 << 20;
+    let start = pa & !(BIG - 1);
+    let end = (pa + len).next_multiple_of(BIG);
+    let pt = ROOT.get().as_ref().expect("page tables");
+    pt.map_kernel(DIRECT + start, start, end - start, pte::Kernel::Device);
+    unsafe { asm!("mov {t}, cr4", "xor {t}, 0x80", "mov cr4, {t}", "xor {t}, 0x80", "mov cr4, {t}", t = out(reg) _) };
+    phys_to_virt(pa)
+}
+#[inline]
+pub unsafe fn device_read(a: usize, size: usize) -> u32 {
+    let v: u32;
+    match size {
+        1 => asm!("movzx {:e}, byte ptr [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        2 => asm!("movzx {:e}, word ptr [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        _ => asm!("mov {:e}, [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+    }
+    v
+}
+#[inline]
+pub unsafe fn device_write(a: usize, size: usize, v: u32) {
+    match size {
+        1 => asm!("mov [{}], {}", in(reg) a, in(reg_byte) v as u8, options(nostack, preserves_flags)),
+        2 => asm!("mov [{}], {:x}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
+        _ => asm!("mov [{}], {:e}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
+    }
+}
+pub fn pci_host() -> Option<crate::dev::pci::Host> {
+    acpi::find();
+    let (t, len) = acpi::table(b"MCFG")?;
+    if len < 60 {
+        return None;
+    }
+    let base = unsafe { (phys_to_virt(t + 44) as *const u64).read_unaligned() } as usize;
+    let last = unsafe { *(phys_to_virt(t + 44 + 11) as *const u8) } as usize;
+    // The firmware has given out all addresses.
+    Some(crate::dev::pci::Host { base, buses: last + 1, free: (0, 0) })
+}
+/// Interrupts of devices have the vectors from here on.
+const LINES: usize = 0x50;
+const LINES_END: usize = 0x80;
+pub fn message_line() -> Option<usize> {
+    static NEXT: Var<usize> = Var::new(LINES);
+    let n = NEXT.get();
+    NEXT.set(n + 1);
+    (n < LINES_END).then_some(n)
+}
+/// Where a device writes what to interrupt the first processor.
+pub fn message(line: usize) -> (u64, u32) {
+    (0xfee0_0000 | (machine::number() as u64) << 12, line as u32)
+}
+pub fn pci_line(_slot: usize, _pin: usize) -> usize {
+    0 // every device we know can send messages
+}
+pub fn enable_line(line: usize) {
+    if line == 0 {
+        println!("a device cannot interrupt this system");
     }
 }
 /// What a message from another processor is about.

@@ -20,6 +20,7 @@ import (
 type step struct {
 	name, command string
 	seconds, cpus int
+	disk          bool
 }
 
 func main() {
@@ -51,14 +52,19 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own := *cpus
-			if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
-				if own, err = strconv.Atoi(c); err != nil {
-					fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
+			own, disk := *cpus, false
+			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
+				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
+					if own, err = strconv.Atoi(c); err != nil {
+						fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
+					}
+				} else if w[2] == "disk" {
+					disk = true
+				} else {
+					break
 				}
-				w = append(w[:2], w[3:]...)
 			}
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own})
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk})
 		}
 	}
 	if len(steps) == 0 {
@@ -86,7 +92,16 @@ func main() {
 				fail(err)
 			}
 			defer log.Close()
-			c := exec.Command("out/vm", "-arch", *arch, "-mem", *mem, "-cpus", strconv.Itoa(s.cpus), "-append", *more, "-time", strconv.Itoa(s.seconds), "-job", s.command)
+			args := []string{"-arch", *arch, "-mem", *mem, "-cpus", strconv.Itoa(s.cpus), "-append", *more, "-time", strconv.Itoa(s.seconds), "-job", s.command}
+			if s.disk {
+				// An empty one each time.
+				d := filepath.Join(logs, s.name+".disk")
+				if err := os.Truncate(d, 0); err == nil {
+					err = os.Truncate(d, 4<<30)
+				}
+				args = append(args, "-disk", d)
+			}
+			c := exec.Command("out/vm", args...)
 			if own, ok := strings.CutPrefix(s.command, "host: "); ok {
 				// Ends with an error of its own when it takes too long.
 				a := strings.Fields(own)
