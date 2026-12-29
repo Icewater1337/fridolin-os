@@ -287,7 +287,10 @@ pub struct Process {
     pub pending: Mutex<Pending>,
     pub group_code: Var<Option<i32>>,
     pub status: Var<Option<i32>>, // set once it has ended
+    forking: Var<u32>, // calls under way that make a child
+    missed: Mutex<Vec<Info>>, // and what a whole group was sent meanwhile
     pub stopped: Var<Option<i32>>,
+    pub stopping: Var<bool>, // and not all threads stand still yet
     pub report: Var<Option<i32>>, // stop or continue, not yet reported
     pub child_event: WaitQueue,
     pub ended: WaitQueue,
@@ -423,7 +426,10 @@ fn new_process(pid: i32, limits: [(u64, u64); 16]) -> Process {
         pending: Mutex::new(Pending::new()),
         group_code: Var::new(None),
         status: Var::new(None),
+        forking: Var::new(0),
+        missed: Mutex::new(Vec::new()),
         stopped: Var::new(None),
+        stopping: Var::new(false),
         report: Var::new(None),
         child_event: WaitQueue::new(),
         ended: WaitQueue::new(),
@@ -590,6 +596,34 @@ const CLONE_CHILD_SETTID: u64 = 0x1000000;
 const CLONE_NEW: u64 = 0x7e020080; // name spaces: come with cells
 const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 
+/// Making a child may take a while, with sleep in between. A signal to its group
+/// must not miss it just because it is on no list yet.
+struct Forking<'a>(&'a Process, usize);
+impl Forking<'_> {
+    fn new(p: &Process) -> Forking<'_> {
+        p.forking.set(p.forking.get() + 1);
+        Forking(p, p.missed.lock().len())
+    }
+    fn missed(&self) -> Vec<Info> {
+        self.0.missed.lock()[self.1..].to_vec()
+    }
+}
+impl Drop for Forking<'_> {
+    fn drop(&mut self) {
+        self.0.forking.set(self.0.forking.get() - 1);
+        if self.0.forking.get() == 0 {
+            self.0.missed.lock().clear();
+        }
+    }
+}
+/// A signal for `p` as one of many.
+pub fn signal_member(p: &Arc<Process>, i: Info) {
+    if p.forking.get() > 0 {
+        p.missed.lock().push(i);
+    }
+    signal::to_process(p, i);
+}
+
 pub fn clone(f: &TrapFrame, a: Clone) -> Res {
     let me = sched::current();
     let fl = a.flags;
@@ -607,6 +641,7 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
     if thread_count() > 30000 {
         return Err(EAGAIN);
     }
+    let forking = (!is_thread).then(|| Forking::new(&me.proc));
     let tid = new_pid();
     let proc = if is_thread {
         me.proc.clone()
@@ -676,14 +711,23 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
         let fd = me.files().lock().add(f, 0, true)?;
         user::put(a.pidfd, fd)?;
     }
+    // From here to the start nothing sleeps. If the process came to its end in
+    // the meantime, or this thread to that of all but one, the new one was on no
+    // list; it goes the same way.
+    if is_thread && me.dying.get() {
+        t.dying.set(true);
+    }
     proc.threads.lock().push(t.clone());
     THREADS.lock().insert(tid, t.clone());
-    if !is_thread {
+    if let Some(forking) = forking {
         let parent = if fl & CLONE_PARENT != 0 { me.proc.parent.lock().upgrade().unwrap_or(me.proc.clone()) } else { me.proc.clone() };
         *proc.parent.lock() = Arc::downgrade(&parent);
         parent.children.lock().push(proc.clone());
-        PROCESSES.lock().insert(tid, proc);
+        PROCESSES.lock().insert(tid, proc.clone());
         FORKS.set(FORKS.get() + 1);
+        for i in forking.missed() {
+            signal::to_process(&proc, i);
+        }
     }
     sched::start(&t);
     drop(t);
@@ -851,6 +895,7 @@ fn end_thread() -> ! {
     if last {
         end_process(&p, p.group_code.get().unwrap_or(t.code.get()));
     } else {
+        stands(&p);
         p.thread_event.wake();
     }
     drop(p);
@@ -870,8 +915,19 @@ fn end_process(p: &Arc<Process>, status: i32) {
             tty.session_ends(p.pid);
         }
     }
+    // Groups that this process ties to the rest of its session: its own by its
+    // parent, those of its children by itself.
+    let mut tied = Vec::new();
+    if p.parent.lock().upgrade().is_some_and(|q| ties(&q, p)) {
+        tied.push(p.pgid.get());
+    }
     let heir = heir(p);
     let children = core::mem::take(&mut *p.children.lock());
+    for c in &children {
+        if ties(p, c) && !tied.contains(&c.pgid.get()) {
+            tied.push(c.pgid.get());
+        }
+    }
     for c in children {
         *c.parent.lock() = Arc::downgrade(&heir);
         // The signal was agreed on with the old parent, not with this one.
@@ -887,7 +943,9 @@ fn end_process(p: &Arc<Process>, status: i32) {
             tell_parent(&c);
         }
     }
-    orphaned_groups(p);
+    for g in tied {
+        untied(g, p);
+    }
     p.status.set(Some(status));
     p.ended.wake();
     tell_parent(p);
@@ -902,17 +960,26 @@ fn heir(p: &Arc<Process>) -> Arc<Process> {
     }
     process(1).expect("init")
 }
-/// Stopped groups that lost their last outside parent get HUP and CONT.
-fn orphaned_groups(p: &Arc<Process>) {
-    let g = p.pgid.get();
-    let members: Vec<Arc<Process>> = all().into_iter().filter(|x| x.pgid.get() == g && x.status.get().is_none() && !Arc::ptr_eq(x, p)).collect();
-    if members.is_empty() || !members.iter().any(|m| m.stopped.get().is_some()) {
-        return;
-    }
-    let held = members.iter().any(|m| {
-        m.parent.lock().upgrade().is_some_and(|q| q.pgid.get() != g && q.sid.get() == m.sid.get() && q.status.get().is_none())
-    });
-    if !held {
+/// Can the parent bring back the group of its child when that is stopped?
+fn ties(parent: &Process, child: &Process) -> bool {
+    parent.pgid.get() != child.pgid.get() && parent.sid.get() == child.sid.get()
+}
+/// The living members of a group, and whether one of them has a parent outside
+/// that can bring it back. `gone` counts as neither.
+fn group(g: i32, gone: Option<&Arc<Process>>) -> (Vec<Arc<Process>>, bool) {
+    let gone = |x: &Arc<Process>| x.status.get().is_some() || gone.is_some_and(|p| Arc::ptr_eq(x, p));
+    let members: Vec<Arc<Process>> = all().into_iter().filter(|x| x.pgid.get() == g && !gone(x)).collect();
+    let tied = members.iter().any(|m| m.parent.lock().upgrade().is_some_and(|q| ties(&q, m) && !gone(&q)));
+    (members, tied)
+}
+pub fn on_its_own(p: &Process) -> bool {
+    !group(p.pgid.get(), None).1
+}
+/// A group lost `p`. If nobody outside can bring it back any more, and some of
+/// it is stopped, it gets HUP and CONT.
+fn untied(g: i32, p: &Arc<Process>) {
+    let (members, tied) = group(g, Some(p));
+    if !tied && members.iter().any(|m| m.stopped.get().is_some()) {
         for m in members {
             signal::to_process(&m, Info::kernel(signal::SIGHUP));
             signal::to_process(&m, Info::kernel(signal::SIGCONT));
@@ -947,6 +1014,14 @@ fn tell_parent(p: &Arc<Process>) {
         bury(&q, p);
     }
     q.child_event.wake();
+}
+/// Tells the parent of a stop as soon as no thread runs any more.
+pub fn stands(p: &Arc<Process>) {
+    let Some(signo) = p.stopped.get().filter(|_| p.stopping.get()) else { return };
+    if p.threads.lock().iter().all(|t| t.state.get() != sched::State::Running) {
+        p.stopping.set(false);
+        tell_stop(p, signo << 8 | 0x7f);
+    }
 }
 /// Stop and continue are reported to the parent too.
 pub fn tell_stop(p: &Arc<Process>, status: i32) {

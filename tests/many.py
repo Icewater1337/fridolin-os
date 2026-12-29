@@ -2,15 +2,15 @@
 # Several processors: what goes wrong only when two of them work at once.
 # Runs on Linux too. ctypes lets go of Python's own lock during C calls, so the
 # threads here really run side by side.
-import ctypes, mmap, os, resource, signal, struct, sys, threading, time
+import ctypes, mmap, os, random, resource, signal, struct, sys, threading, time
 C = ctypes.CDLL(None, use_errno=True)
 C.mmap.restype = ctypes.c_void_p; C.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
 for f in (C.munmap, C.madvise, C.mprotect, C.memset, C.memcmp): f.argtypes = None
 C.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]; C.madvise.argtypes = C.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 C.memchr.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]; C.memchr.restype = ctypes.c_void_p; C.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 P = 4096; CPUS = sorted(os.sched_getaffinity(0)); SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 2
-def need(ok, what=""):
-    if not ok: raise AssertionError(what)
+def need(ok, *what):
+    if not ok: raise AssertionError(*what)
 def new(n): a = C.mmap(None, n * P, 3, 0x22, -1, 0); need(a != 2**64 - 1); return a
 def beside(work):
     """Runs work again and again in a thread until told to stop."""
@@ -117,14 +117,41 @@ def futexes_between_threads():
     t = [threading.Thread(target=f) for f in [wait] + [work] * 4]; [x.start() for x in t]; [x.join(30) for x in t]; need(n == [k * 4, k * 4], n)
 @test
 def signals_reach_running_threads():
+    n = 16; m = mmap.mmap(-1, 3 * n * P); to = ctypes.addressof(ctypes.c_char.from_buffer(m))
     for _ in range(int(SECONDS * 20)):
         p = os.fork()
         if p == 0:
-            for _ in range(3): threading.Thread(target=lambda: burn(60)).start()
+            def write(i):
+                while True:
+                    for v in range(256): C.memset(to + i * n * P, v, n * P)
+            for i in range(3): threading.Thread(target=write, args=(i,)).start()
             burn(60)
         time.sleep(0.003); t = clock(); os.kill(p, signal.SIGSTOP); need(os.waitpid(p, os.WUNTRACED)[1] >> 8 == signal.SIGSTOP)
+        x = m[:]; time.sleep(0.001); need(x == m[:], "writes while stopped")
         a = sum(os.times()[2:4]); u = open(f"/proc/{p}/stat").read().rsplit(")")[1].split()[11]; time.sleep(0.02); need(open(f"/proc/{p}/stat").read().rsplit(")")[1].split()[11] == u, "runs while stopped")
         os.kill(p, signal.SIGCONT); os.kill(p, signal.SIGKILL); need(os.waitpid(p, 0)[1] == signal.SIGKILL); need(clock() - t < 2, "took too long to end")
+@test
+def nobody_is_left_behind():
+    # The end, a new program or a signal to all arrives while threads and children are being made.
+    def threads():
+        while True: t = threading.Thread(target=int); t.start(); t.join()
+    def ends(): [threading.Thread(target=threads).start() for _ in range(3)]; threads()
+    def becomes():
+        [threading.Thread(target=threads).start() for _ in range(3)]; time.sleep(random.random() * .01); os.execv("/bin/sleep", ["sleep", "0"])
+    def forks():
+        os.setpgid(0, 0); os.write(w, b"x")
+        while True: os.fork() or (time.sleep(9), os._exit(0))
+    for k in range(int(SECONDS * 20)):
+        p = os.fork() or ends(); time.sleep(.003 + random.random() * .01); os.kill(p, 9); need(os.waitpid(p, 0)[1] == 9)
+        p = os.fork() or becomes(); need(os.waitpid(p, 0)[1] == 0)
+        r, w = os.pipe(); p = os.fork() or forks(); os.read(r, 1); time.sleep(random.random() * .01); os.killpg(p, 15 if k % 2 else 9); os.waitpid(p, 0); os.close(r); os.close(w); t = clock()
+        while clock() - t < 3:
+            left = [x for x in os.listdir("/proc") if x.isdigit() and group(x) == p]
+            if not left: break
+        need(not left, "still there:", left)
+def group(pid):
+    try: a = open(f"/proc/{pid}/stat").read().rsplit(")")[1].split(); return a[0] != "Z" and int(a[2])
+    except OSError: return 0
 @test
 def everything_at_once():
     # Starts, ends, pipes, files and memory from many processes; no result but

@@ -204,6 +204,9 @@ pub fn block(deadline: Option<u64>) {
     assert!(*HELD.get() == 0, "sleeping with a lock held");
     let timer = deadline.map(|d| time::add(d.saturating_add(SLACK), time::What::Wake(current_arc())));
     account(current());
+    if current().proc.stopping.get() {
+        crate::proc::stands(&current().proc);
+    }
     if current().state.get() == State::Sleeping {
         pick();
     }

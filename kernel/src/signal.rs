@@ -235,6 +235,7 @@ fn prepare(p: &Arc<Process>, signo: i32) {
         p.pending.lock().drop_set(STOPS);
         if p.stopped.get().is_some() {
             p.stopped.set(None);
+            p.stopping.set(false);
             let all: alloc::vec::Vec<_> = p.threads.lock().clone();
             for t in all {
                 sched::poke(&t);
@@ -317,7 +318,7 @@ pub fn to_group(pgid: i32, i: Info) -> usize {
     let mut n = 0;
     for p in proc::all() {
         if p.pgid.get() == pgid && p.status.get().is_none() {
-            to_process(&p, i);
+            proc::signal_member(&p, i);
             n += 1;
         }
     }
@@ -353,8 +354,13 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
     }
     if a.handler == 0 {
         if STOPS & b != 0 {
+            // By a key, but nobody could bring it back.
+            if i.signo != SIGSTOP && proc::on_its_own(&t.proc) {
+                return true;
+            }
             t.proc.stopped.set(Some(i.signo));
-            proc::tell_stop(&t.proc, i.signo << 8 | 0x7f);
+            // The parent hears of it when all of them stand still.
+            t.proc.stopping.set(true);
             let all = t.proc.threads.lock().clone();
             for x in all {
                 x.attention.set(true);
