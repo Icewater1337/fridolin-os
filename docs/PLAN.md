@@ -216,7 +216,7 @@ be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
 | Check | Result |
 | --- | --- |
 | All checks, x86-64 on a real AMD processor | 60 of 60 in 670 s, Claude Code 100 of 100 in a row. Five earlier versions passed all as well. Two failed one each: once a cell's memory came back late (fixed), once the new check asked for more memory than there is |
-| All checks, ARM | 60 of 60 in 444 s |
+| All checks, ARM | 60 of 60 in 470 s |
 | fridolin's own tests inside our system, ARM | 2,659 passed. Left out: one that reads only source code, one that needs Go in the machine, and one that takes a slow disk for granted and fails on a fast Linux too |
 | The same on x86-64, emulated | 2,659 passed; one of them only on its second try, alone: it allows 0.3 s for what takes 6 there |
 | A core with two brains, one hostile: ends everything it can, takes all memory, makes endless processes, writes 20 GB | The core answered within 3 ms (on the emulated x86-64, once 0.75 s), the other brain worked on, nothing was left |
@@ -247,6 +247,10 @@ be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
   eight activities: 0 KB missing.
 - **The clock stands still while the Mac sleeps**, and was up to 20 minutes wrong
   afterwards. Now the machine notices within 5 seconds.
+
+- **Switching off started a new shell** at the console, and the disk could not be closed.
+  Nothing was lost, but only trying it by hand showed it. The check for the console looks
+  for it now.
 
 **Known gaps**, besides those in [CELLS.md](CELLS.md)
 
