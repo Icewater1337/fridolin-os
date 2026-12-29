@@ -168,6 +168,7 @@ def everything_at_once():
 
 bad = 0
 for f in TESTS:
+    if len(sys.argv) > 2 and f.__name__ not in sys.argv[2:]: continue
     sys.stdout.flush(); t = clock()
     try: signal.alarm(300); f(); signal.alarm(0); print("ok   %-40s %5.0f ms" % (f.__name__, (clock() - t) * 1000), flush=True)
     except Exception as e: bad += 1; print("FAIL", f.__name__, repr(e))

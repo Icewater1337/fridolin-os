@@ -58,7 +58,10 @@ bucket         150   machines mem=4G python3 /tests/bucket.py
 buckets        250   machines mem=4G python3 /tests/sbx.py
 in-shell       100   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- /tests/shell.sh
 in-calls       250   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/calls.py'
-in-many        500   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 1; false'
+in-many        500   machines mem=3G cpus=4 KERNEL='stay=3000 dump=80' /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 1 everything_at_once; false'
+in-one         500   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 1 -memory 1024 -- 'python3 /tests/many.py 1 everything_at_once; false'
+in-two         500   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/many.py 1 everything_at_once; false'
+out-many       500   machines mem=3G cpus=4 python3 /tests/many.py 1 everything_at_once; false
 in-disk        150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -disk new:4096 -- 'python3 /tests/disk.py'
 in-store       150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -disk new:4096 -- 'python3 /tests/store.py 30'
 in-node        150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'node /tests/node.js'
