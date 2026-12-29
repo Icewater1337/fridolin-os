@@ -73,7 +73,8 @@ out:
 
 lint:
 	cd kernel && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
-	go vet ./...
+	go vet ./tools/...
+	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
 FORCE:
 .PHONY: all system fridolin fridolin-check run check lint FORCE
