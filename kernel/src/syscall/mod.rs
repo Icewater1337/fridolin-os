@@ -98,7 +98,7 @@ pub fn handle(f: &mut TrapFrame) {
     };
     if trace > 0 {
         match r {
-            Err(e) if trace > 1 || !matches!(e, ENOENT | EAGAIN | ERESTART | ETIMEDOUT) => {
+            Err(e) if trace > 1 || !matches!(e, ENOENT | EAGAIN | ERESTART | ERESTARTSURE | ETIMEDOUT) => {
                 println!("[{} {}] {:?}({:#x}, {:#x}, {:#x}) = error {}", t.tid.get(), String::from_utf8_lossy(&t.name.get()), nr, a[0], a[1], a[2], e.0)
             }
             Ok(Some(v)) if trace > 1 => println!("[{}] {:?} = {:#x}", t.tid.get(), nr, v),
@@ -108,7 +108,7 @@ pub fn handle(f: &mut TrapFrame) {
     match r {
         Ok(Some(v)) => f.set_ret(v),
         Ok(None) => {} // a new program runs
-        Err(e @ (ERESTART | ERESTARTNOHAND)) => {
+        Err(e @ (ERESTART | ERESTARTSURE | ERESTARTNOHAND)) => {
             t.restart.set(Some(e));
             t.attention.set(true);
         }

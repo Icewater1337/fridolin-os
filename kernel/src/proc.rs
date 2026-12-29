@@ -641,6 +641,11 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
     if thread_count() > 30000 {
         return Err(EAGAIN);
     }
+    // What was sent before comes first: a program that is to end has no more
+    // children, and none that the signal to its group has missed.
+    if me.interrupted() {
+        return Err(ERESTARTSURE);
+    }
     let forking = (!is_thread).then(|| Forking::new(&me.proc));
     let tid = new_pid();
     let proc = if is_thread {

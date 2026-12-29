@@ -167,6 +167,11 @@ pub fn set_timer(at: u64) {
     let ticks = (delta as u128 * LAPIC_MULT.get() as u128 >> 32).clamp(1, u32::MAX as u128) as u32;
     unsafe { lapic(0x380).write_volatile(ticks) };
 }
+/// Has the processor's interrupt controller this one in hand?
+pub fn waiting(v: usize) -> bool {
+    let bit = |r: usize| unsafe { lapic(r + v / 32 * 16).read_volatile() >> (v % 32) & 1 != 0 };
+    bit(0x100) || bit(0x200)
+}
 pub fn idle() {
     unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
 }

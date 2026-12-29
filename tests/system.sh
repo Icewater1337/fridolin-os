@@ -3,7 +3,8 @@
 # packets (router.py in a second machine). usage: system.sh arch
 # "inside 1" and "inside 2" are the parts that run in it.
 fail() { echo "SYSTEM FAIL $*"; sys; exit 1; }
-until_ok() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do ((SECONDS < end)) || return 1; sleep .2; done; }
+# Counts, because the clock is set in the meantime.
+until_ok() { local n=$(($1 * 5)); shift; until "$@" >/dev/null 2>&1; do ((n-- > 0)) || return 1; sleep .2; done; }
 if [ "$1" != inside ]; then
 	cd "$(dirname "$0")/.." || exit 1
 	d=out/check-$1/system.disk

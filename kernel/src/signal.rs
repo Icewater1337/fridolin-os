@@ -387,7 +387,7 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         hand.lock().set(i.signo, Action::default());
     }
     if let Some(r) = t.restart.replace(None) {
-        if r == ERESTART && a.flags & SA_RESTART != 0 {
+        if r == ERESTARTSURE || r == ERESTART && a.flags & SA_RESTART != 0 {
             f.restart_call();
         } else {
             f.set_ret(-(EINTR.0 as isize) as usize);

@@ -456,7 +456,7 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
         6 => exception(f, SIGILL, 2, f.rip),
         16 | 19 => exception(f, SIGFPE, 7, f.rip),
         17 => exception(f, SIGBUS, 1, 0),
-        8 => panic!("double fault at {:#x}, stack {:#x}", f.rip, f.rsp),
+        8 => double_fault(f),
         _ => exception(f, SIGSEGV, 0x80, 0),
     }
     if user {
@@ -474,6 +474,32 @@ extern "C" fn x86_syscall(f: &mut TrapFrame) -> bool {
     proc::before_user(f);
     smp::leave();
     f.rip == f.rcx && f.rflags == f.r11 && f.rip < USER_TOP && f.rflags & 0x10100 == 0
+}
+
+/// An exception whose own report failed. What the processor could not reach is
+/// long past, so this shows all that it needed.
+fn double_fault(f: &TrapFrame) -> ! {
+    let (cr2, cr3, cr4): (usize, usize, usize);
+    unsafe { asm!("mov {}, cr2", "mov {}, cr3", "mov {}, cr4", out(reg) cr2, out(reg) cr3, out(reg) cr4) };
+    println!("double fault: flags {:#x} cs {:#x} ss {:#x} cr2 {:#x} cr3 {:#x} (ours {:#x}) cr4 {:#x}", f.rflags, f.cs, f.ss, cr2, cr3, kernel_root(), cr4);
+    for (name, va) in [("stack", f.rsp - 8), ("cr2", cr2), ("gates", IDT.get() as *const _ as usize), ("segments", smp::me().arch.gdt.get().as_ptr() as usize)] {
+        crate::print!("{} {:#x}:", name, va);
+        let mut t = cr3 & !0xfff;
+        for level in (0..4).rev() {
+            let e = unsafe { *((phys_to_virt(t) as *const usize).add(va >> (12 + 9 * level) & 511)) };
+            crate::print!(" {:#x}", e);
+            if e & 1 == 0 || e & 0x80 != 0 {
+                break;
+            }
+            t = e & 0xf_ffff_ffff_f000;
+        }
+        println!();
+    }
+    for v in (0..256usize).filter(|v| matches!(*v, 8 | 10..=14 | TIMER_VECTOR | SERIAL_VECTOR | KICK | ASK) || machine::waiting(*v)) {
+        let g = IDT.get().0[v];
+        println!("gate {}: {:#x} {:#x} {}", v, g[0], g[1], if machine::waiting(v) { "asked for or being served" } else { "" });
+    }
+    panic!("double fault at {:#x}, stack {:#x}", f.rip, f.rsp)
 }
 
 // ---- memory ----

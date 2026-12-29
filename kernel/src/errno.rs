@@ -17,6 +17,7 @@ errnos! {
     // Only inside the kernel: a signal interrupted the call. The code that
     // delivers signals turns these into a restart or into EINTR.
     ERESTART = 512,      // restart if the handler asks for it, else EINTR
+    ERESTARTSURE = 513,  // restart in any case
     ERESTARTNOHAND = 514, // restart only if no handler ran, else EINTR
     // Only inside the kernel: a copy from or to a program met memory that has
     // to come from a disk first, and could not wait because of a lock. See
