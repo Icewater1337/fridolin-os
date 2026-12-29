@@ -82,6 +82,10 @@ struct Tag {
     number: u32,
     changes: u64,
 }
+static STAT: Global<[[u64; 4]; 12]> = Global::new([[0; 4]; 12]);
+fn cycles() -> u64 {
+    machine::cycles()
+}
 const NO_TAG: Tag = Tag { on: usize::MAX, round: 0, number: 0, changes: 0 };
 
 struct Vcpu {
@@ -93,6 +97,7 @@ struct Vcpu {
     xcr0: Var<u64>,
     busy: Var<bool>, // some thread runs it
     asked: Var<bool>, // and has an answer to give
+    last: Var<(usize, u64)>,
     on: Var<Option<usize>>, // in the machine right now, on this processor
     queue: WaitQueue,
     life: Var<Life>,
@@ -307,6 +312,10 @@ impl Machine {
         }
         v.on.set(Some(here));
         sched::arm();
+        if v.last.get().1 != 0 {
+            STAT.get()[v.last.get().0][1] += cycles() - v.last.get().1;
+        }
+        let t0 = cycles();
         smp::leave();
         let (ours, theirs) = (XMASK.get(), v.xcr0.get());
         unsafe {
@@ -318,9 +327,36 @@ impl Machine {
                 xsetbv(ours);
             }
         }
+        let t1 = cycles();
         smp::enter();
+        let t2 = cycles();
+        v.last.set((self.class(v), t2));
+        let s = &mut STAT.get()[v.last.get().0];
+        s[0] += 1;
+        s[2] += t1 - t0;
+        s[3] += t2 - t1;
         v.on.set(None);
         Ok(())
+    }
+    fn class(&self, v: &Vcpu) -> usize {
+        let b = &v.block;
+        match b.get::<u64>(at::EXIT) {
+            exit::INTERRUPT..=exit::INIT => 0,
+            exit::PAGE => 1,
+            exit::HLT => 2,
+            exit::MSR => match v.regs.get()[1] as u32 { 0x830 => 3, 0x80b => 4, 0x838 => 5, _ => 6 },
+            exit::CALL => match b.get::<u64>(at::RAX) { inside::YIELD => 7, inside::GIVE_BACK => 8, _ => 9 },
+            exit::CPUID => 10,
+            _ => 11,
+        }
+    }
+    fn stat(&self) {
+        const N: [&str; 12] = ["interrupt", "page", "hlt", "ipi", "eoi", "timer", "msr", "yield", "give back", "call", "cpuid", "other"];
+        let mhz = machine::TSC_HZ.get() / 1_000_000;
+        for (n, s) in N.iter().zip(STAT.get().iter_mut()) {
+            println!("STAT {:10} {:9} times, out {:7} ms, in before {:7} ms, lock {:7} ms", n, s[0], s[1] / mhz / 1000, s[2] / mhz / 1000, s[3] / mhz / 1000);
+            *s = [0; 4];
+        }
     }
     /// Why it came out, and what follows from that.
     fn leave(&self, v: &Arc<Vcpu>) -> Option<[u64; 5]> {
@@ -362,7 +398,12 @@ impl Machine {
                             let _ = sched::current().space().map(|s| s.discard(SLOT + a, len));
                         }
                     }
-                    _ => return Some([CALL, what, a, b_, c]),
+                    _ => {
+                        if what == inside::OFF {
+                            self.stat();
+                        }
+                        return Some([CALL, what, a, b_, c]);
+                    }
                 }
             }
             exit::CPUID => {
@@ -569,6 +610,7 @@ impl Vcpu {
             xcr0: Var::new(1),
             busy: Var::new(false),
             asked: Var::new(false),
+            last: Var::new((0, 0)),
             on: Var::new(None),
             queue: WaitQueue::new(),
             life: Var::new(Life::Off),
