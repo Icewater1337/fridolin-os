@@ -57,6 +57,7 @@ pub mod at {
 /// Why the machine stopped.
 pub mod exit {
     pub const DEBUG: u64 = 0x41;
+    pub const DOUBLE: u64 = 0x48;
     pub const ALIGNMENT: u64 = 0x51;
     pub const BROKEN: u64 = 0x52;
     pub const INTERRUPT: u64 = 0x60; // or an NMI, or one for the firmware ...

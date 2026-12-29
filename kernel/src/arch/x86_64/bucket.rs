@@ -274,8 +274,7 @@ impl Machine {
         let b = &v.block;
         // An event that did not get through has to come again. What an instruction
         // caused does so by itself, as it starts anew. So only what we gave is given
-        // again: nothing else would be right, and where we are a guest ourselves,
-        // Linux's KVM sometimes tells here of a fault that another machine had.
+        // again.
         let event = b.get::<u64>(at::INFO_EVENT);
         let ours = event as u32 == gave as u32 && matches!((event >> 8 & 7, event & 0xff), (2, _) | (3, 1));
         b.set(at::EVENT, if event & VALID != 0 && ours { event } else { 0 });
@@ -392,7 +391,11 @@ impl Machine {
             exit::DEBUG => v.raise(1, None),
             exit::ALIGNMENT => v.raise(17, Some(0)),
             exit::BROKEN => panic!("the processor reports that it is broken"),
-            exit::SHUTDOWN | exit::TASK_SWITCH => return Some([STOPPED, why, b.get(at::RIP), b.get(at::RSP), b.get(at::CR3)]),
+            // It could still tell of a double fault, but would not go on afterwards.
+            // And if that fails too (SHUTDOWN), then Linux's KVM, where we are a guest
+            // ourselves, keeps the double fault and gives it to whichever machine
+            // comes next on this processor. Seen on AMD's EPYC 7763 and 9V74.
+            exit::DOUBLE | exit::SHUTDOWN | exit::TASK_SWITCH => return Some([STOPPED, why, b.get(at::RIP), b.get(at::RSP), b.get(at::CR3)]),
             exit::REFUSED => return Some([REFUSED, why, b.get(at::RIP), b.get(at::CR0), b.get(at::EFER)]),
             _ => v.raise(UD, None),
         }
@@ -547,7 +550,7 @@ impl Vcpu {
         // Everything that could change something outside of the machine.
         let one = |bits: &[u32]| bits.iter().fold(0u32, |a, b| a | 1 << b);
         block.set(at::INTERCEPT_DR, u32::MAX);
-        block.set(at::INTERCEPT_EXCEPTIONS, one(&[1, 17, 18]));
+        block.set(at::INTERCEPT_EXCEPTIONS, one(&[1, 8, 17, 18]));
         block.set(at::INTERCEPT_1, one(&[0, 1, 2, 3, 15, 18, 19, 22, 24, 26, 27, 28, 29, 30, 31]));
         block.set(at::INTERCEPT_2, one(&[0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14]));
         block.set(at::IO_MAP, MAPS.get() as u64);
