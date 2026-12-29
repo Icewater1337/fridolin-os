@@ -1,0 +1,12 @@
+#!/bin/sh
+# "fridolin node ..." with this machine's folders. Also called fridolin-node, for
+# use at the console: fridolin-node status
+set -eu
+if [ "$(id -u)" = 0 ]; then
+	exec setpriv --reuid=10001 --regid=10001 --clear-groups "$0" "$@"
+fi
+# Its home, with the logins of Claude Code, is not in its own folder: that one is
+# hidden from the sessions it runs.
+export HOME=/data/home TZ=UTC LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin
+cd "$HOME"
+exec /opt/fridolin/fridolin node "$@" --state-dir /data/node

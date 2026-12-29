@@ -10,10 +10,16 @@ def verdict(messages):
                 return "done" if not c.get("is_error") and WANT.search(t) else "wrong tool output: "+repr(t)
     return "done"
 # "please run: COMMAND" in the last thing the user said, and what came of it.
+# "please call: TOOL {...} :done" is the same for one of fridolin's own tools.
+def words(t):
+    try: return json.loads(t)
+    except ValueError: return json.loads(json.loads('"'+t+'"')) # fridolin quotes what people say
 def asked(messages):
     for m in reversed(messages):
         for x in reversed(m["content"] if isinstance(m["content"],list) else [{"type":"text","text":m["content"]}]):
+            if x.get("type")=="tool_result" and x["tool_use_id"].startswith("search"): continue
             if x.get("type")=="tool_result": t=x.get("content"); return None,"it said: "+(t if isinstance(t,str) else "".join(y.get("text","") for y in t or []))
+            if x.get("type")=="text" and (r:=re.findall(r"please call: (\w+) (.*?) :done",x["text"],re.S)): return r[-1],None
             if x.get("type")=="text" and (r:=re.findall(r"please run: (.*?) :end",x["text"],re.S)): return r[-1],None
     return None,None
 class H(http.server.BaseHTTPRequestHandler):
@@ -30,8 +36,13 @@ class H(http.server.BaseHTTPRequestHandler):
         tools=[t.get("name") for t in d.get("tools",[])]
         place=re.search(r"work in (/work/\w+)",s); place=place.group(1) if place else "/work"
         run,said=asked(d.get("messages",[]))
-        if "Bash" in tools and run: blocks=[("tool_use","t%d"%time.time_ns(),"Bash",{"command":run,"description":"try","timeout":100000})]; stop="tool_use"
-        elif said and "please run: " in s: blocks=[("text",said)]; stop="end_turn"
+        if isinstance(run,tuple):
+            name=next((t for t in tools if t.endswith("__"+run[0])),None)
+            if name: blocks=[("tool_use","t%d"%time.time_ns(),name,words(run[1]))]; stop="tool_use"
+            elif "ToolSearch" in tools and s.count('"search')<4: blocks=[("tool_use","search%d"%time.time_ns(),"ToolSearch",{"query":run[0],"max_results":3})]; stop="tool_use" # it brings the tool
+            else: blocks=[("text","it said: there is no tool "+run[0]+" among "+", ".join(tools))]; stop="end_turn"
+        elif "Bash" in tools and run: blocks=[("tool_use","t%d"%time.time_ns(),"Bash",{"command":run,"description":"try","timeout":100000})]; stop="tool_use"
+        elif said and ("please run: " in s or "please call: " in s): blocks=[("text",said)]; stop="end_turn"
         elif "Bash" in tools and "tool_result" not in s:
             blocks=[("tool_use","t1","Bash",{"command":"cd "+place+" && git init -q . && echo hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.com commit -qm x && git log --oneline && ls -la | grep a.txt && python3 -c 'print(6*7)' && node -e 'console.log(1+1)'","description":"try"})]; stop="tool_use"
         else: blocks=[("text",verdict(d.get("messages",[])))]; stop="end_turn"

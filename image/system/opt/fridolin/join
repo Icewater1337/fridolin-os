@@ -1,0 +1,30 @@
+#!/bin/sh
+# Makes this machine a node of a fridolin core that runs elsewhere, instead of a
+# core. Also called fridolin-join.
+# usage: fridolin-join CODE CORE [NAME]
+# CODE and CORE are in the message that "!join" brings, behind --code and --core.
+# The machine gets an address of its own in the core's Tailscale network: open
+# the link it shows and sign in there. What a node offers does nothing until it
+# is approved on the core.
+set -eu
+[ $# -ge 2 ] || { sed -n '2,9s/^# //p' "$0"; exit 2; }
+code=$1 core=$2 name=${3:-fridolin-os}
+[ "$(id -u)" = 0 ] || { echo "only as root"; exit 1; }
+grep -q ' /data ' /proc/mounts || { echo "this machine has no disk to keep that on"; exit 1; }
+if [ -e /data/node/node.json ]; then echo "it is a node already: fridolin-node status"; exit 1; fi
+for d in node home work shared backups; do install -d -o fridolin -g fridolin -m 700 /data/$d; done
+/opt/fridolin/node tailnet --name "$name"
+/opt/fridolin/node join "$code" --core "$core" --name "$name" --box --box-no-fride \
+	--allow uname --allow uptime= --allow df \
+	--root /data/shared:rw --backup-root /data/backups --workstation --workstation-root /data/work
+# From now on: a node, no core. These files take the place of the system's own.
+mkdir -p /data/system/services
+printf 'run /opt/fridolin/start run --container --no-whatsapp\nuser fridolin\noff yes\n' >/data/system/services/fridolin
+{
+	printf '# a node of the core at %s\nrun    /opt/fridolin/node run\nuser   fridolin\nfolder /data/node\nneeds  data network time\ngrace  30\n' "$core"
+	[ -z "${TS_CONTROL_URL:-}" ] || echo "set    TS_CONTROL_URL=$TS_CONTROL_URL"
+} >/data/system/services/node
+sync
+sys stop fridolin
+sys load
+echo "This machine is a node now. Approve it on the core: !approve in your chat, or on the page Nodes."

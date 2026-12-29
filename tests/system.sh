@@ -45,6 +45,10 @@ if [ "$2" = 1 ]; then
 	until_ok 10 has "^short .*status 3, started [2-9]" || fail "short does not start again"
 	sys stop web; has "^web .*off" || fail "web runs on"; page first 2>/dev/null && fail "web answers"
 	sys start web; until_ok 10 page first || fail "web does not start"
+	# A changed file counts from the next start.
+	sed -i 's/^set A=.*/set A=new/' $S/web; p=$(pid); sys load; [ "$(pid)" = "$p" ] || fail "loading ended web"
+	sys restart web; until_ok 10 page first || fail "web does not start after a change"
+	tr '\0' '\n' </proc/$(pid)/environ | grep -qx "A=new" || fail "the change does not count"
 	t=$SECONDS; sys stop stubborn; ((SECONDS - t >= 1 && SECONDS - t <= 5)) || fail "stubborn took $((SECONDS - t)) s"
 	# The address is renewed, then refused, then there is another.
 	until_ok 60 has "eth0 10.8.0.51" || fail "no new address"

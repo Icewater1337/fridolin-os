@@ -66,6 +66,12 @@ system: out/kernel-$(ARCH) $(SYSTEM) out/vm
 fridolin: system
 	@out/vm -arch $(ARCH) -mem 6G -image $(SYSTEM) -net user,hostfwd=tcp:127.0.0.1:18765-:18765 -disk out/fridolin-$(ARCH).disk
 
+# A node of a core that runs elsewhere: see docs/NODE.md. The disk is a file that
+# takes only as much as is in it.
+node: system
+	@[ -e out/node-$(ARCH).disk ] || python3 -c 'open("out/node-$(ARCH).disk", "wb").truncate(16 << 30)'
+	@out/vm -arch $(ARCH) -mem 4G -image $(SYSTEM) -net user -disk out/node-$(ARCH).disk
+
 fridolin-check: system
 	python3 tests/fridolin.py $(ARCH)
 
@@ -82,6 +88,14 @@ $(TESTS)/list: $(SOURCE)/version
 	cd $(SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go test -p 4 -c -vet=off -ldflags "-s -w" -o $(CURDIR)/$(TESTS)/ $(PACKAGES) > /dev/null
 	cd $(SOURCE) && go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' $(PACKAGES) | sed 's#.*/fridolin/##' | grep . | grep -v archtest > $(CURDIR)/$(TESTS)/list
 
+fridolin-node: system out/tailnet-for-tests
+	python3 tests/node.py $(ARCH) $(MINUTES)
+
+# Tailscale's own test server, built with the versions that fridolin uses.
+out/tailnet-for-tests: tests/tailnet/main.go $(SOURCE)/version
+	mkdir -p $(SOURCE)/cmd/tailnet-for-tests && cp tests/tailnet/main.go $(SOURCE)/cmd/tailnet-for-tests/
+	cd $(SOURCE) && GOFLAGS=-mod=mod go build -o ../tailnet-for-tests ./cmd/tailnet-for-tests
+
 fridolin-inside: system $(TESTS)/list
 	out/mkimage -o out/inside-$(ARCH).img -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools $(SOURCE)=/src $(TESTS)=/src/tests-bin tests=/tests
 	python3 tests/inside.py $(ARCH) $(ONLY)
@@ -95,4 +109,4 @@ lint:
 	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
 FORCE:
-.PHONY: all system fridolin fridolin-check fridolin-inside run check lint FORCE
+.PHONY: all system fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE

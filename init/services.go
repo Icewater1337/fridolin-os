@@ -32,18 +32,30 @@ import (
 var serviceFolders = []string{"/etc/system/services", "/data/system/services"}
 
 type service struct {
-	name, user, folder string
-	run, set, needs    []string
-	grace              time.Duration
-	manual             bool
+	name string
 
 	mu     sync.Mutex
+	plan   plan
 	wanted bool
 	pid    int
 	since  time.Time
 	starts int
 	last   string        // how it ended the last time
 	poke   chan struct{} // something is wanted
+}
+
+// plan is what the file says.
+type plan struct {
+	user, folder    string
+	run, set, needs []string
+	grace           time.Duration
+	manual          bool
+}
+
+func (s *service) now() plan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.plan
 }
 
 var services = struct {
@@ -58,7 +70,8 @@ func startServices() {
 	}
 }
 
-// load reads the files and starts what is new. What runs goes on as it is.
+// load reads the files and starts what is new. What runs goes on as it is; what
+// changed about it counts from its next start.
 func load() []error {
 	services.Lock()
 	defer services.Unlock()
@@ -73,12 +86,15 @@ func load() []error {
 		}
 	}
 	for name, file := range files {
-		if services.all[name] != nil {
-			continue
-		}
 		s, err := read(name, file)
 		if err != nil {
 			bad = append(bad, fmt.Errorf("service %s: %w", name, err))
+			continue
+		}
+		if old := services.all[name]; old != nil {
+			old.mu.Lock()
+			old.plan = s.plan
+			old.mu.Unlock()
 			continue
 		}
 		services.all[name] = s
@@ -91,7 +107,7 @@ func read(name, file string) (*service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &service{name: name, user: "root", folder: "/", grace: 20 * time.Second, poke: make(chan struct{}, 1)}
+	p := plan{user: "root", folder: "/", grace: 20 * time.Second}
 	for i, l := range strings.Split(string(b), "\n") {
 		l = strings.TrimSpace(l)
 		if l == "" || l[0] == '#' {
@@ -101,32 +117,31 @@ func read(name, file string) (*service, error) {
 		rest = strings.TrimSpace(rest)
 		switch key {
 		case "run":
-			s.run = words(rest)
+			p.run = words(rest)
 		case "user":
-			s.user = rest
+			p.user = rest
 		case "folder":
-			s.folder = rest
+			p.folder = rest
 		case "set":
-			s.set = append(s.set, rest)
+			p.set = append(p.set, rest)
 		case "needs":
-			s.needs = strings.Fields(rest)
+			p.needs = strings.Fields(rest)
 		case "grace":
 			n, err := strconv.Atoi(rest)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", i+1, err)
 			}
-			s.grace = time.Duration(n) * time.Second
+			p.grace = time.Duration(n) * time.Second
 		case "off":
-			s.manual = rest == "yes"
+			p.manual = rest == "yes"
 		default:
 			return nil, fmt.Errorf("line %d: what is %q?", i+1, key)
 		}
 	}
-	if len(s.run) == 0 || !filepath.IsAbs(s.run[0]) {
+	if len(p.run) == 0 || !filepath.IsAbs(p.run[0]) {
 		return nil, errors.New("it needs \"run\" and the full path of a program")
 	}
-	s.wanted = !s.manual
-	return s, nil
+	return &service{name: name, plan: p, wanted: !p.manual, poke: make(chan struct{}, 1)}, nil
 }
 func words(s string) []string {
 	var out []string
@@ -198,7 +213,7 @@ func (s *service) watch() {
 // ready waits for what the service needs. False if something else is wanted
 // in the meantime.
 func (s *service) ready() bool {
-	for _, n := range s.needs {
+	for _, n := range s.now().needs {
 		s.mu.Lock()
 		s.last = "waits for " + n
 		s.mu.Unlock()
@@ -227,24 +242,25 @@ func (s *service) ready() bool {
 	return true
 }
 func (s *service) begin() (chan int, error) {
-	env := []string{"PATH=" + path, "LANG=C.UTF-8", "USER=" + s.user}
+	p := s.now()
+	env := []string{"PATH=" + path, "LANG=C.UTF-8", "USER=" + p.user}
 	attr := &syscall.SysProcAttr{Setsid: true}
 	uid, gid := 0, 0
-	u, err := user.Lookup(s.user)
+	u, err := user.Lookup(p.user)
 	if err != nil {
 		return nil, err
 	}
 	env = append(env, "HOME="+u.HomeDir)
-	if s.user != "root" {
+	if p.user != "root" {
 		uid, _ = strconv.Atoi(u.Uid)
 		gid, _ = strconv.Atoi(u.Gid)
 		attr.Credential = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
 	}
-	if _, err := os.Stat(s.folder); errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(s.folder, 0o700); err != nil {
+	if _, err := os.Stat(p.folder); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(p.folder, 0o700); err != nil {
 			return nil, err
 		}
-		os.Chown(s.folder, uid, gid)
+		os.Chown(p.folder, uid, gid)
 	}
 	log, err := openLog(s.name)
 	if err != nil {
@@ -260,7 +276,7 @@ func (s *service) begin() (chan int, error) {
 		return nil, err
 	}
 	defer null.Close()
-	end, pid, err := start(s.run, &os.ProcAttr{Dir: s.folder, Env: append(env, s.set...), Files: []*os.File{null, w, w}, Sys: attr})
+	end, pid, err := start(p.run, &os.ProcAttr{Dir: p.folder, Env: append(env, p.set...), Files: []*os.File{null, w, w}, Sys: attr})
 	if err != nil {
 		r.Close()
 		log.Close()
@@ -297,7 +313,7 @@ func (s *service) follow(end chan int) string {
 			s.mu.Lock()
 			if !s.wanted && kill == nil {
 				syscall.Kill(-s.pid, syscall.SIGTERM)
-				kill = time.After(s.grace)
+				kill = time.After(s.plan.grace)
 			}
 			s.mu.Unlock()
 		case <-kill:
@@ -318,7 +334,7 @@ func (s *service) want(on bool) {
 
 // quiet waits until the service has ended.
 func (s *service) quiet() {
-	for end := time.Now().Add(s.grace + 2*time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	for end := time.Now().Add(s.now().grace + 2*time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		s.mu.Lock()
 		pid := s.pid
 		s.mu.Unlock()
@@ -412,7 +428,7 @@ sys start NAME      start a service
 sys stop NAME       stop it, until the machine starts anew
 sys restart NAME
 sys log NAME        what it said last
-sys load            look for new services
+sys load            look for new services and for changes
 sys off             switch the machine off
 sys reboot          start it anew
 `
