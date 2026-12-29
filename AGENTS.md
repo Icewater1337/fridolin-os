@@ -28,6 +28,8 @@ different, change the plan in the same commit and say why.
 - **No secrets** in this repository, in images, logs or chat. Tests use the fake
   AI server in `tests/claude-run`. Where a real login is needed, a person types
   it, never an assistant.
+- **Nothing personal** in this repository, in commit messages or in logs: no names
+  of people, no addresses, nothing about who uses what where. It is public.
 - Milestone 0 is go or no-go. If it fails for a reason that cannot be fixed,
   stop and say so.
 - The development computer may have a fridolin in use. Keep builds and virtual
