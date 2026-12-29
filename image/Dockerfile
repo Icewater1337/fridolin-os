@@ -36,6 +36,7 @@ RUN set -eu; cd /tmp; get() { curl -fsSL --retry 5 --retry-all-errors -o "$1" "$
     install -m755 restic rclone-*/rclone litestream /usr/local/bin/; rm -rf /tmp/*
 RUN groupadd --gid 10001 fridolin && useradd --uid 10001 --gid 10001 --home-dir /data/fridolin/home --shell /bin/bash fridolin \
  && git config --system --add safe.directory '*'
+RUN groupadd --gid 10002 fride && useradd --uid 10002 --gid 10002 --home-dir /data/fride/home --shell /bin/bash fride
 
 # ---- the checks: a real MCP server and Python's tests ----
 FROM programs AS tests

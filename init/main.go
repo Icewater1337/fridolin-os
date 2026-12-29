@@ -15,6 +15,7 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -62,6 +63,7 @@ func main() {
 			}
 		}
 		go network()
+		go windows()
 		go keepTime()
 		startServices()
 		go listen()
@@ -101,6 +103,41 @@ func main() {
 		if time.Since(began) < time.Second {
 			time.Sleep(time.Second)
 		}
+	}
+}
+
+// windows: with the kernel's option window=17778:17777 what arrives at port 17778
+// goes to 17777, a service that listens to nobody but this computer. For a virtual
+// machine whose host lets in only itself (make fridolin), never for a real network.
+func windows() {
+	line, _ := os.ReadFile("/proc/cmdline")
+	for _, w := range strings.Fields(string(line)) {
+		from, to, ok := strings.Cut(strings.TrimPrefix(w, "window="), ":")
+		if !ok || !strings.HasPrefix(w, "window=") {
+			continue
+		}
+		l, err := net.Listen("tcp", ":"+from)
+		if err != nil {
+			say("%s: %v", w, err)
+			continue
+		}
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				go func() {
+					in, err := net.Dial("tcp", "127.0.0.1:"+to)
+					if err != nil {
+						c.Close()
+						return
+					}
+					splice(c, in)
+				}()
+			}
+		}()
 	}
 }
 

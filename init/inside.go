@@ -130,7 +130,7 @@ func mountHome() {
 			os.Chown(d, agentID, agentID)
 		}
 	}
-	os.Chmod("/tmp", 0o1777)
+	syscall.Chmod("/tmp", 0o1777) // os.Chmod leaves out the 1
 	os.MkdirAll("/run/user/1000", 0o700)
 	os.Chown("/run/user/1000", agentID, agentID)
 	// Whoever is in here may be root: the wall is around the machine, not in it.
@@ -147,7 +147,7 @@ func settle(w wish) []string {
 	setTime(w.Now)
 	syscall.Sethostname([]byte(w.Name))
 	os.WriteFile("/etc/hostname", []byte(w.Name+"\n"), 0o644)
-	os.WriteFile("/etc/hosts", []byte("127.0.0.1 localhost "+w.Name+"\n::1 localhost\n"), 0o644)
+	os.WriteFile("/etc/hosts", []byte("127.0.0.1 localhost "+w.Name+" gateway.docker.internal\n::1 localhost\n"), 0o644)
 	os.WriteFile(ownCA, []byte(w.CA), 0o644)
 	if f, err := os.OpenFile(ownBundle, os.O_APPEND|os.O_WRONLY, 0); err == nil {
 		io.WriteString(f, "\n"+w.CA)

@@ -1,0 +1,99 @@
+# FrIDE's buckets
+
+For whoever changes `kernel/src/arch/x86_64/bucket.rs` or `init/buckets.go`, or wants to
+know what an agent in a bucket can do.
+
+A bucket is a virtual machine that runs our own kernel once more. Unlike a cell
+([CELLS.md](CELLS.md)) it does not talk to the kernel your fridolin runs on. So a mistake
+in that kernel's many calls is no way out, and a crash in a bucket stays in the bucket.
+All workspaces of a bucket share one machine: the bucket is the wall, never the workspace.
+
+## What a bucket promises
+
+| A program inside, even as root and with a kernel of its own | |
+| --- | --- |
+| **Files** | sees the system's programs, which it cannot change, and the bucket's own disk. Nothing of the computer, of FrIDE or of other buckets |
+| **Network** | has none, not even a network card. It can ask for a connection to a name and a port; the service outside makes it if a rule of this bucket allows it. The computer itself, fridolin, FrIDE and other buckets are refused unless a rule names them |
+| **Logins** | holds stand-ins. The service puts the real one into requests to the host it belongs to, and only encrypted, or to this computer itself. Secrets that FrIDE gives as plain variables are inside, as FrIDE says |
+| **Ports** | can be reached from this computer only, at a port the service picks, if FrIDE asked for it |
+| **Crash** | ends itself. FrIDE sees it and starts the bucket again when it is needed, with its files |
+
+| One bucket can take | At most |
+| --- | --- |
+| Memory | What FrIDE gives it (8 GB) and a little for its keeper, taken when it is used and given back when it is free. If the computer has less, the bucket ends, not fridolin |
+| Processor | As much as one busy program outside |
+| Disk | 64 GB, and never the last sixteenth of the computer's |
+| Connections | 512 at once |
+
+A bucket nobody uses for 30 seconds is switched off; its files stay. It starts again in
+1 to 2 seconds in emulation, by itself, with the next command.
+
+**What stays:** `/home/agent`. Everything else is as new after each start, `/tmp` and also
+what root installed.
+
+## How to use it
+
+FrIDE does it all, unchanged: it knows the command `sbx` of Docker's sandboxes, and our
+system brings an `sbx` of its own that takes the same words. For looking inside:
+
+```bash
+sbx ls
+```
+
+`sbx exec -i NAME bash` runs something in a bucket, `sbx policy ls` shows what each may
+reach, `sys log buckets` what was refused. Only root and FrIDE's user can do that.
+
+**Where there are none.** Buckets need a processor with AMD-V. On ARM and on Intel there
+are none, and FrIDE says so. If the system runs in a virtual machine, that one's host has to
+allow machines within it (QEMU: `-cpu host` with KVM on AMD). FrIDE itself works without.
+We do not make a cell look like a bucket: it would be a weaker wall under the same name.
+
+## How it is built
+
+```
+ FrIDE ── sbx ── service "buckets" ── line ── agent ── programs     user fride │ in the machine
+                  │ rules, logins              (init/inside.go)
+                  └ keeper: a program in a cell, whose memory is the machine's memory
+                                               our kernel ── hypervisor
+```
+
+- **The hypervisor** (`bucket.rs`, `svm.rs`) knows three things: memory, processors and
+  interrupts. The machine's memory is a part of the keeper's, its processors are the
+  keeper's threads. So scheduler, limits and the end of it all are those that programs have.
+  It never reads the machine's code to imitate an instruction.
+- **The keeper** (`machine.go`) plays the devices: disk, console, the line. It sits in a cell
+  without network, files or other programs. Whoever breaks out of the machine is in there.
+- **Page tables of its own.** The machine does not use the keeper's tables. It gets a second
+  set, filled as it touches memory and cleared where the keeper's change.
+- **Our kernel inside** knows that it is in a bucket and asks by calls instead of using
+  imitated chips. It gives free memory back.
+- **The line** (`mux.go`) is the only connection. Many streams share it. Each side takes only
+  what it has room for. A machine that breaks the rules loses the line and is switched off.
+- **The service** (`buckets.go`, `proxy.go`) runs as FrIDE's own user: the wall is between a
+  bucket and everybody else, not between FrIDE and what it uses.
+- **Logins.** For hosts that a login belongs to, and no others, the proxy opens the
+  encryption and closes it again on the way out. The bucket trusts a certificate for that,
+  made up at each start. The command that prints the login is asked for each request, so a
+  renewed one counts at once.
+
+## How it is tested
+
+| | |
+| --- | --- |
+| `bucket` | Our kernel in a machine: start, memory given and taken back, limits, disk, crash, sudden end |
+| `in-calls`, `in-many` | Our checks of calls, and Python, Node, git and Claude Code, once more inside a bucket |
+| `hostile` | Kernels made up at random, each with 600 pieces chosen to hurt: registers, interrupts, broken page tables, lying devices, noise. Beside them a decent machine and a program outside have to calculate correctly |
+| `buckets` | The service and `sbx`: every promise above, tried from inside |
+| `make fride-check` | FrIDE itself, x86-64: Claude Code in two buckets at once, each looks for the other's files, secrets and ports, one crashes in three ways while fridolin is asked all the time. Then FrIDE's own three tests with real sandboxes, unchanged |
+
+## Known gaps
+
+| Gap | Matters when |
+| --- | --- |
+| Tried on real AMD processors only inside GitHub's own virtual machines | The PC is the first without a layer below: M4 starts with these checks |
+| The processor's own leaks. Buckets of different cells flush its predictions when they follow each other, but two that run on the two halves of one core at once can measure each other | Before unknown code runs beside secrets on the PC: M4 |
+| All buckets share the memory of the system's programs, read only. By timing, one can tell what another one recently used | Only against somebody who measures patiently |
+| No Docker and no compilers inside. What root installs is gone after a restart | A project that needs them. FrIDE's stacks need Docker and do not run in a bucket |
+| `sbx exec -t` (a terminal) does not exist. FrIDE does not use it: it has terminals of its own inside | Somebody wants a shell by hand: `sbx exec -i NAME bash` |
+| A bucket's disk file grows and does not shrink when files in it are deleted | A bucket that wrote a lot once. Removing the bucket frees it |
+| A hostile kernel can make the service hold up to 128 MB for data nobody fetches | Many hostile buckets at once |

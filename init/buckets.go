@@ -94,9 +94,14 @@ type running struct {
 	ports  map[int]net.Listener
 	ended  chan struct{} // closed once the process is gone
 	result string
+
+	mu    sync.Mutex
+	users int         // commands that run in it, and connections to its ports
+	rest  *time.Timer // since there are none
 }
 type keeper struct {
 	folder string
+	idle   time.Duration
 	mu     sync.Mutex
 	all    map[string]*bucket
 }
@@ -104,15 +109,27 @@ type keeper struct {
 func bucketsMain(args []string) int {
 	fs := flag.NewFlagSet("buckets", flag.ContinueOnError)
 	folder := fs.String("folder", bucketsFolder, "where they are")
+	idle := fs.Duration("idle", 30*time.Second, "a bucket in which nothing is asked for is switched off after this")
 	if fs.Parse(args) != nil {
 		return 2
 	}
-	k := &keeper{folder: *folder, all: map[string]*bucket{}}
+	k := &keeper{folder: *folder, idle: *idle, all: map[string]*bucket{}}
 	if err := k.serve(); err != nil {
 		fmt.Fprintln(os.Stderr, "buckets:", err)
 		return 1
 	}
 	return 0
+}
+
+// possible says why there can be no buckets here, if so. FrIDE shows it.
+func possible() error {
+	f, err := os.Open("/dev/bucket")
+	if errors.Is(err, syscall.ENODEV) {
+		return errors.New("there are no buckets on this computer: they need a processor with AMD-V, and if this is a virtual machine itself, its host has to allow machines within it")
+	} else if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func (k *keeper) serve() error {
@@ -314,7 +331,11 @@ func (k *keeper) do(args []string) (string, error) {
 			Name   string `json:"name"`
 			Status string `json:"status"`
 		}
-		return asJSON(map[string]any{"checks": []check{{"Daemon", "pass"}, {"Authentication", "pass"}}})
+		machines := check{"Virtual machines", "pass"}
+		if possible() != nil {
+			machines.Status = "fail"
+		}
+		return asJSON(map[string]any{"checks": []check{{"Daemon", "pass"}, {"Authentication", "pass"}, machines}})
 	case two == "settings ls":
 		// These are ways out that ours does not have.
 		var rows []map[string]any
@@ -335,6 +356,9 @@ func (k *keeper) do(args []string) (string, error) {
 	case word(0) == "ports":
 		return k.ports(args[1:])
 	case two == "policy ls":
+		if err := possible(); err != nil {
+			return "", err
+		}
 		return k.rules()
 	case two == "policy allow" && word(2) == "network":
 		return k.allow(args[3:])
@@ -434,6 +458,9 @@ func (k *keeper) list(args []string) (string, error) {
 }
 
 func (k *keeper) create(args []string) (string, error) {
+	if err := possible(); err != nil {
+		return "", err
+	}
 	// The image is always the system's own, and nothing of this computer is in
 	// there, so some of what can be asked for is so anyway.
 	_, has, err := options(args, map[string]bool{"name": true, "memory": true, "m": true, "t": true, "template": true, "pull": true, "skills": true, "p": true, "publish": true})
@@ -749,9 +776,51 @@ func (k *keeper) dropSecret(args []string) (string, error) {
 // ---- the machine ----
 
 // start has the bucket's machine run.
-func (b *bucket) start() (*running, error) {
+// use wakes the bucket if it sleeps, and keeps it awake until `done`.
+func (b *bucket) use() (r *running, done func(), err error) {
 	b.turn.Lock()
 	defer b.turn.Unlock()
+	if r, err = b.start(); err != nil {
+		return nil, nil, err
+	}
+	return r, r.use(), nil
+}
+
+// use counts somebody who needs the machine. After the last one it is switched
+// off, as Docker's sandboxes are: FrIDE puts a bucket to sleep by ending what it
+// runs in there, and says no more. What is on the bucket's disk stays.
+func (r *running) use() (done func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.users++
+	if r.rest != nil {
+		r.rest.Stop()
+	}
+	return sync.OnceFunc(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.users--; r.users == 0 {
+			r.rest = time.AfterFunc(r.b.keep.idle, func() { r.b.sleep(r) })
+		}
+	})
+}
+func (b *bucket) sleep(r *running) {
+	b.turn.Lock()
+	defer b.turn.Unlock()
+	r.mu.Lock()
+	users := r.users
+	r.mu.Unlock()
+	b.mu.Lock()
+	same := b.runs == r
+	b.mu.Unlock()
+	if same && users == 0 {
+		note("%s has nothing to do", b.plan.Name)
+		b.off()
+	}
+}
+
+// start: with the turn held.
+func (b *bucket) start() (*running, error) {
 	b.mu.Lock()
 	r, gone, p := b.runs, b.gone, b.plan
 	b.mu.Unlock()
@@ -923,6 +992,7 @@ func (r *running) publish(ports []int) error {
 					continue
 				}
 				go func() {
+					defer r.use()()
 					b, _ := json.Marshal(wish{Do: "connect", Port: n})
 					s, err := r.line.open(b)
 					if err != nil {
@@ -940,6 +1010,9 @@ func (r *running) publish(ports []int) error {
 func (b *bucket) stop() error {
 	b.turn.Lock()
 	defer b.turn.Unlock()
+	return b.off()
+}
+func (b *bucket) off() error {
 	b.mu.Lock()
 	r := b.runs
 	b.mu.Unlock()
@@ -996,10 +1069,11 @@ func (k *keeper) exec(c net.Conn, early []byte, q asked, p *parts) error {
 	if err != nil {
 		return err
 	}
-	r, err := b.start()
+	r, done, err := b.use()
 	if err != nil {
 		return err
 	}
+	defer done()
 	text, _ := json.Marshal(w)
 	s, err := r.line.open(text)
 	if err != nil {

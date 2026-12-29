@@ -1,0 +1,7 @@
+# FrIDE's buckets: each is a virtual machine (docs/BUCKETS.md). The command "sbx"
+# talks to this service.
+run    /usr/lib/fridolin-os/buckets
+user   fride
+folder /data/buckets
+needs  data
+grace  30

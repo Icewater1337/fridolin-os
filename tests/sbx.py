@@ -16,7 +16,7 @@ def test(f): TESTS.append(f); return f
 @test
 def what_fride_asks_first():
     need(re.search(r"v([0-9]+)\.([0-9]+)\.[0-9]+", sbx("version")).groups() >= ("0", "50"))
-    need({c["name"]: c["status"] for c in json.loads(sbx("diagnose", "--json"))["checks"]} == {"Daemon": "pass", "Authentication": "pass"})
+    need({c["name"]: c["status"] for c in json.loads(sbx("diagnose", "--json"))["checks"]} == {"Daemon": "pass", "Authentication": "pass", "Virtual machines": "pass"})
     r = json.loads(sbx("policy", "ls", "--json"))["rules"]; need([x for x in r if x["scope"] == "global" and x["decision"] == "deny" and x["resources"] == ["**"] and x["status"] == "active"], r)
     s = {x["key"]: x["value"] for x in json.loads(sbx("settings", "ls", "--json"))}; need(s["ssh.agentForwardingEnabled"] is False and s["claude.chrome"] is False)
     need(json.loads(sbx("mcp", "ls", "--json")) == [] and json.loads(sbx("ls", "--json")) == [])
@@ -43,7 +43,7 @@ def running_things():
     need(sh("one", "pgrep -x yes; true") == "", "it talks to nobody for ever")
     t = time.monotonic(); need(sh("one", "sleep 60 & echo done") == "done\n"); need(time.monotonic() - t < 10, "waited for what stays")
     t = [threading.Thread(target=lambda i=i: res.append(sh("one", 'echo "$1"; sleep .2', str(i)) == f"{i}\n")) for i in range(20)]; res = []; [x.start() for x in t]; [x.join() for x in t]; need(res == [True] * 20, res)
-    need(sh("one", "sudo -n id -u; sudo sh -c 'echo x > /etc/of-root'; stat -c %U /etc/of-root") == "0\nroot\n")
+    need(sh("one", "stat -c '%a %U' /tmp ~") == "1777 root\n755 agent\n"); need(sh("one", "sudo -n id -u; sudo sh -c 'echo x > /etc/of-root'; stat -c %U /etc/of-root") == "0\nroot\n")
 @test
 def two_know_nothing_of_each_other():
     sh("one", "echo secret-of-one > ~/mine; echo x > /tmp/x"); need(sh("two", "ls -A ~ /tmp; cat ~/mine 2>&1; true").find("secret-of-one") < 0)
@@ -77,8 +77,11 @@ def the_way_out():
     l = json.loads(sbx("secret", "ls", "--sandbox", "one", "--json")); need(l == {"secrets": [], "custom_secrets": [{"targets": ["localhost"], "placeholder": "fride-guarded-0123456789"}]}, l); need(json.loads(sbx("secret", "ls", "-g", "--json"))["custom_secrets"] == [])
     need("this bucket" in sh("one", who)); o = sh("one", get, "-H", "Authorization: Bearer fride-guarded-0123456789", "-H", "PRIVATE-TOKEN: fride-guarded-0123456789", s.replace("host.docker.internal", "localhost"), "--noproxy", ""); need('"Bearer the-real-one"' in o and '"token": "the-real-one"' in o, o)
     o = sh("one", get, "-u", "x:fride-guarded-0123456789", "https://localhost/", "--noproxy", ""); need(base64.b64encode(b"x:the-real-one").decode() in o, o)
-    open("/tmp/login", "w").write("a-renewed-one\n"); time.sleep(2.2); o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", "https://localhost/", "--noproxy", ""); need("token a-renewed-one" in o, o)
-    o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", url); need("fride-guarded" in o, "a login went out in the clear", o)
+    open("/tmp/login", "w").write("a-renewed-one\n"); o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", "https://localhost/", "--noproxy", ""); need("token a-renewed-one" in o, o)
+    # Also at another port, and to this computer without encryption, as nothing crosses a network then (tests/fride.py: what does goes without).
+    o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", url); need("token a-renewed-one" in o, o)
+    other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); other.socket = c.wrap_socket(other.socket, server_side=True); threading.Thread(target=other.serve_forever, daemon=True).start()
+    sbx("policy", "allow", "network", "--sandbox", "one", f"localhost:{other.server_address[1]}"); o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", f"https://localhost:{other.server_address[1]}/", "--noproxy", ""); need("token a-renewed-one" in o, o)
     for n in ("one", "two"): need("a-renewed-one" not in sh(n, "env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'; cat /etc/ssl/bucket.crt"), "the real one is in the bucket")
     # Another name inside than outside, and a rule that goes away with a connection open.
     o = sh("one", get, "-H", "Host: github.com", "https://localhost/", "--noproxy", ""); need("421" in o, o)
@@ -129,14 +132,18 @@ def what_stays():
 def the_service_starts_anew():
     global D
     D.terminate(); need(D.wait(60) == 0); D = service(); need([(r["name"], r["status"]) for r in json.loads(sbx("ls", "--json"))] == [("one", "stopped"), ("two", "stopped")]); need(sh("two", "echo again") == "again\n")
-    D.kill(); D.wait(); time.sleep(1); left = [l for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.split("\n") if "-wire" in l and "machine" in l]; need(not left, "machines without a keeper", left); D = service(); need(sh("two", "echo again") == "again\n")
+    D.kill(); D.wait(); time.sleep(1); left = [l for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.split("\n") if "-wire" in l and "machine" in l]; need(not left, "machines without a keeper", left); D = service("-idle", "2s"); need(sh("two", "echo again") == "again\n")
+    # Nothing to do: it goes to sleep. A command that runs keeps it awake, and so does somebody at one of its ports.
+    long = subprocess.Popen(["sbx", "exec", "one", "sleep", "7"]); subprocess.Popen(["sbx", "exec", "two", "sh", "-c", "(python3 -c \"import socket; s = socket.create_server(('', 7788)); s.accept()[0].recv(9)\" &)"]).wait(); time.sleep(.5)
+    c = socket.create_connection(("127.0.0.1", next(r["host_port"] for r in json.loads(sbx("ports", "two", "--json")) if r["sandbox_port"] == 7788))); time.sleep(4.5); need([state(n) for n in ("one", "two")] == ["running"] * 2, "asleep too early"); c.close(); need(long.wait(30) == 0); time.sleep(4); need([state(n) for n in ("one", "two")] == ["stopped"] * 2, "it does not go to sleep"); need(sh("one", "echo awake") == "awake\n")
 
-def service():
-    p = subprocess.Popen(["/lib/fridolin-os/buckets", "-folder", F], stdout=open("/tmp/buckets.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, SSL_CERT_FILE="/tmp/srv.pem"))
+def service(*a):
+    p = subprocess.Popen(["/lib/fridolin-os/buckets", "-folder", F, *a], stdout=open("/tmp/buckets.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, SSL_CERT_FILE="/tmp/srv.pem"))
     for _ in range(200):
         if os.path.exists(F + "/socket") and subprocess.run(["sbx", "version"], capture_output=True).returncode == 0: return p
         time.sleep(.05)
     raise AssertionError("the service does not start")
+def state(n): return next(r["status"] for r in json.loads(sbx("ls", "--json")) if r["name"] == n)
 subprocess.run("openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem -out /tmp/c.pem -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null && cat /tmp/k.pem /tmp/c.pem > /tmp/srv.pem; echo 127.0.0.1 this-machine.test >> /etc/hosts", shell=True, check=True)
 D = service(); bad = 0
 for f in TESTS:

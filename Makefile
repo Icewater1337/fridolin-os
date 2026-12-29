@@ -1,9 +1,11 @@
 # make run      build everything and start the system on this terminal, with a disk
 # make check    build everything and run all checks in virtual machines
-# make fridolin start the system with fridolin in it, for http://127.0.0.1:18765
+# make fridolin start the system with fridolin in it, for http://127.0.0.1:18765,
+#               and FrIDE, for http://127.0.0.1:17777
 # make check RUNS=100   the same, with 100 runs of Claude Code in a row
 # make node     a machine that joins your running fridolin, see docs/NODE.md
 # make fridolin-inside  fridolin's own tests and its brains in cells, inside it
+# make fride-check      FrIDE with buckets, inside it (x86-64)
 # make fridolin-node    a core and a node, two machines, all by themselves
 # ARCH=arm64 builds for ARM instead of x86-64 (needs no emulation on a Mac).
 ARCH ?= amd64
@@ -54,7 +56,7 @@ out/root-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target tests --output type=tar,dest=$@ image
 
 DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
-WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools
+WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride
 comma := ,
 $(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find tests image/files -type f -not -name '*.pyc')
 	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) tests=/tests
@@ -69,13 +71,26 @@ out/system-$(ARCH).tar: image/Dockerfile | out
 out/fridolin-$(ARCH): FORCE | out
 	cd $(FRIDOLIN) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X $$(go list -m)/internal/version.version=$$(git describe --tags --always)" -o $(CURDIR)/$@ ./cmd/fridolin
 
-$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find image/files image/system -type f)
+# FrIDE, built from what a checkout knows of its repository's main branch. FRIDE
+# names another place, also in local.mk, a file for this computer only.
+-include local.mk
+FRIDE ?= ../fride
+FRIDE_AT ?= origin/main
+FRIDE_SOURCE = out/fride-src
+$(FRIDE_SOURCE)/version: FORCE | out
+	@python3 tools/copy-of.py $(FRIDE) $(FRIDE_AT) $(FRIDE_SOURCE)
+
+out/fride-$(ARCH): $(FRIDE_SOURCE)/version
+	cd $(FRIDE_SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$$(cat version)" -o $(CURDIR)/$@ .
+
+$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find image/files image/system -type f)
 	out/mkimage -o $@ $(WHOLE)
 
 system: out/kernel-$(ARCH) $(SYSTEM) out/vm
 
+MACHINES_amd64 = -machines# for FrIDE's buckets
 fridolin: system
-	@out/vm -arch $(ARCH) -mem 6G -image $(SYSTEM) -net user,hostfwd=tcp:127.0.0.1:18765-:18765 -disk out/fridolin-$(ARCH).disk
+	@out/vm -arch $(ARCH) -mem 6G $(MACHINES_$(ARCH)) -image $(SYSTEM) -net user,hostfwd=tcp:127.0.0.1:18765-:18765,hostfwd=tcp:127.0.0.1:17777-:17778 -append window=17778:17777 -disk out/fridolin-$(ARCH).disk
 
 # A node of a core that runs elsewhere: see docs/NODE.md. The disk is a file that
 # takes only as much as is in it.
@@ -113,6 +128,15 @@ fridolin-inside: system $(TESTS)/list
 	out/mkimage -o out/inside-$(ARCH).img $(subst $(DROP),$(DROP)$(comma)usr/local/bin/claude,$(WHOLE)) $(SOURCE)=/src $(TESTS)=/src/tests-bin tests=/tests
 	python3 tests/inside.py $(ARCH) $(ONLY)
 
+# FrIDE with buckets: its own tests with real sandboxes, unchanged, and two buckets
+# at work of which one crashes. ONLY names one of them, see tests/fride.py.
+fride-check: system
+	mkdir -p out/fride-tests-$(ARCH)
+	cd $(FRIDE_SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go test -c -vet=off -ldflags "-s -w" -o $(CURDIR)/out/fride-tests-$(ARCH)/whole .
+	cd $(FRIDE_SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go test -c -vet=off -ldflags "-s -w" -o $(CURDIR)/out/fride-tests-$(ARCH)/bucket ./internal/bucket
+	out/mkimage -o out/fride-check-$(ARCH).img $(WHOLE) out/fride-tests-$(ARCH)=/usr/src/fride-tests tests=/tests
+	python3 tests/fride.py $(ARCH) $(ONLY)
+
 out:
 	mkdir -p out
 
@@ -122,4 +146,4 @@ lint:
 	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
 FORCE:
-.PHONY: all system fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE
+.PHONY: all system fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE

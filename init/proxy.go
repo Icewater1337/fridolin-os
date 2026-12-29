@@ -41,7 +41,6 @@ import (
 
 const (
 	longestHead = 1 << 20 // of a request
-	secretLasts = 2 * time.Second
 )
 
 type proxy struct {
@@ -70,7 +69,7 @@ type known struct {
 	secret
 	mu    sync.Mutex
 	value string
-	at    time.Time
+	at    time.Time // when the command was asked for it
 }
 
 func newProxy(p bucketPlan) (*proxy, error) {
@@ -329,6 +328,17 @@ func (r rest) CloseWrite() error {
 	return r.Close()
 }
 
+// watched is one whose first byte somebody still waits for.
+type watched struct {
+	rest
+	looked <-chan struct{}
+}
+
+func (w watched) Read(p []byte) (int, error) {
+	<-w.looked
+	return w.rest.Read(p)
+}
+
 func (x *proxy) serve(c net.Conn) {
 	defer c.Close()
 	in := newClient(c)
@@ -375,7 +385,7 @@ func (x *proxy) tunnel(in *client, q *http.Request) {
 	}
 	defer x.drop(l)
 	const yes = "HTTP/1.1 200 Connection established\r\n\r\n"
-	if port != 443 || !x.guarded(host) {
+	if !x.guarded(host) {
 		up, err := dial(host, port)
 		if err != nil {
 			in.say(http.StatusBadGateway, err.Error())
@@ -391,6 +401,25 @@ func (x *proxy) tunnel(in *client, q *http.Request) {
 		return
 	}
 	io.WriteString(in.b, yes)
+	if port != 443 {
+		// It may be something else than HTTPS, where the other side speaks first.
+		looked, answer, secret := make(chan struct{}), make(chan bool, 1), false
+		go func() {
+			b, err := in.r.Peek(1)
+			answer <- err == nil && b[0] == 0x16 // as each TLS connection begins
+			close(looked)
+		}()
+		select {
+		case secret = <-answer:
+		case <-time.After(time.Second):
+		}
+		if !secret {
+			if up, err := dial(host, port); err == nil {
+				splice(watched{rest{in}, looked}, up)
+			}
+			return
+		}
+	}
 	t := tls.Server(rest{in}, &tls.Config{Certificates: []tls.Certificate{*leaf}, NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12})
 	late := time.AfterFunc(30*time.Second, func() { in.b.Close() })
 	err = t.Handshake()
@@ -458,7 +487,8 @@ func (x *proxy) pass(in *client, q *http.Request, scheme, host string, port int)
 	out.URL = &url.URL{Scheme: scheme, Host: at, Path: q.URL.Path, RawPath: q.URL.RawPath, RawQuery: q.URL.RawQuery, ForceQuery: q.URL.ForceQuery}
 	out.Header.Del("Proxy-Connection")
 	out.Header.Del("Proxy-Authorization")
-	if scheme == "https" {
+	// A login never crosses a network in the clear. To this computer it crosses none.
+	if scheme == "https" || host == "localhost" {
 		if err := x.fill(out.Header, host); err != nil {
 			note("%s: a login for %s could not be fetched: %v", x.name, host, err)
 			in.say(http.StatusBadGateway, "the login for "+host+" could not be fetched")
@@ -565,14 +595,15 @@ func (x *proxy) fill(h http.Header, host string) error {
 }
 
 // get asks the command. It is asked again and again, so a login that was renewed
-// or taken away counts at once; only what comes together shares an answer.
+// or taken away counts at once; only who waited while it was asked shares an answer.
 func (k *known) get() (string, error) {
+	came := time.Now()
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.value != "" && time.Since(k.at) < secretLasts {
+	if k.value != "" && k.at.After(came) {
 		return k.value, nil
 	}
-	k.value = ""
+	k.value, k.at = "", time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", k.Command)
@@ -585,7 +616,7 @@ func (k *known) get() (string, error) {
 	if v == "" || strings.ContainsAny(v, "\r\n") {
 		return "", errors.New("the command printed no login")
 	}
-	k.value, k.at = v, time.Now()
+	k.value = v
 	return v, nil
 }
 
