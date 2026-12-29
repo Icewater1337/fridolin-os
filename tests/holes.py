@@ -2,6 +2,9 @@
 # Free memory full of holes, as after a long time: every second page is taken,
 # so nothing longer than one is in a row. All that needs more must work.
 import ctypes, fcntl, mmap, os, resource, socket, subprocess, threading, time
+# It takes nearly all memory of the machine, so it runs on our own kernel only:
+# in a container it would starve everything else there.
+if "fridolin-os" not in os.uname().version: raise SystemExit("HOLES: only for a virtual machine with our kernel")
 C = ctypes.CDLL(None, use_errno=True); P = 4096; M = 1 << 20
 C.mmap.restype = C.mremap.restype = ctypes.c_void_p; C.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
 C.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]; C.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]; C.mremap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
