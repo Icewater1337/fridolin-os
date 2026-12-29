@@ -1,17 +1,21 @@
-//! TCP and UDP on the loopback addresses.
+//! TCP and UDP sockets. What stays inside the machine takes a short way; the
+//! rest goes through `tcp` and `wire`.
 use super::stream::{self, Conn};
+use super::tcp::{self, Tcb};
+use super::wire::{self, Ip, Packet};
 use super::*;
 use crate::socket_ops;
 use crate::sync::{Global, Var};
 use crate::wait::{self, WaitQueue};
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::Weak;
 
 /// Addresses are kept in the IPv6 form; IPv4 ones as ::ffff:a.b.c.d.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Addr {
-    ip: [u8; 16],
-    port: u16,
+    pub ip: Ip,
+    pub port: u16,
 }
 const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 const ANY: [u8; 16] = [0; 16];
@@ -22,14 +26,22 @@ impl Addr {
         ip[12..].copy_from_slice(&a);
         Addr { ip, port }
     }
+    /// The low ports belong to the system.
+    fn allowed(&self) -> Res<()> {
+        if self.port != 0 && self.port < 1024 && !crate::proc::cred().has(crate::proc::cap::NET_BIND_SERVICE) {
+            return Err(EACCES);
+        }
+        Ok(())
+    }
     fn is_v4(&self) -> bool {
         self.ip[..12] == MAPPED
     }
     fn any(&self) -> bool {
         self.ip == ANY || self.is_v4() && self.ip[12..] == [0; 4]
     }
+    /// Does this address belong to this machine?
     fn local(&self) -> bool {
-        self.any() || self.is_v4() && self.ip[12] == 127 || self.ip == Self::one6()
+        self.any() || self.is_v4() && self.ip[12] == 127 || self.ip == Self::one6() || wire::ours(&self.ip)
     }
     fn one6() -> [u8; 16] {
         let mut a = [0; 16];
@@ -96,7 +108,7 @@ static NEXT_PORT: Global<u16> = Global::new(0);
 fn free_port(used: impl Fn(u16) -> bool) -> Res<u16> {
     let n = NEXT_PORT.get();
     if *n == 0 {
-        *n = 32768 + (crate::arch::random() % 20000) as u16;
+        *n = 32768 + (crate::random::number() % 20000) as u16;
     }
     for _ in 0..28000 {
         *n = if *n >= 60999 { 32768 } else { *n + 1 };
@@ -110,7 +122,10 @@ fn free_port(used: impl Fn(u16) -> bool) -> Res<u16> {
 enum Role {
     Fresh,
     Listening { backlog: usize, waiting: VecDeque<Arc<Tcp>> },
-    Connected(Conn),
+    /// Connected to a socket on this machine.
+    Here(Conn),
+    /// Connected, or about to be, through the network.
+    Wire(Arc<Tcb>),
 }
 pub struct Tcp {
     family: u16,
@@ -121,16 +136,16 @@ pub struct Tcp {
     err: Var<i32>,
     progress: Var<u8>, // a connect in progress: 1 it worked, 2 it failed
     changed: WaitQueue,
-    options: Options,
+    options: Arc<Options>,
     me: Weak<Tcp>,
 }
 static TCP: Mutex<Vec<Weak<Tcp>>> = Mutex::new(Vec::new());
 
 impl Tcp {
     pub fn new(family: u16) -> Arc<Tcp> {
-        Self::with(family, Role::Fresh, Addr::unset(family), None)
+        Self::with(family, Role::Fresh, Addr::unset(family), None, Arc::new(Options::new()))
     }
-    fn with(family: u16, role: Role, here: Addr, there: Option<Addr>) -> Arc<Tcp> {
+    fn with(family: u16, role: Role, here: Addr, there: Option<Addr>, options: Arc<Options>) -> Arc<Tcp> {
         Arc::new_cyclic(|w| Tcp {
             family,
             role: Mutex::new(role),
@@ -140,7 +155,7 @@ impl Tcp {
             err: Var::new(0),
             progress: Var::new(0),
             changed: WaitQueue::new(),
-            options: Options::new(),
+            options,
             me: w.clone(),
         })
     }
@@ -149,15 +164,71 @@ impl Tcp {
     }
     fn conn(&self) -> Option<Conn> {
         match &*self.role.lock() {
-            Role::Connected(c) => Some(c.clone()),
+            Role::Here(c) => Some(c.clone()),
             _ => None,
         }
     }
+    fn wire(&self) -> Option<Arc<Tcb>> {
+        match &*self.role.lock() {
+            Role::Wire(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+    pub fn options_copy(&self) -> Options {
+        self.options.copy()
+    }
+    /// For a listener: may one more wait to be accepted?
+    pub fn has_room(&self) -> bool {
+        matches!(&*self.role.lock(), Role::Listening { backlog, waiting } if waiting.len() <= *backlog)
+    }
+    /// Somebody from outside connected to this listener. False if it cannot
+    /// have them any more.
+    pub fn arrived(&self, t: Arc<Tcb>) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        let new = Tcp::with(self.family, Role::Wire(t.clone()), t.here, Some(t.there), t.options.clone());
+        if let Role::Listening { waiting, .. } = &mut *self.role.lock() {
+            waiting.push_back(new);
+        }
+        self.changed.wake();
+        true
+    }
+    /// Begins to connect to another machine.
+    fn call(&self, to: Addr) -> Res<()> {
+        let from = self.here.get();
+        let card = self.options.get(1, 25).map(name_of);
+        let r = wire::route(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        if !self.bound.get() {
+            self.take_port(Addr { ip: r.src, port: 0 })?;
+        }
+        self.here.set(Addr { ip: r.src, port: self.here.get().port });
+        let t = Tcb::open(self.here.get(), to, self.options.clone())?;
+        self.there.set(Some(to));
+        *self.role.lock() = Role::Wire(t);
+        self.changed.wake();
+        Ok(())
+    }
+    /// Waits until a call got through, or says how it is with it.
+    fn await_call(&self, f: &File, t: &Arc<Tcb>) -> Res {
+        let deadline = self.options.timeout(21).filter(|_| !f.nonblock()).map(crate::time::deadline);
+        match wait::retry_for(f.nonblock(), deadline, |a| a(&t.can_write), || t.ready()) {
+            Ok(()) => Ok(0),
+            Err(EAGAIN) if f.nonblock() => Err(EALREADY),
+            Err(EAGAIN) => Err(EINPROGRESS),
+            Err(ERESTART) => Err(ERESTART),
+            Err(e) => {
+                *self.role.lock() = Role::Fresh;
+                Err(e)
+            }
+        }
+    }
     fn take_port(&self, mut a: Addr) -> Res<()> {
+        a.allowed()?;
         let mut l = TCP.lock();
         let live: Vec<Arc<Tcp>> = l.iter().filter_map(|w| w.upgrade()).collect();
         if a.port == 0 {
-            a.port = free_port(|p| live.iter().any(|t| t.here.get().port == p))?;
+            a.port = free_port(|p| live.iter().any(|t| t.here.get().port == p) || tcp::uses(p))?;
         } else {
             let reuse = self.options.flag(1, 2) || self.options.flag(1, 15);
             let clash = live.iter().any(|t| {
@@ -185,7 +256,7 @@ impl Tcp {
             self.here.set(Addr { ip: to.ip, port: self.here.get().port });
         }
         let (a, b) = stream::pair(true, me(), (0, 0, 0));
-        let other = Tcp::with(t.family, Role::Connected(b), to, Some(self.here.get()));
+        let other = Tcp::with(t.family, Role::Here(b), to, Some(self.here.get()), Arc::new(t.options.copy()));
         wait::retry(f.nonblock(), |a| a(&t.changed), || match &mut *t.role.lock() {
             Role::Listening { backlog, waiting } => {
                 if waiting.len() > *backlog {
@@ -196,7 +267,7 @@ impl Tcp {
             }
             _ => Err(ECONNREFUSED),
         })?;
-        *self.role.lock() = Role::Connected(a);
+        *self.role.lock() = Role::Here(a);
         self.there.set(Some(to));
         t.changed.wake();
         self.changed.wake();
@@ -240,13 +311,20 @@ impl Socket for Tcp {
             1 => return Ok(0),
             _ => return Err(Errno(self.err.replace(0))),
         }
+        if let Some(t) = self.wire() {
+            return if t.known() { Err(EISCONN) } else { self.await_call(f, &t) };
+        }
         match &*self.role.lock() {
             Role::Fresh => {}
-            Role::Connected(_) => return Err(EISCONN),
+            Role::Here(_) => return Err(EISCONN),
             _ => return Err(EINVAL),
         }
         if !to.local() {
-            return Err(ENETUNREACH);
+            self.call(to)?;
+            return match self.wire() {
+                Some(t) if !f.nonblock() => self.await_call(f, &t),
+                _ => Err(EINPROGRESS),
+            };
         }
         match self.reach(f, to) {
             Err(EAGAIN | ERESTART) if !f.nonblock() => Err(ERESTART),
@@ -269,15 +347,7 @@ impl Socket for Tcp {
             Role::Listening { waiting, .. } => waiting.pop_front().ok_or(EAGAIN),
             _ => Err(EINVAL),
         };
-        let s = if f.nonblock() {
-            op()?
-        } else {
-            wait::until(|a| a(&self.changed), deadline, || match op() {
-                Err(EAGAIN) => None,
-                r => Some(r),
-            })
-            .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))?
-        };
+        let s = wait::retry_for(f.nonblock(), deadline, |a| a(&self.changed), op)?;
         self.changed.wake();
         Ok(file(s, flags))
     }
@@ -285,9 +355,15 @@ impl Socket for Tcp {
         self.here.get().bytes(self.family)
     }
     fn peer(&self) -> Res<Vec<u8>> {
+        if self.wire().is_some_and(|t| t.connecting()) {
+            return Err(ENOTCONN);
+        }
         Ok(self.there.get().ok_or(ENOTCONN)?.bytes(self.family))
     }
     fn send(&self, f: &File, buf: &mut Buf, mut m: Message) -> Res {
+        if let Some(t) = self.wire() {
+            return t.send(f, buf, &m, self.options.timeout(21));
+        }
         let Some(c) = self.conn() else {
             return Err(if m.flags & MSG_NOSIGNAL == 0 { crate::fs::pipe::broken_pipe() } else { EPIPE });
         };
@@ -295,20 +371,35 @@ impl Socket for Tcp {
         c.send(f, buf, &mut m, self.options.timeout(21))
     }
     fn recv(&self, f: &File, buf: &mut Buf, flags: u32) -> Res<Received> {
+        if let Some(t) = self.wire() {
+            return t.recv(f, buf, flags, self.options.timeout(20));
+        }
         let c = self.conn().ok_or(ENOTCONN)?;
         let mut r = c.recv(f, buf, flags, self.options.timeout(20))?;
         r.peer = None;
         Ok(r)
     }
     fn shutdown(&self, how: u32) -> Res {
+        if let Some(t) = self.wire() {
+            t.shutdown(how)?;
+            return Ok(0);
+        }
         self.conn().ok_or(ENOTCONN)?.shutdown(how);
         Ok(0)
     }
     fn options(&self) -> &Options {
         &self.options
     }
+    fn option_set(&self) {
+        if let Some(t) = self.wire() {
+            t.changed();
+        }
+    }
     fn error(&self) -> i32 {
-        self.err.replace(0)
+        match self.wire() {
+            Some(t) => t.error(),
+            None => self.err.replace(0),
+        }
     }
     fn listening(&self) -> bool {
         matches!(*self.role.lock(), Role::Listening { .. })
@@ -327,7 +418,8 @@ impl Ops for Tcp {
                     POLLIN | POLLRDNORM
                 }
             }
-            Role::Connected(c) => c.poll(),
+            Role::Here(c) => c.poll(),
+            Role::Wire(t) => t.poll(),
         }
     }
     fn queues(&self, _: &File, add: &mut dyn FnMut(&WaitQueue)) {
@@ -335,11 +427,21 @@ impl Ops for Tcp {
         if let Some(c) = self.conn() {
             c.queues(add);
         }
+        if let Some(t) = self.wire() {
+            add(&t.can_read);
+            add(&t.can_write);
+        }
     }
     fn ioctl(&self, _: &File, cmd: u32, arg: usize) -> Res {
         match cmd {
             0x541b | 0x5411 => {
-                let n = self.conn().map_or(0, |c| if cmd == 0x541b { c.waiting() } else { c.unsent() });
+                let n = match (self.wire(), self.conn()) {
+                    (Some(t), _) if cmd == 0x541b => t.waiting(),
+                    (Some(t), _) => t.unsent(),
+                    (_, Some(c)) if cmd == 0x541b => c.waiting(),
+                    (_, Some(c)) => c.unsent(),
+                    _ => 0,
+                };
                 crate::mm::user::put(arg, n as i32)?;
                 Ok(0)
             }
@@ -350,9 +452,13 @@ impl Ops for Tcp {
         let old = core::mem::replace(&mut *self.role.lock(), Role::Fresh);
         TCP.lock().retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), self));
         match old {
-            Role::Connected(c) => c.close(),
+            Role::Here(c) => c.close(),
+            Role::Wire(t) => t.close(),
             Role::Listening { waiting, .. } => {
                 for w in waiting {
+                    if let Some(t) = w.wire() {
+                        t.abort();
+                    }
                     if let Some(c) = w.conn() {
                         c.close();
                     }
@@ -364,17 +470,29 @@ impl Ops for Tcp {
     }
 }
 
+/// The socket that takes calls to this address.
+pub fn listener(to: &Addr) -> Option<Arc<Tcp>> {
+    let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
+    live.into_iter().find(|t| t.listening() && t.here.get().takes(to, t.only6()))
+}
+/// The name of a card, as an option holds it.
+fn name_of(v: Vec<u8>) -> String {
+    String::from_utf8_lossy(v.split(|b| *b == 0).next().unwrap_or(&[])).into_owned()
+}
+
 // ---- UDP ----
-struct Packet {
+struct Datagram {
     from: Addr,
     data: Vec<u8>,
 }
+/// What may wait in one socket.
+const MOST_WAITING: usize = 4 << 20;
 pub struct Udp {
     family: u16,
     here: Var<Addr>,
     there: Var<Option<Addr>>,
     bound: Var<bool>,
-    inbox: Mutex<VecDeque<Packet>>,
+    inbox: Mutex<VecDeque<Datagram>>,
     err: Var<i32>,
     q: WaitQueue,
     options: Options,
@@ -399,6 +517,7 @@ impl Udp {
         self.options.flag(41, 26)
     }
     fn take_port(&self, mut a: Addr) -> Res<()> {
+        a.allowed()?;
         let mut l = UDP.lock();
         let live: Vec<Arc<Udp>> = l.iter().filter_map(|w| w.upgrade()).collect();
         if a.port == 0 {
@@ -410,6 +529,64 @@ impl Udp {
         self.bound.set(true);
         l.push(self.me.clone());
         Ok(())
+    }
+    /// The socket for a datagram: rather one that is connected to its sender.
+    fn find(from: &Addr, to: &Addr) -> Option<Arc<Udp>> {
+        let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
+        let fits = |t: &&Arc<Udp>| t.here.get().takes(to, t.only6()) && t.there.get().is_none_or(|p| p == *from);
+        live.iter().filter(fits).max_by_key(|t| t.there.get().is_some()).cloned()
+    }
+    fn give(&self, d: Datagram) {
+        {
+            let mut q = self.inbox.lock();
+            if q.len() < 4096 && q.iter().map(|x| x.data.len() + 64).sum::<usize>() < MOST_WAITING {
+                q.push_back(d);
+            }
+        }
+        self.q.wake();
+    }
+    /// Through a card. In pieces if need be is not possible yet.
+    fn send_out(&self, to: Addr, data: &[u8]) -> Res<()> {
+        let card = self.options.get(1, 25).map(name_of);
+        let from = self.here.get();
+        let r = wire::route(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        if r.everybody(&to.ip) && !self.options.flag(1, 6) {
+            return Err(EACCES);
+        }
+        let hops = match (to.is_v4(), wire::multicast(&to.ip)) {
+            (true, false) => self.options.number(0, 2).unwrap_or(64),
+            (true, true) => self.options.number(0, 33).unwrap_or(1),
+            (false, false) => self.options.number(41, 16).unwrap_or(64),
+            (false, true) => self.options.number(41, 18).unwrap_or(1),
+        };
+        let len = 8 + data.len();
+        wire::send(&r, &to.ip, wire::UDP, hops.clamp(1, 255) as u8, len, 6, |b| {
+            b[..2].copy_from_slice(&from.port.to_be_bytes());
+            b[2..4].copy_from_slice(&to.port.to_be_bytes());
+            b[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+            b[8..].copy_from_slice(data);
+        })
+    }
+}
+/// A datagram came from outside. False if nobody here wants it.
+pub fn udp_input(from: Addr, to: Addr, data: &[u8], p: &Packet) -> bool {
+    if p.mine {
+        let Some(t) = Udp::find(&from, &to) else { return false };
+        t.give(Datagram { from, data: data.to_vec() });
+        return true;
+    }
+    let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for t in live.iter().filter(|t| t.here.get().takes(&to, t.only6()) && t.there.get().is_none_or(|p| p == from)) {
+        t.give(Datagram { from, data: data.to_vec() });
+    }
+    true
+}
+/// One that we sent did not arrive.
+pub fn udp_complaint(here: &Addr, there: &Addr, e: Errno) {
+    let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for t in live.iter().filter(|t| t.there.get() == Some(*there) && t.here.get() == *here) {
+        t.err.set(e.0);
+        t.q.wake();
     }
 }
 impl Socket for Udp {
@@ -433,13 +610,12 @@ impl Socket for Udp {
             return Ok(0);
         }
         let to = Addr::parse(addr, self.family)?.target();
-        if !to.local() {
-            return Err(ENETUNREACH);
-        }
+        let here = self.here.get();
+        let ip = if to.local() { to.ip } else { wire::route(&to.ip, (!here.any()).then_some(here.ip), None)?.src };
         if !self.bound.get() {
-            self.take_port(Addr { ip: to.ip, port: 0 })?;
-        } else if self.here.get().any() {
-            self.here.set(Addr { ip: to.ip, port: self.here.get().port });
+            self.take_port(Addr { ip, port: 0 })?;
+        } else if here.any() || self.there.get().is_some() {
+            self.here.set(Addr { ip, port: here.port });
         }
         self.there.set(Some(to));
         Ok(0)
@@ -455,9 +631,6 @@ impl Socket for Udp {
             Some(a) => Addr::parse(a, self.family)?.target(),
             None => self.there.get().ok_or(EDESTADDRREQ)?,
         };
-        if !to.local() {
-            return Err(ENETUNREACH);
-        }
         if buf.left() > 65507 {
             return Err(EMSGSIZE);
         }
@@ -470,15 +643,13 @@ impl Socket for Udp {
         }
         let data = buf.take_all()?;
         let n = data.len();
+        if !to.local() {
+            self.send_out(to, &data)?;
+            return Ok(n);
+        }
         let from = Addr { port: self.here.get().port, ip: if self.here.get().any() { to.ip } else { self.here.get().ip } };
-        let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
-        match live.iter().find(|t| t.here.get().takes(&to, t.only6()) && t.there.get().is_none_or(|p| p == from)) {
-            Some(t) => {
-                if t.inbox.lock().len() < 4096 {
-                    t.inbox.lock().push_back(Packet { from, data });
-                }
-                t.q.wake();
-            }
+        match Udp::find(&from, &to) {
+            Some(t) => t.give(Datagram { from, data }),
             None => {
                 if self.there.get().is_some() {
                     self.err.set(ECONNREFUSED.0);
@@ -490,7 +661,7 @@ impl Socket for Udp {
     }
     fn recv(&self, f: &File, buf: &mut Buf, flags: u32) -> Res<Received> {
         let deadline = self.options.timeout(20).map(crate::time::deadline);
-        let mut op = || {
+        let op = || {
             let e = self.err.replace(0);
             if e != 0 {
                 return Err(Errno(e));
@@ -504,14 +675,7 @@ impl Socket for Udp {
             }
             Ok(r)
         };
-        if f.nonblock() || flags & MSG_DONTWAIT != 0 {
-            return op();
-        }
-        wait::until(|a| a(&self.q), deadline, || match op() {
-            Err(EAGAIN) => None,
-            r => Some(r),
-        })
-        .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))
+        wait::retry_for(f.nonblock() || flags & MSG_DONTWAIT != 0, deadline, |a| a(&self.q), op)
     }
     fn shutdown(&self, _how: u32) -> Res {
         if self.there.get().is_none() {
@@ -547,42 +711,101 @@ impl Ops for Udp {
         UDP.lock().retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), self));
     }
 }
-/// The old way to ask about network cards: there is only "lo".
+/// What programs are told about a network card.
+pub struct Card {
+    pub index: u32,
+    pub name: String,
+    pub loopback: bool,
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    /// Addresses, with their prefix as it is written (24 for IPv4).
+    pub own: Vec<(Ip, u8)>,
+}
+impl Card {
+    pub fn flags(&self) -> u32 {
+        // up, running; loopback, or broadcast and multicast
+        if self.loopback { 0x49 } else { 0x1043 }
+    }
+    pub fn kind(&self) -> u16 {
+        if self.loopback { 772 } else { 1 }
+    }
+}
+pub fn cards() -> Vec<Card> {
+    let lo = Card { index: 1, name: "lo".into(), loopback: true, mac: [0; 6], mtu: 65536, own: vec![(wire::v4([127, 0, 0, 1]), 8), (Addr::one6(), 128)] };
+    let more = wire::all().into_iter().map(|i| Card {
+        index: i.index,
+        name: i.name.clone(),
+        loopback: false,
+        mac: i.mac,
+        mtu: i.mtu.get() as u32,
+        own: i.own.lock().iter().filter(|o| o.trial.is_none()).map(|o| (o.ip, if wire::is4(&o.ip) { o.prefix - 96 } else { o.prefix })).collect(),
+    });
+    core::iter::once(lo).chain(more).collect()
+}
+/// The old way to ask about network cards.
 pub fn interface_ioctl(cmd: u32, arg: usize) -> Res {
     use crate::mm::user;
     let mut req = [0u8; 40];
+    let all = cards();
+    let four = |c: &Card| c.own.iter().find(|a| wire::is4(&a.0)).copied();
+    let put_name = |req: &mut [u8], c: &Card| {
+        req[..16].fill(0);
+        req[..c.name.len()].copy_from_slice(c.name.as_bytes());
+    };
     if cmd == 0x8912 {
-        // SIOCGIFCONF
+        // SIOCGIFCONF: those with an IPv4 address
         let [len, _] = user::get::<[i32; 2]>(arg)?;
         let at = user::get::<usize>(arg.wrapping_add(8))?;
-        if at != 0 && len >= 40 {
-            req[..2].copy_from_slice(b"lo");
-            req[16..18].copy_from_slice(&AF_INET.to_le_bytes());
-            req[20..24].copy_from_slice(&[127, 0, 0, 1]);
-            user::write(at, &req)?;
+        let with: Vec<_> = all.iter().filter_map(|c| Some((c, four(c)?.0))).collect();
+        let mut n = 0;
+        for (c, ip) in &with {
+            if at != 0 {
+                if len < n + 40 {
+                    break;
+                }
+                put_name(&mut req, c);
+                req[16..18].copy_from_slice(&AF_INET.to_le_bytes());
+                req[20..24].copy_from_slice(&ip[12..]);
+                user::write(at.wrapping_add(n as usize), &req)?;
+            }
+            n += 40;
         }
-        user::put(arg, 40i32)?;
+        user::put(arg, n)?;
         return Ok(0);
     }
     if !(0x8910..=0x8942).contains(&cmd) {
         return Err(ENOTTY);
     }
     user::read(arg, &mut req)?;
-    let name = &req[..16];
-    if cmd != 0x8910 && !name.starts_with(b"lo\0") {
-        return Err(ENODEV);
-    }
+    let c = if cmd == 0x8910 {
+        let want = u32::from_le_bytes(req[16..20].try_into().unwrap());
+        all.iter().find(|c| c.index == want)
+    } else {
+        let name = name_of(req[..16].to_vec());
+        all.iter().find(|c| c.name == name)
+    };
+    let c = c.ok_or(ENODEV)?;
     match cmd {
-        0x8910 if req[16..20] != 1i32.to_le_bytes() => return Err(ENODEV),
-        0x8910 => req[..16].copy_from_slice(b"lo\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
-        0x8913 => req[16..18].copy_from_slice(&0x49u16.to_le_bytes()),
+        0x8910 => put_name(&mut req, c),
+        0x8913 => req[16..18].copy_from_slice(&(c.flags() as u16).to_le_bytes()),
         0x8915 | 0x8919 | 0x891b => {
+            let (ip, prefix) = four(c).ok_or(EADDRNOTAVAIL)?;
+            let ip = u32::from_be_bytes(ip[12..].try_into().unwrap());
+            let mask = u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0);
+            let v = match cmd {
+                0x891b => mask,
+                0x8919 if !c.loopback => ip | !mask,
+                _ => ip,
+            };
             req[16..18].copy_from_slice(&AF_INET.to_le_bytes());
-            req[20..24].copy_from_slice(if cmd == 0x891b { &[255, 0, 0, 0] } else { &[127, 0, 0, 1] });
+            req[20..24].copy_from_slice(&v.to_be_bytes());
         }
-        0x8921 => req[16..20].copy_from_slice(&65536i32.to_le_bytes()),
-        0x8927 => req[16..18].copy_from_slice(&772u16.to_le_bytes()),
-        0x8933 => req[16..20].copy_from_slice(&1i32.to_le_bytes()),
+        0x8921 => req[16..20].copy_from_slice(&c.mtu.to_le_bytes()),
+        0x8927 => {
+            req[16..18].copy_from_slice(&c.kind().to_le_bytes());
+            req[18..24].copy_from_slice(&c.mac);
+        }
+        0x8933 => req[16..20].copy_from_slice(&c.index.to_le_bytes()),
         _ => return Err(ENOTTY),
     }
     user::write(arg, &req)?;

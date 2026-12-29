@@ -1,6 +1,6 @@
 //! The kernel's heap: fixed sizes up to 2 KB from shared pages, larger pieces
 //! as whole blocks of frames.
-use super::{frame, PAGE};
+use super::{frame, patch, PAGE};
 use crate::arch::{phys_to_virt, virt_to_phys};
 use crate::sync::Global;
 use core::alloc::{GlobalAlloc, Layout};
@@ -19,6 +19,17 @@ fn class(l: &Layout) -> Option<usize> {
 }
 fn order(l: &Layout) -> usize {
     l.size().max(l.align()).div_ceil(PAGE).next_power_of_two().trailing_zeros() as usize
+}
+/// 2^order pages in a row for the kernel, if need be put together.
+pub fn block(order: usize) -> Option<usize> {
+    frame::alloc_block(order).map(phys_to_virt).or_else(|| patch::alloc(order))
+}
+pub fn free_block(va: usize, order: usize) {
+    if patch::holds(va) {
+        patch::free(va, order);
+    } else {
+        frame::free_block(virt_to_phys(va), order);
+    }
 }
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -39,8 +50,9 @@ unsafe impl GlobalAlloc for Heap {
             p as *mut u8
         } else {
             let o = order(&l);
+            let Some(va) = block(o) else { return core::ptr::null_mut() };
             *USED.get() += PAGE << o;
-            frame::alloc_block(o).map_or(core::ptr::null_mut(), |pa| phys_to_virt(pa) as *mut u8)
+            va as *mut u8
         }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -52,7 +64,7 @@ unsafe impl GlobalAlloc for Heap {
         } else {
             let o = order(&l);
             *USED.get() -= PAGE << o;
-            frame::free_block(virt_to_phys(p as usize), o);
+            free_block(p as usize, o);
         }
     }
 }

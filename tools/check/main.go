@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -19,18 +20,25 @@ import (
 
 type step struct {
 	name, command string
-	seconds       int
+	seconds, cpus int
+	disk          string // none, "disk" or "cutdisk"
+	options       string // for the kernel
+	mem           string
+	far           bool // a second machine at the other end of a cable
 }
 
 func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	runs := flag.Int("runs", 3, "runs of Claude Code in a row")
-	jobs := flag.Int("j", 0, "machines at once, 0 for half the processors, at most 5")
+	jobs := flag.Int("j", 0, "machines at once, 0 for as many as fill half the processors")
+	cpus := flag.Int("cpus", 2, "processors of each machine that does not say otherwise")
 	mem := flag.String("mem", "2G", "memory of each machine")
+	cuts := flag.Int("cuts", 200, "power cuts for the disk to survive")
+	more := flag.String("append", "", "more options for the kernel")
 	flag.Parse()
 	only := flag.Args()
 	if *jobs < 1 {
-		*jobs = max(1, min(runtime.NumCPU()/2, 5))
+		*jobs = max(1, (runtime.NumCPU()/2+*cpus-1) / *cpus)
 	}
 
 	f, err := os.Open("tests/steps.txt")
@@ -38,7 +46,8 @@ func main() {
 		fail(err)
 	}
 	var steps []step
-	r := strings.NewReplacer("@ARCH@", *arch, "@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs))
+	r := strings.NewReplacer("@ARCH@", *arch, "@RUNS@", strconv.Itoa(*runs), "@TIME@", strconv.Itoa(90+15**runs),
+		"@CUTS@", strconv.Itoa(*cuts), "@CUTTIME@", strconv.Itoa(60+*cuts/4))
 	for s := bufio.NewScanner(f); s.Scan(); {
 		w := strings.Fields(r.Replace(s.Text()))
 		if len(w) < 3 || w[0][0] == '#' {
@@ -49,7 +58,25 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n})
+			own, disk, options, size, far := *cpus, "", *more, *mem, false
+			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
+				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
+					if own, err = strconv.Atoi(c); err != nil {
+						fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
+					}
+				} else if o, ok := strings.CutPrefix(w[2], "kernel:"); ok {
+					options += " " + o
+				} else if m, ok := strings.CutPrefix(w[2], "mem="); ok {
+					size = m
+				} else if w[2] == "far" {
+					far = true
+				} else if w[2] == "disk" || w[2] == "cutdisk" {
+					disk = w[2]
+				} else {
+					break
+				}
+			}
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far})
 		}
 	}
 	if len(steps) == 0 {
@@ -59,7 +86,7 @@ func main() {
 	if err := os.MkdirAll(logs, 0o755); err != nil {
 		fail(err)
 	}
-	fmt.Printf("%d checks on %s, %d at once, logs in %s\n", len(steps), *arch, *jobs, logs)
+	fmt.Printf("%d checks on %s, %d at once with %d processors each, logs in %s\n", len(steps), *arch, *jobs, *cpus, logs)
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	slots := make(chan bool, *jobs)
@@ -67,9 +94,20 @@ func main() {
 	begin := time.Now()
 	for _, s := range steps {
 		wait.Add(1)
-		slots <- true
+		places := 1
+		if s.far {
+			places = min(2, *jobs)
+		}
+		for range places {
+			slots <- true
+		}
 		go func() {
-			defer func() { <-slots; wait.Done() }()
+			defer func() {
+				for range places {
+					<-slots
+				}
+				wait.Done()
+			}()
 			t := time.Now()
 			name := filepath.Join(logs, s.name+".log")
 			log, err := os.Create(name)
@@ -77,7 +115,21 @@ func main() {
 				fail(err)
 			}
 			defer log.Close()
-			c := exec.Command("out/vm", "-arch", *arch, "-mem", *mem, "-time", strconv.Itoa(s.seconds), "-job", s.command)
+			args := []string{"-arch", *arch, "-mem", s.mem, "-cpus", strconv.Itoa(s.cpus), "-append", s.options, "-time", strconv.Itoa(s.seconds), "-job", s.command}
+			if s.disk == "cutdisk" {
+				args = append(args, "-cutdisk", "64")
+			} else if s.disk != "" {
+				// An empty one each time.
+				d := filepath.Join(logs, s.name+".disk")
+				if err := os.Truncate(d, 0); err == nil {
+					err = os.Truncate(d, 4<<30)
+				}
+				args = append(args, "-disk", d)
+			}
+			if s.far {
+				args = append(args, "-cable", "perfect", "-peer", "python3 /tests/net.py far")
+			}
+			c := exec.Command("out/vm", args...)
 			if own, ok := strings.CutPrefix(s.command, "host: "); ok {
 				// Ends with an error of its own when it takes too long.
 				a := strings.Fields(own)
@@ -88,12 +140,21 @@ func main() {
 			lock.Lock()
 			defer lock.Unlock()
 			took := time.Since(t).Seconds()
+			if err == nil && summary(name) == "" {
+				err = errors.New("no word of success")
+			}
 			if err == nil {
 				fmt.Printf("ok    %-16s %5.0f s  %s\n", s.name, took, summary(name))
 				return
 			}
 			bad++
 			fmt.Printf("FAIL  %-16s %5.0f s  %v, see %s\n", s.name, took, err, name)
+			// Its end, for where the file is not at hand.
+			b, _ := os.ReadFile(name)
+			l := strings.Split(strings.TrimSpace(string(b)), "\n")
+			for _, x := range l[max(0, len(l)-120):] {
+				fmt.Printf("      | %.300s\n", x)
+			}
 		}()
 	}
 	wait.Wait()

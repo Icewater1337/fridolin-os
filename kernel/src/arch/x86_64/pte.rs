@@ -7,6 +7,7 @@ const RW: u64 = 2;
 const US: u64 = 4;
 const AD: u64 = 0x60;
 const BIG: u64 = 0x80;
+const UNCACHED: u64 = 0x18;
 const G: u64 = 0x100;
 const HIDDEN: u64 = 0x200; // in use, but the program may not touch it
 const NX: u64 = 1 << 63;
@@ -17,6 +18,7 @@ pub enum Kernel {
     Code,
     Const,
     Data,
+    Device,
 }
 #[inline]
 pub fn present(e: u64) -> bool {
@@ -56,5 +58,6 @@ pub fn kernel(pa: PhysAddr, k: Kernel, big: bool) -> u64 {
             Kernel::Code => 0,
             Kernel::Const => NX,
             Kernel::Data => NX | RW,
+            Kernel::Device => NX | RW | UNCACHED,
         }
 }

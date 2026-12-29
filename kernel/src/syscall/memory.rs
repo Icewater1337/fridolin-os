@@ -124,6 +124,25 @@ pub fn mapped(addr: usize, len: usize) -> Res<()> {
     }
     Ok(())
 }
+/// Waits until what was written to files through this range is safe.
+pub fn msync(addr: usize, len: usize) -> Res {
+    mapped(addr, len)?;
+    let s = sched::current().space().ok_or(EINVAL)?;
+    let end = addr + page_up(len);
+    let mut at = addr;
+    while at < end {
+        let inode = {
+            let i = s.inner.lock();
+            let a = i.area_at(at).ok_or(ENOMEM)?.1;
+            at = a.end;
+            a.back.as_ref().filter(|_| a.shared).map(|b| b.dentry.inode.clone())
+        };
+        if let Some(i) = inode {
+            i.sync()?;
+        }
+    }
+    Ok(0)
+}
 pub fn mincore(addr: usize, len: usize, out: usize) -> Res {
     if addr % PAGE != 0 {
         return Err(EINVAL);

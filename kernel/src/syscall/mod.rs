@@ -12,6 +12,7 @@ use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::File;
 use crate::mm::user;
+use crate::proc::cap;
 use crate::sched;
 use crate::sync::{Mutex, Var};
 use crate::time;
@@ -88,9 +89,16 @@ pub fn handle(f: &mut TrapFrame) {
             Err(ENOSYS)
         }
     };
+    let r = match r {
+        Err(EABSENT) => {
+            println!("{:?}: a copy with a lock held was not repeated", nr);
+            Err(EFAULT)
+        }
+        r => r,
+    };
     if trace > 0 {
         match r {
-            Err(e) if trace > 1 || !matches!(e, ENOENT | EAGAIN | ERESTART | ETIMEDOUT) => {
+            Err(e) if trace > 1 || !matches!(e, ENOENT | EAGAIN | ERESTART | ERESTARTSURE | ETIMEDOUT) => {
                 println!("[{} {}] {:?}({:#x}, {:#x}, {:#x}) = error {}", t.tid.get(), String::from_utf8_lossy(&t.name.get()), nr, a[0], a[1], a[2], e.0)
             }
             Ok(Some(v)) if trace > 1 => println!("[{}] {:?} = {:#x}", t.tid.get(), nr, v),
@@ -100,7 +108,7 @@ pub fn handle(f: &mut TrapFrame) {
     match r {
         Ok(Some(v)) => f.set_ret(v),
         Ok(None) => {} // a new program runs
-        Err(e @ (ERESTART | ERESTARTNOHAND)) => {
+        Err(e @ (ERESTART | ERESTARTSURE | ERESTARTNOHAND)) => {
             t.restart.set(Some(e));
             t.attention.set(true);
         }
@@ -193,8 +201,14 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         truncate => files::truncate(a[0], a[1] as i64),
         ftruncate => files::ftruncate(a[0], a[1] as i64),
         fallocate => files::fallocate(a[0], a[1] as u32, a[2] as i64, a[3] as i64),
-        fsync | fdatasync | syncfs => file(a[0]).map(|_| 0),
-        sync => Ok(0),
+        fsync | fdatasync | syncfs => {
+            let f = file(a[0])?;
+            f.ops.sync(&f).map(|_| 0)
+        }
+        sync => {
+            let _ = crate::fs::store::sync_all();
+            Ok(0)
+        }
         fadvise64 | readahead => file(a[0]).map(|_| 0),
         getxattr => files::getxattr(a[0], a[1], true),
         lgetxattr => files::getxattr(a[0], a[1], false),
@@ -274,14 +288,15 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[0] % crate::mm::PAGE != 0 || a[2] & !7 != 0 || a[2] & 5 == 5 {
                 return Err(EINVAL);
             }
-            memory::mapped(a[0], a[1]).map(|_| 0)
+            if a[2] & 4 != 0 {
+                memory::msync(a[0], a[1])
+            } else {
+                memory::mapped(a[0], a[1]).map(|_| 0)
+            }
         }
         mincore => memory::mincore(a[0], a[1], a[2]),
         mlock | munlock | mlockall | munlockall | mlock2 => Ok(0),
-        membarrier => match a[0] {
-            0 => Ok(0x7f),
-            _ => Ok(0),
-        },
+        membarrier => process::membarrier(a[0], a[1]),
         // ---- processes ----
         clone | clone3 | fork | vfork => process::clone(f, n, a),
         exit => {
@@ -356,25 +371,12 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             _ => Err(EINVAL),
         },
         sched_rr_get_interval => user::put(a[1], [0i64, 4_000_000]).map(|_| 0),
-        sched_getaffinity => {
-            process::by_tid(a[0] as i32).map_err(|_| ESRCH)?;
-            if a[1] < 8 {
-                return Err(EINVAL);
-            }
-            user::put(a[2], 1u64)?;
-            Ok(8)
-        }
-        sched_setaffinity => {
-            process::by_tid(a[0] as i32).map_err(|_| ESRCH)?;
-            if a[1] == 0 || user::get::<u8>(a[2])? & 1 == 0 {
-                return Err(EINVAL); // there is only processor 0 so far
-            }
-            Ok(0)
-        }
+        sched_getaffinity => process::affinity(a[0] as i32, a[1] as u32 as usize, a[2]),
+        sched_setaffinity => process::set_affinity(a[0] as i32, a[1] as u32 as usize, a[2]),
         getcpu => {
-            for p in [a[0], a[1]] {
+            for (p, v) in [(a[0], crate::smp::me().id.get() as u32), (a[1], 0)] {
                 if p != 0 {
-                    user::put(p, 0u32)?;
+                    user::put(p, v)?;
                 }
             }
             Ok(0)
@@ -427,6 +429,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[0] != 0 {
                 return Err(EINVAL);
             }
+            crate::proc::right(cap::SYS_TIME)?;
             // Far enough from the end of the count that it never gets there.
             let t = time::get_spec(a[1])?;
             if t > i64::MAX as u64 / 2 {
@@ -457,6 +460,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         uname => process::uname(a[0]),
         sysinfo => process::sysinfo(a[0]),
         sethostname => {
+            crate::proc::right(cap::SYS_ADMIN)?;
             let mut b = vec![0u8; a[1].min(64)];
             user::read(a[0], &mut b)?;
             *HOSTNAME.lock() = String::from_utf8_lossy(&b).into_owned();
@@ -466,11 +470,11 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             if a[2] & !7 != 0 {
                 return Err(EINVAL);
             }
-            crate::dev::fill_random(&mut user::Buf::user(a[0], a[1])?)
+            crate::random::read(&mut user::Buf::user(a[0], a[1])?)
         }
         reboot => match a[2] as u32 {
             _ if a[0] as u32 != 0xfee1_dead => Err(EINVAL),
-            _ if crate::proc::cred().euid != 0 => Err(EPERM),
+            _ if !crate::proc::cred().has(cap::SYS_BOOT) => Err(EPERM),
             0x4321_fedc => arch::power_off(a[3] as u8), // our own use of the last argument: a test's result
             0xcdef_0123 => arch::power_off(0),
             0x0123_4567 => arch::restart(),

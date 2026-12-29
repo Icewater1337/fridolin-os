@@ -1,0 +1,86 @@
+# Our file system
+
+For whoever changes `kernel/src/fs/store`. How it is used is at the end.
+
+## What it promises
+
+- **What was confirmed stays.** After `fsync`, `fdatasync`, `msync` or a write
+  with `O_SYNC` returned, a power cut cannot take the data away.
+- **After a power cut everything is as it was at one single moment.** Never half
+  a rename, never a file with the length of today and the contents of yesterday.
+  Without `fsync` that moment is at most about five seconds back.
+- **Wrong data is never handed out.** Every block has a checksum, kept with
+  whoever points to it. A block that is damaged, old or in the wrong place is an
+  error, not data.
+- **A damaged disk still opens**, but only for reading, so that the rest can be
+  copied away.
+
+## How
+
+Nothing that is in use is ever overwritten. A change writes new blocks, up to
+the root of a tree; the last step is one block that names the new root.
+
+- **One state after the other.** All changes since the last state are collected,
+  written, made safe (flush), then the block with the root is written and made
+  safe. Two flushes for each state. Who calls `fsync` waits for the next state;
+  many who wait share one.
+- While changes are collected, programs that want to make further ones wait. That
+  is short (nothing is made safe during it), and it is why a state is one moment.
+- The block with the root exists in two versions, written in turn, each at the
+  beginning and at the end of the disk. The previous state stays whole until the
+  one after the next is made, so there is always one to fall back to.
+- **Everything is in B+ trees** of 4 KB blocks: one for the disk (volumes,
+  snapshots) and one for each volume (files, names, where the data is).
+- **What is free is not stored.** Opening a disk goes through the trees and finds
+  out; so this can never contradict them, and every start checks all trees. It
+  costs time with very many files, see below.
+- **Snapshots** cost nothing to make: blocks know in which state they were made,
+  so it is known which a snapshot still needs. A **copy** is a new volume that
+  starts as a snapshot is. That is what buckets will use.
+- **Memory.** Files are read into pages that programs can map directly. A write
+  through a mapped page is noticed the first time, and the page is made read-only
+  again when it is saved. When memory runs low, pages that can be read again go
+  first, then unsaved ones are saved, then mapped ones are taken back.
+
+## Faults that testing found
+
+The worst ones, because they show what kind of test is needed:
+
+- `fsync` could return too early while another save was collecting changes. About
+  one in several hundred power cuts lost a confirmed write. The first version of
+  the power cut test missed it: its disk answered at once and in order. Now every
+  request takes a random time and answers come in any order. **When something in
+  the way a state is saved changes, run many cuts with different disk speeds.**
+- Reading ahead with no memory left handed out an error for good data.
+- Disconnecting a disk without saving left its files in memory for ever.
+
+## Not there yet
+
+| Gap | Matters when |
+| --- | --- |
+| Trees are kept once. One bad spot in them makes the disk read-only | Real disk, M4: keep them twice |
+| Opening reads all trees: about 1 s for a million files on a fast disk (estimate, not measured) | Large disks, M4: store the list of free blocks |
+| No encryption | M2 to M4, with the disk key |
+| No quota for a volume | M2, cells |
+| Freed blocks are not reported to the disk (`TRIM`) | Real disk, M4 |
+| Extra file attributes, `O_DIRECT` (accepted, but goes through memory) | When a program needs it |
+
+## Using it
+
+`/dev/store` takes one command at a time as text, and reading it lists what
+there is:
+
+```
+format vda [erase]      open vda      close vda [drop]      check vda [data]
+create vda:data         snapshot vda:data vda:data@monday   delete vda:data@monday
+copy vda:data@monday vda:other        mount vda:data /data  unmount /data
+```
+
+`format` refuses a disk that is not empty, unless told `erase`. `check` compares
+everything with everything; with `data` it also reads all contents.
+
+The checks: `store` (random changes against a model), `cuts` (power cuts),
+`volumes` (snapshots, copies, a full disk), `damage` and `damage-in` (flipped
+bits, with and without checksums), `big` (more data than memory), and the usual
+programs with their files on such a disk (`store-git`, `store-python`, ...).
+More power cuts: `out/check -arch arm64 -cuts 5000 cuts`.

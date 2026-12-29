@@ -1,7 +1,6 @@
 //! The devices of QEMU's "virt" machine: serial port, clocks, interrupt
 //! controller (version 3), power.
 use super::*;
-use crate::sync::Mutex;
 
 const UART: usize = 0x0900_0000;
 const RTC: usize = 0x0901_0000;
@@ -16,6 +15,11 @@ fn reg(a: usize) -> *mut u32 {
 fn rd(a: usize) -> u32 {
     let v: u32;
     unsafe { asm!("ldr {:w}, [{}]", out(reg) v, in(reg) reg(a), options(nostack, preserves_flags)) };
+    v
+}
+fn rd64(a: usize) -> usize {
+    let v;
+    unsafe { asm!("ldr {}, [{}]", out(reg) v, in(reg) reg(a), options(nostack, preserves_flags)) };
     v
 }
 fn wr(a: usize, v: u32) {
@@ -44,17 +48,26 @@ fn serial_interrupt() {
         crate::tty::console_input(rd(UART) as u8);
     }
 }
-pub fn interrupt() {
+/// Serves what is there. True if that took the lock around the kernel.
+pub fn interrupt() -> bool {
+    let mut entered = false;
     loop {
         let n = sysreg!("S3_0_C12_C12_0") as u32 & 0xff_ffff;
         if n >= 1020 {
-            return;
+            return entered;
+        }
+        if n == ASK as u32 {
+            smp::answer();
+        } else if !core::mem::replace(&mut entered, true) {
+            smp::enter();
         }
         if n == TIMER_IRQ {
             unsafe { asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 2usize) };
         }
         if n == UART_IRQ {
             serial_interrupt();
+        } else if n >= 32 {
+            crate::dev::pci::interrupt(n as usize);
         }
         unsafe { asm!("msr S3_0_C12_C12_1, {}", "isb", in(reg) n as usize) };
         if n == TIMER_IRQ {
@@ -83,25 +96,62 @@ pub fn clocks_init() {
     unsafe {
         // Distributor: group 1, routing by processor.
         wr(GICD, 0x12);
-        wr(GICD + 0x84, 1 << (UART_IRQ - 32));
-        let p = phys_to_virt(GICD + 0x400 + UART_IRQ as usize) as *mut u8;
-        asm!("strb {:w}, [{}]", in(reg) 0xa0u32, in(reg) p);
-        wr(GICD + 0x6000 + 8 * UART_IRQ as usize, 0);
-        wr(GICD + 0x6004 + 8 * UART_IRQ as usize, 0);
-        wr(GICD + 0x104, 1 << (UART_IRQ - 32));
-        // This processor's part: wake it, its timer in group 1.
-        wr(GICR + 0x14, rd(GICR + 0x14) & !2);
-        while rd(GICR + 0x14) & 4 != 0 {}
-        wr(GICR + 0x10080, u32::MAX);
-        let p = phys_to_virt(GICR + 0x10400 + TIMER_IRQ as usize) as *mut u8;
-        asm!("strb {:w}, [{}]", in(reg) 0xa0u32, in(reg) p);
-        wr(GICR + 0x10100, 1 << TIMER_IRQ);
-        asm!("msr S3_0_C12_C12_5, {}", "isb", in(reg) 7usize);
-        asm!("msr S3_0_C4_C6_0, {}", in(reg) 0xffusize);
-        asm!("msr S3_0_C12_C12_7, {}", "isb", in(reg) 1usize);
-        asm!("msr cntv_ctl_el0, {}", "msr cntkctl_el1, {}", "isb", in(reg) 2usize, in(reg) 2usize); // programs may read the clock
+        enable_line(UART_IRQ as usize);
+        own_part();
     }
 }
+/// Lets a device's interrupt through, to the first processor.
+pub fn enable_line(n: usize) {
+    let bit = 1 << (n % 32);
+    let word = n / 32 * 4;
+    wr(GICD + 0x80 + word, rd(GICD + 0x80 + word) | bit);
+    unsafe { device_write(phys_to_virt(GICD + 0x400 + n), 1, 0xa0) };
+    wr(GICD + 0x6000 + 8 * n, 0);
+    wr(GICD + 0x6004 + 8 * n, 0);
+    wr(GICD + 0x100 + word, bit);
+}
+/// This processor's part of the interrupt controller: wake it, its timer and
+/// the messages in group 1. And its own timer.
+pub unsafe fn own_part() {
+    let c = smp::me();
+    let n = c.arch.number.get();
+    let name = n & 0xff_ffff | (n >> 32 & 0xff) << 24;
+    let mut g = GICR;
+    while rd64(g + 8) >> 32 != name {
+        assert!(rd64(g + 8) & 1 << 4 == 0, "processor {:#x} is unknown to the interrupt controller", n);
+        g += 0x2_0000;
+    }
+    c.arch.part.set(g);
+    wr(g + 0x14, rd(g + 0x14) & !2);
+    while rd(g + 0x14) & 4 != 0 {}
+    wr(g + 0x10080, u32::MAX);
+    for i in [KICK, ASK, TIMER_IRQ as usize] {
+        let p = phys_to_virt(g + 0x10400 + i) as *mut u8;
+        asm!("strb {:w}, [{}]", in(reg) 0xa0u32, in(reg) p);
+    }
+    wr(g + 0x10100, 1 << TIMER_IRQ | 1 << KICK | 1 << ASK);
+    asm!("msr S3_0_C12_C12_5, {}", "isb", in(reg) 7usize);
+    asm!("msr S3_0_C4_C6_0, {}", in(reg) 0xffusize);
+    asm!("msr S3_0_C12_C12_7, {}", "isb", in(reg) 1usize);
+    asm!("msr cntv_ctl_el0, {}", "msr cntkctl_el1, {}", "isb", in(reg) 2usize, in(reg) 2usize); // programs may read the clock
+}
+/// Interrupts another processor. Its name has four parts of 8 bits.
+pub fn send(to: usize, what: usize) {
+    let part = |s: usize| to >> s & 0xff;
+    let v = part(32) << 48 | part(16) << 32 | part(8) << 16 | (part(0) >> 4) << 44 | what << 24 | 1 << (part(0) & 15);
+    unsafe { asm!("dsb ishst", "msr S3_0_C12_C11_5, {}", "isb", in(reg) v, options(nostack)) };
+}
+/// Asks the firmware to start a processor at a physical address.
+pub fn start(number: usize, entry: usize, id: usize) -> bool {
+    let r: isize;
+    unsafe {
+        asm!("hvc #0", inout("x0") 0xc400_0003usize as isize => r, inout("x1") number => _, inout("x2") entry => _, inout("x3") id => _, clobber_abi("C"))
+    };
+    r == 0
+}
+/// After a panic. The others cannot take the lock any more, so there is
+/// nothing they could do.
+pub fn stop_others() {}
 pub fn set_timer(at: u64) {
     let delta = at.saturating_sub(now()).clamp(1000, 1_000_000_000);
     let t = ticks() + delta * HZ.get() / 1_000_000_000 + 1;
@@ -135,21 +185,20 @@ pub fn restart() -> ! {
         unsafe { asm!("wfi") };
     }
 }
-pub static MIX: Mutex<u64> = Mutex::new(0x9e37_79b9_7f4a_7c15);
-/// Random bits: the start value from the machine, the processor's generator
-/// where there is one, stirred with the clock.
-pub fn random() -> u64 {
-    let mut v = ticks();
-    if sysreg!("id_aa64isar0_el1") >> 60 != 0 {
-        v ^= sysreg!("S3_3_C2_C4_0") as u64;
+/// The fastest counter there is.
+pub fn cycles() -> u64 {
+    ticks()
+}
+/// 64 bits from the processor's own generator, if it has one.
+pub fn hardware_random() -> Option<u64> {
+    if sysreg!("id_aa64isar0_el1") >> 60 == 0 {
+        return None;
     }
-    let mut m = MIX.lock();
-    *m = (*m ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    *m ^= *m >> 32;
-    let mut z = (*m).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ z >> 31
+    (0..64).find_map(|_| {
+        let (r, ok): (u64, u64);
+        unsafe { asm!("mrs {}, S3_3_C2_C4_1", "cset {}, ne", out(reg) r, out(reg) ok, options(nomem, nostack)) };
+        (ok != 0 && r != 0).then_some(r)
+    })
 }
 /// What this processor can do: (bit in AT_HWCAP, name).
 fn abilities() -> alloc::vec::Vec<(u32, &'static str)> {
@@ -194,8 +243,12 @@ pub fn hwcaps() -> (usize, usize) {
 pub fn cpuinfo() -> alloc::string::String {
     let id = sysreg!("midr_el1");
     let names: alloc::vec::Vec<&str> = abilities().iter().map(|a| a.1).collect();
-    format!(
-        "processor\t: 0\nBogoMIPS\t: {}.00\nFeatures\t: {}\nCPU implementer\t: {:#04x}\nCPU architecture: 8\nCPU variant\t: {:#x}\nCPU part\t: {:#05x}\nCPU revision\t: {}\n\n",
-        HZ.get() / 500_000, names.join(" "), id >> 24 & 255, id >> 20 & 15, id >> 4 & 0xfff, id & 15
-    )
+    (0..smp::count())
+        .map(|i| {
+            format!(
+                "processor\t: {}\nBogoMIPS\t: {}.00\nFeatures\t: {}\nCPU implementer\t: {:#04x}\nCPU architecture: 8\nCPU variant\t: {:#x}\nCPU part\t: {:#05x}\nCPU revision\t: {}\n\n",
+                i, HZ.get() / 500_000, names.join(" "), id >> 24 & 255, id >> 20 & 15, id >> 4 & 0xfff, id & 15
+            )
+        })
+        .collect()
 }

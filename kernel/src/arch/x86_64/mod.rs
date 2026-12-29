@@ -1,4 +1,5 @@
 //! x86-64: start, memory, traps, clocks, the serial port.
+mod acpi;
 mod calls;
 mod machine;
 pub mod pte;
@@ -12,6 +13,7 @@ use crate::errno::*;
 use crate::mm::{frame, pagetable::PageTable, space, PAGE};
 use crate::proc::{self, Thread};
 use crate::sched;
+use crate::smp::{self, Cpu};
 use crate::sync::{Global, Var};
 use core::arch::{asm, global_asm};
 
@@ -99,6 +101,7 @@ extern "C" {
     fn x86_switch(save: *mut usize, sp: usize);
     fn x86_ucopy(dst: usize, src: usize, len: usize) -> usize;
     fn x86_uzero(dst: usize, len: usize) -> usize;
+    fn x86_uload(p: usize, seen: *mut u32) -> usize;
     fn x86_ucmpxchg(p: usize, old: u32, new: u32, seen: *mut u32) -> usize;
     fn x86_ucopy_fixup();
     static __ucopy_start: u8;
@@ -107,6 +110,8 @@ extern "C" {
     static __rodata_start: u8;
     static __data_start: u8;
     static __kernel_end: u8;
+    static x86_ap_first: u8;
+    static x86_ap_last: u8;
 }
 #[no_mangle]
 static mut x86_fast_rep: u8 = 0;
@@ -135,14 +140,37 @@ struct Tss {
     r2: [u16; 5],
     iomap: u16,
 }
+/// A processor's own part. The first three have a fixed place.
 #[repr(C)]
-struct Cpu {
-    stack_top: usize, // %gs:0
-    user_sp: usize,   // %gs:8
+pub struct PerCpu {
+    stack_top: Var<usize>, // %gs:0
+    user_sp: Var<usize>,   // %gs:8
+    this: Var<usize>,      // %gs:16, the address of all this
+    number: Var<u32>,      // of its interrupt controller
+    fault_stack: Var<usize>,
+    tss: Global<Tss>,
+    gdt: Global<[u64; 10]>,
 }
-static CPU: Global<Cpu> = Global::new(Cpu { stack_top: 0, user_sp: 0 });
-static TSS: Global<Tss> = Global::new(Tss { r0: 0, rsp0: 0, rsp12: [0; 2], r1: 0, ist: [0; 7], r2: [0; 5], iomap: 104 });
-static GDT: Global<[u64; 10]> = Global::new([
+impl PerCpu {
+    pub const fn new() -> PerCpu {
+        PerCpu {
+            stack_top: Var::new(0),
+            user_sp: Var::new(0),
+            this: Var::new(0),
+            number: Var::new(0),
+            fault_stack: Var::new(0),
+            tss: Global::new(Tss { r0: 0, rsp0: 0, rsp12: [0; 2], r1: 0, ist: [0; 7], r2: [0; 5], iomap: 104 }),
+            gdt: Global::new(GDT),
+        }
+    }
+}
+#[inline]
+pub fn this_cpu() -> *const Cpu {
+    let p;
+    unsafe { asm!("mov {}, gs:[16]", out(reg) p, options(nostack, preserves_flags)) };
+    p
+}
+const GDT: [u64; 10] = [
     0,
     0x00cf9b000000ffff, // 0x08
     0x00af9b000000ffff, // 0x10 kernel code
@@ -153,19 +181,23 @@ static GDT: Global<[u64; 10]> = Global::new([
     0,
     0,
     0,
-]);
+];
 #[repr(align(16))]
 struct Idt([[u64; 2]; 256]);
 static IDT: Global<Idt> = Global::new(Idt([[0; 2]; 256]));
 #[repr(align(16))]
 #[allow(dead_code)]
 struct FaultStack([u8; 16384]);
+/// For double faults, when the ordinary stack cannot be trusted. The other
+/// processors get theirs when they start.
 static FAULT_STACK: Global<FaultStack> = Global::new(FaultStack([0; 16384]));
 
-unsafe fn tables() {
-    let tss = TSS.get() as *const _ as u64;
-    TSS.get().ist[0] = FAULT_STACK.get() as *const _ as u64 + 16384;
-    let g = GDT.get();
+unsafe fn tables(c: &Cpu) {
+    let a = &c.arch;
+    a.this.set(c as *const Cpu as usize);
+    let tss = a.tss.get() as *const _ as u64;
+    a.tss.get().ist[0] = a.fault_stack.get() as u64 + 16384;
+    let g = a.gdt.get();
     g[8] = 103 | (tss & 0xffffff) << 16 | 0x89 << 40 | (tss >> 24 & 0xff) << 56;
     g[9] = tss >> 32;
     let gdtr = (79u128) | (g.as_ptr() as u128) << 16;
@@ -174,7 +206,7 @@ unsafe fn tables() {
          "mov ds, {d:x}", "mov es, {d:x}", "mov ss, {d:x}", "mov fs, {z:x}", "mov gs, {z:x}",
          t = out(reg) _, d = in(reg) 0x18, z = in(reg) 0);
     asm!("ltr {:x}", in(reg) 0x40);
-    for v in 0..256usize {
+    for v in (0..256usize).filter(|_| c.id.get() == 0) {
         let h = x86_trap_stubs as *const () as u64 + 16 * v as u64;
         let dpl = if v == 3 { 3 } else { 0 };
         let ist = if v == 8 || v == 2 { 1 } else { 0 };
@@ -182,7 +214,7 @@ unsafe fn tables() {
     }
     let idtr = (4095u128) | (IDT.get() as *const _ as u128) << 16;
     asm!("lidt [{}]", in(reg) &idtr);
-    wrmsr(0xc0000101, CPU.get() as *const _ as u64);
+    wrmsr(0xc0000101, c as *const Cpu as u64);
     wrmsr(0xc0000102, 0);
     wrmsr(0xc0000081, 0x0023_0010 << 32); // STAR
     wrmsr(0xc0000082, x86_syscall_entry as *const () as u64); // LSTAR
@@ -299,39 +331,52 @@ pub fn new_stack_frame(t: &Thread, f: &TrapFrame, sp: Option<usize>, tls: Option
         s.sub(7) as usize
     }
 }
+/// Before the way back to the program. The processor refuses an address that
+/// cannot exist not in the program but on the way there, still in the kernel.
+/// Emulated processors do not check that.
+fn before_user(f: &mut TrapFrame) {
+    loop {
+        proc::before_user(f);
+        if (f.rip as isize) << 16 >> 16 == f.rip as isize {
+            return;
+        }
+        crate::signal::fault(crate::signal::Info::fault(crate::signal::SIGSEGV, 0x80, 0));
+    }
+}
 #[no_mangle]
 extern "C" fn x86_thread_begin(f: &mut TrapFrame) {
     sched::after_switch();
     if f.cs == 0 {
+        proc::kernel_job();
         crate::exec::init(f);
     }
-    proc::before_user(f);
+    before_user(f);
+    smp::leave();
 }
 unsafe fn load(t: &Thread) {
     let top = t.stack_top();
-    CPU.get().stack_top = top;
-    TSS.get().rsp0 = top as u64;
-    t.tls.load();
+    let c = smp::me();
+    c.arch.stack_top.set(top);
+    c.arch.tss.get().rsp0 = top as u64;
     use_root(t.root.get());
-    xrstor(t.fpu.ptr());
+    if t.is_idle() {
+        return;
+    }
+    t.tls.load();
+    // After a short sleep the registers are often still there.
+    let me = t as *const Thread as usize;
+    if c.fpu.replace(me) != me || t.fpu_cpu.get() != c.id.get() {
+        xrstor(t.fpu.ptr());
+        t.fpu_cpu.set(c.id.get());
+    }
 }
 pub unsafe fn switch(old: &Thread, new: &Thread) {
     old.check_stack();
-    if old.state.get() != sched::State::Dead {
+    if old.state.get() != sched::State::Dead && !old.is_idle() {
         xsave(old.fpu.ptr());
     }
     load(new);
     x86_switch(&old.ksp as *const _ as *mut usize, new.ksp.get());
-}
-pub fn enter_first(t: &Thread) -> ! {
-    unsafe {
-        let f: TrapFrame = core::mem::zeroed();
-        t.ksp.set(new_stack_frame(t, &f, None, None));
-        load(t);
-        let mut unused = 0;
-        x86_switch(&mut unused, t.ksp.get());
-    }
-    unreachable!()
 }
 
 // ---- traps ----
@@ -344,6 +389,11 @@ fn exception(f: &mut TrapFrame, sig: i32, code: i32, addr: usize) {
 fn page_fault(f: &mut TrapFrame) {
     let va: usize;
     unsafe { asm!("mov {}, cr2", out(reg) va) };
+    if SMAP.get() {
+        // It may have come from a copy; whoever runs next must not inherit
+        // the permission. The way back restores it.
+        unsafe { asm!("clac", options(nostack)) };
+    }
     let want = if f.err & 2 != 0 {
         space::W
     } else if f.err & 16 != 0 {
@@ -354,37 +404,48 @@ fn page_fault(f: &mut TrapFrame) {
     let user = f.cs & 3 != 0;
     let copy = (&raw const __ucopy_start as usize..&raw const __ucopy_end as usize).contains(&f.rip);
     let r = if va < USER_TOP && (user || copy) {
-        match sched::current().space() {
-            Some(s) => {
-                let r = s.inner.lock().fault(va, want);
-                r
-            }
-            None => Err(space::Fault::NotMapped),
-        }
+        space::serve(va, want)
     } else {
         Err(space::Fault::NotMapped)
     };
     let Err(e) = r else { return };
     if copy && !user {
+        if matches!(e, space::Fault::NoMemory) {
+            proc::out_of_memory();
+        }
         f.rip = x86_ucopy_fixup as *const () as usize;
         return;
     }
     let (sig, code) = match e {
         space::Fault::NotMapped => (crate::signal::SIGSEGV, 1),
         space::Fault::Denied => (crate::signal::SIGSEGV, 2),
-        space::Fault::PastEnd => (crate::signal::SIGBUS, 2),
         space::Fault::NoMemory if user => {
-            println!("out of memory: ending process {}", sched::current().proc.pid);
-            proc::exit_group(&sched::current().proc, crate::signal::SIGKILL);
+            proc::out_of_memory();
             return;
         }
-        space::Fault::NoMemory => (crate::signal::SIGBUS, 2),
+        _ => (crate::signal::SIGBUS, 2),
     };
     exception(f, sig, code, va);
 }
 #[no_mangle]
 extern "C" fn x86_trap(f: &mut TrapFrame) {
     use crate::signal::*;
+    match f.vec {
+        // Another processor waits for this answer, and holds the lock.
+        ASK => {
+            eoi();
+            return smp::answer();
+        }
+        2 => stop(),
+        _ => {}
+    }
+    let user = f.cs & 3 != 0;
+    // In the kernel only an idle thread is interrupted, which has left the
+    // lock. A fault there comes from a copy, with the lock held.
+    let enter = user || matches!(f.vec, TIMER_VECTOR | SERIAL_VECTOR | KICK | 255 | LINES..LINES_END);
+    if enter {
+        smp::enter();
+    }
     match f.vec {
         14 => page_fault(f),
         TIMER_VECTOR => {
@@ -395,6 +456,11 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
             eoi();
             serial_interrupt();
         }
+        KICK => eoi(),
+        LINES..LINES_END => {
+            eoi();
+            crate::dev::pci::interrupt(f.vec);
+        }
         255 => {}
         0 => exception(f, SIGFPE, 1, f.rip),
         1 => exception(f, SIGTRAP, 2, f.rip),
@@ -402,24 +468,60 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
         6 => exception(f, SIGILL, 2, f.rip),
         16 | 19 => exception(f, SIGFPE, 7, f.rip),
         17 => exception(f, SIGBUS, 1, 0),
-        8 => panic!("double fault at {:#x}, stack {:#x}", f.rip, f.rsp),
+        8 => double_fault(f),
         _ => exception(f, SIGSEGV, 0x80, 0),
     }
-    if f.cs & 3 != 0 {
-        proc::before_user(f);
+    if user {
+        before_user(f);
+    }
+    if enter {
+        smp::leave();
     }
 }
 /// True if the short way back (sysret) is good enough.
 #[no_mangle]
 extern "C" fn x86_syscall(f: &mut TrapFrame) -> bool {
+    smp::enter();
     crate::syscall::handle(f);
-    proc::before_user(f);
+    before_user(f);
+    smp::leave();
     f.rip == f.rcx && f.rflags == f.r11 && f.rip < USER_TOP && f.rflags & 0x10100 == 0
+}
+
+/// An exception whose own report failed. What the processor could not reach is
+/// long past, so this shows all that it needed.
+fn double_fault(f: &TrapFrame) -> ! {
+    // One of them speaks.
+    static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    while SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        machine::irq_off();
+        unsafe { asm!("hlt") };
+    }
+    let (cr2, cr3, cr4): (usize, usize, usize);
+    unsafe { asm!("mov {}, cr2", "mov {}, cr3", "mov {}, cr4", out(reg) cr2, out(reg) cr3, out(reg) cr4) };
+    println!("double fault: flags {:#x} cs {:#x} ss {:#x} cr2 {:#x} cr3 {:#x} (ours {:#x}) cr4 {:#x}", f.rflags, f.cs, f.ss, cr2, cr3, kernel_root(), cr4);
+    for (name, va) in [("stack", f.rsp - 8), ("cr2", cr2), ("gates", IDT.get() as *const _ as usize), ("segments", smp::me().arch.gdt.get().as_ptr() as usize)] {
+        crate::print!("{} {:#x}:", name, va);
+        let mut t = cr3 & !0xfff;
+        for level in (0..4).rev() {
+            let e = unsafe { *((phys_to_virt(t) as *const usize).add(va >> (12 + 9 * level) & 511)) };
+            crate::print!(" {:#x}", e);
+            if e & 1 == 0 || e & 0x80 != 0 {
+                break;
+            }
+            t = e & 0xf_ffff_ffff_f000;
+        }
+        println!();
+    }
+    for v in (0..256usize).filter(|v| matches!(*v, 8 | 10..=14 | TIMER_VECTOR | SERIAL_VECTOR | KICK | ASK) || machine::waiting(*v)) {
+        let g = IDT.get().0[v];
+        println!("gate {}: {:#x} {:#x} {}", v, g[0], g[1], if machine::waiting(v) { "asked for or being served" } else { "" });
+    }
+    panic!("double fault at {:#x}, stack {:#x}", f.rip, f.rsp)
 }
 
 // ---- memory ----
 static ROOT: Global<Option<PageTable>> = Global::new(None);
-static ACTIVE: Var<usize> = Var::new(0);
 pub fn share_kernel_half(t: &mut [u64; 512]) {
     if let Some(r) = ROOT.get() {
         let k = unsafe { &*(phys_to_virt(r.root) as *const [u64; 512]) };
@@ -429,14 +531,47 @@ pub fn share_kernel_half(t: &mut [u64; 512]) {
 pub fn kernel_root() -> usize {
     ROOT.get().as_ref().map_or(0, |r| r.root)
 }
+pub fn kernel_tables() -> usize {
+    kernel_root()
+}
+/// All processors forget everything, the kernel's own memory included.
+pub fn forget_all() {
+    FORGET.set((usize::MAX, 0, 0));
+    answer();
+    smp::ask(|_| true);
+}
 pub fn use_root(root: usize) {
-    if ACTIVE.replace(root) != root {
+    if smp::me().root.replace(root) != root {
         unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
     }
 }
+/// What the others are to forget, see `ask`.
+static FORGET: Var<(usize, usize, usize)> = Var::new((0, 0, 0));
+pub fn answer() {
+    let (root, start, end) = FORGET.get();
+    if root == usize::MAX {
+        // A change of this bit also ends what is kept for all tables.
+        return unsafe { asm!("mov {t}, cr4", "xor {t}, 0x80", "mov cr4, {t}", "xor {t}, 0x80", "mov cr4, {t}", t = out(reg) _) };
+    }
+    flush_here(root, start, end);
+}
+/// Makes all processors forget what they know about a range. A processor that
+/// does not use these tables has nothing of them cached.
 pub fn tlb_flush(root: usize, start: usize, end: usize) {
-    if root != ACTIVE.get() {
-        return; // nothing of it is cached
+    flush_here(root, start, end);
+    if smp::others_use(root) {
+        FORGET.set((root, start, end));
+        smp::ask(|c| c.root.get() == root);
+    }
+}
+/// An entry now allows more than before. Who still has the old one faults
+/// once, which also makes it forget.
+pub fn tlb_more(root: usize, va: usize) {
+    flush_here(root, va, va + PAGE);
+}
+fn flush_here(root: usize, start: usize, end: usize) {
+    if root != smp::me().root.get() {
+        return;
     }
     if end - start <= 32 * PAGE {
         for va in (start..end).step_by(PAGE) {
@@ -456,6 +591,21 @@ pub fn prepare_program(_: &space::Space) -> Res<()> {
 /// Code and data caches are one here.
 #[inline]
 pub fn sync_code(_pa: usize) {}
+
+/// The checksum CRC-32C, which the processor computes by itself.
+pub fn crc32c(start: u32, data: &[u8]) -> u32 {
+    let mut c = !start as u64;
+    let (words, rest) = data.as_chunks::<8>();
+    unsafe {
+        for w in words {
+            asm!("crc32 {}, {}", inout(reg) c, in(reg) u64::from_le_bytes(*w), options(nomem, nostack));
+        }
+        for b in rest {
+            asm!("crc32 {:e}, {}", inout(reg) c, in(reg_byte) *b, options(nomem, nostack));
+        }
+    }
+    !(c as u32)
+}
 
 #[inline]
 fn with_access<T>(f: impl FnOnce() -> T) -> T {
@@ -478,6 +628,16 @@ pub fn copy_user(dst: usize, src: usize, len: usize) -> usize {
 pub fn zero_user(dst: usize, len: usize) -> usize {
     with_access(|| unsafe { x86_uzero(dst, len) })
 }
+/// A number in one piece, whatever other threads do to it meanwhile.
+pub fn load_user(p: usize) -> Res<u32> {
+    crate::mm::user::check(p, 4)?;
+    let mut v = 0;
+    if with_access(|| unsafe { x86_uload(p, &mut v) }) == 0 {
+        Ok(v)
+    } else {
+        Err(EFAULT)
+    }
+}
 pub fn cmpxchg_user(p: usize, old: u32, new: u32) -> Res<u32> {
     crate::mm::user::check(p, 4)?;
     let mut seen = 0;
@@ -493,12 +653,15 @@ pub fn cmpxchg_user(p: usize, old: u32, new: u32) -> Res<u32> {
 extern "C" fn x86_start(info: usize) -> ! {
     unsafe {
         machine::serial_init();
-        tables();
+        let c = smp::cpu(0);
+        c.arch.fault_stack.set(FAULT_STACK.get() as *const _ as usize);
+        tables(c);
         features();
         let r32 = |a: usize| *(phys_to_virt(a) as *const u32);
         let r64 = |a: usize| *(phys_to_virt(a) as *const u64) as usize;
         assert!(r32(info) == 0x336e_c578, "not started by the PVH protocol");
         let (nmod, modlist, cmdline, maps, nmaps) = (r32(info + 12), r64(info + 16), r64(info + 24), r64(info + 40), r32(info + 48));
+        acpi::FIRST.set(r64(info + 32));
         let image = if nmod > 0 { (r64(modlist), r64(modlist + 8)) } else { (0, 0) };
         let cut = |mut ranges: alloc_free::List, s: usize, e: usize| {
             let old = ranges;
@@ -556,10 +719,121 @@ extern "C" fn x86_start(info: usize) -> ! {
             frame::add(s, e);
         }
         space::init();
+        crate::mm::patch::init();
         machine::clocks_init();
         let img = core::slice::from_raw_parts(phys_to_virt(image.0) as *const u8, image.1);
         crate::start(crate::Boot { cmdline: alloc::string::String::from_utf8_lossy(&line[..n]).into_owned(), image: img })
     }
+}
+/// The devices' memory at `pa`, for the kernel. Only while the kernel starts:
+/// what programs share of its tables is copied from here.
+pub fn map_device(pa: usize, len: usize) -> usize {
+    const BIG: usize = 2 << 20;
+    let start = pa & !(BIG - 1);
+    let end = (pa + len).next_multiple_of(BIG);
+    let pt = ROOT.get().as_ref().expect("page tables");
+    pt.map_kernel(DIRECT + start, start, end - start, pte::Kernel::Device);
+    unsafe { asm!("mov {t}, cr4", "xor {t}, 0x80", "mov cr4, {t}", "xor {t}, 0x80", "mov cr4, {t}", t = out(reg) _) };
+    phys_to_virt(pa)
+}
+#[inline]
+pub unsafe fn device_read(a: usize, size: usize) -> u32 {
+    let v: u32;
+    match size {
+        1 => asm!("movzx {:e}, byte ptr [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        2 => asm!("movzx {:e}, word ptr [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        _ => asm!("mov {:e}, [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+    }
+    v
+}
+#[inline]
+pub unsafe fn device_write(a: usize, size: usize, v: u32) {
+    match size {
+        1 => asm!("mov [{}], {}", in(reg) a, in(reg_byte) v as u8, options(nostack, preserves_flags)),
+        2 => asm!("mov [{}], {:x}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
+        _ => asm!("mov [{}], {:e}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
+    }
+}
+pub fn pci_host() -> Option<crate::dev::pci::Host> {
+    acpi::find();
+    let (t, len) = acpi::table(b"MCFG")?;
+    if len < 60 {
+        return None;
+    }
+    let base = unsafe { (phys_to_virt(t + 44) as *const u64).read_unaligned() } as usize;
+    let last = unsafe { *(phys_to_virt(t + 44 + 11) as *const u8) } as usize;
+    // The firmware has given out all addresses.
+    Some(crate::dev::pci::Host { base, buses: last + 1, free: (0, 0) })
+}
+/// Interrupts of devices have the vectors from here on.
+const LINES: usize = 0x50;
+const LINES_END: usize = 0x80;
+pub fn message_line() -> Option<usize> {
+    static NEXT: Var<usize> = Var::new(LINES);
+    let n = NEXT.get();
+    NEXT.set(n + 1);
+    (n < LINES_END).then_some(n)
+}
+/// Where a device writes what to interrupt the first processor.
+pub fn message(line: usize) -> (u64, u32) {
+    (0xfee0_0000 | (machine::number() as u64) << 12, line as u32)
+}
+pub fn pci_line(_slot: usize, _pin: usize) -> usize {
+    0 // every device we know can send messages
+}
+pub fn enable_line(line: usize) {
+    if line == 0 {
+        println!("a device cannot interrupt this system");
+    }
+}
+/// What a message from another processor is about.
+pub const KICK: usize = 0x42;
+pub const ASK: usize = 0x43;
+pub fn interrupt_cpu(c: &Cpu, what: usize) {
+    machine::send(c.arch.number.get(), what as u32);
+}
+/// How many processors there are. Gives each its number.
+pub fn cpu_count() -> usize {
+    let first = machine::number();
+    smp::cpu(0).arch.number.set(first);
+    let mut n = 1;
+    acpi::find();
+    acpi::processors(|a| {
+        if a != first && a < 255 && n < smp::MAX {
+            smp::cpu(n).arch.number.set(a);
+            n += 1;
+        }
+    });
+    n
+}
+// What a starting processor finds before it can find anything else.
+#[no_mangle]
+static mut x86_ap_root: usize = 0;
+#[no_mangle]
+static mut x86_ap_stack: usize = 0;
+#[no_mangle]
+static mut x86_ap_id: usize = 0;
+/// Where it starts: 16-bit code in the first megabyte.
+const AP_PAGE: usize = 0x8000;
+pub fn start_cpu(c: &Cpu, stack: usize) -> bool {
+    let Some(s) = frame::alloc_block(2) else { return false };
+    c.arch.fault_stack.set(phys_to_virt(s));
+    unsafe {
+        (x86_ap_root, x86_ap_stack, x86_ap_id) = (kernel_root(), stack, c.id.get());
+        let (from, to) = (&raw const x86_ap_first, &raw const x86_ap_last);
+        core::ptr::copy_nonoverlapping(from, phys_to_virt(AP_PAGE) as *mut u8, to as usize - from as usize);
+        machine::start(c.arch.number.get(), AP_PAGE);
+    }
+    true
+}
+#[no_mangle]
+extern "C" fn x86_ap_start(id: usize) -> ! {
+    unsafe {
+        tables(smp::cpu(id));
+        features();
+        machine::own_clock();
+    }
+    smp::join()
 }
 /// A short list that needs no heap.
 mod alloc_free {

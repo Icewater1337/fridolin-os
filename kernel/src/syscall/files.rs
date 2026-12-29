@@ -48,9 +48,7 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
         if !d.is_dir() {
             return Err(ENOTDIR);
         }
-        let f = Ram::nameless_on(d.inode.stat().dev, 0);
-        let i: Arc<dyn fs::Inode> = f;
-        i.set_attr(Attr { mode: Some(mode & 0o7777 & !place.umask), uid: Some(cred.fsuid), gid: Some(cred.fsgid), ..Default::default() })?;
+        let i = d.inode.nameless(mode & 0o7777 & !place.umask, cred.fsuid, cred.fsgid)?;
         let l = fs::label(i, format!("/tmp/#{} (deleted)", fs::new_ino()));
         return new_fd(File::open(&l, flags & !(O_TMPFILE | O_DIRECTORY))?, flags);
     }
@@ -70,7 +68,12 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
             if f.slash {
                 return Err(EISDIR);
             }
-            (fs::create(&f, New::File, mode & 0o7777 & !place.umask)?, true)
+            match fs::create(&f, New::File, mode & 0o7777 & !place.umask) {
+                Ok(d) => (d, true),
+                // Another program was faster.
+                Err(EEXIST) if !excl => (find(dir, &path, flags & O_NOFOLLOW == 0)?.get()?, false),
+                Err(e) => return Err(e),
+            }
         }
     };
     let st = d.inode.stat();
@@ -139,7 +142,7 @@ pub fn lseek(f: &File, off: i64, whence: u32) -> Res {
     if !f.ops.seekable() {
         return Err(ESPIPE);
     }
-    let size = f.dentry.inode.stat().size as i64;
+    let size = f.ops.size().unwrap_or_else(|| f.dentry.inode.stat().size) as i64;
     let base = match whence {
         0 => 0,
         1 => f.pos.get() as i64,
@@ -351,7 +354,7 @@ pub fn statfs(path: Option<usize>, fd: usize, out: usize) -> Res {
         Some(p) => path_only(p)?,
         None => file(fd)?.dentry.clone(),
     };
-    let (total, free) = (crate::mm::frame::total_pages() as u64, crate::mm::frame::free_pages() as u64);
+    let (total, free) = d.inode.blocks().unwrap_or((crate::mm::frame::total_pages() as u64, crate::mm::frame::free_pages() as u64));
     let v: [u64; 15] = [d.inode.fs_type() as u64, 4096, total, free, free, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
     user::put(out, v)?;
     Ok(0)
@@ -376,8 +379,11 @@ pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
     if !f.dentry.is_dir() {
         return Err(ENOTDIR);
     }
-    let mut l = f.listing.lock();
-    if l.is_none() {
+    let _turn = f.turn.take();
+    let known = f.listing.lock().take();
+    let list = if let Some(l) = known {
+        l
+    } else {
         let me = f.dentry.inode.stat().ino;
         let up = f.dentry.up().inode.stat().ino;
         let mut v = vec![
@@ -385,10 +391,8 @@ pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
             fs::Entry { name: b"..".to_vec(), ino: up, mode: S_IFDIR },
         ];
         v.extend(f.dentry.inode.list()?);
-        *l = Some(v);
-    }
-    let list = l.take().unwrap();
-    drop(l);
+        v
+    };
     let mut b: Vec<u8> = Vec::new();
     let mut at = f.pos.get() as usize;
     while let Some(e) = list.get(at) {
@@ -451,9 +455,7 @@ pub fn fchdir(fd: usize) -> Res {
     enter(file(fd)?.dentry.clone())
 }
 pub fn chroot(path: usize) -> Res {
-    if proc::cred().euid != 0 {
-        return Err(EPERM);
-    }
+    proc::right(cap::SYS_CHROOT)?;
     let d = path_only(path)?;
     if !d.is_dir() {
         return Err(ENOTDIR);
@@ -480,7 +482,7 @@ pub fn mknod(dir: i32, path: usize, mode: u32, dev: u64) -> Res {
     match mode & S_IFMT {
         0 | S_IFREG => fs::create(&f, New::File, masked(mode))?,
         fs::S_IFIFO | fs::S_IFSOCK => fs::create(&f, New::Node(mode & S_IFMT, 0), masked(mode))?,
-        fs::S_IFCHR | fs::S_IFBLK if proc::cred().euid == 0 => fs::create(&f, New::Node(mode & S_IFMT, dev), masked(mode))?,
+        fs::S_IFCHR | fs::S_IFBLK if proc::cred().has(cap::MKNOD) => fs::create(&f, New::Node(mode & S_IFMT, dev), masked(mode))?,
         fs::S_IFCHR | fs::S_IFBLK => return Err(EPERM),
         _ => return Err(EINVAL),
     };
@@ -536,7 +538,11 @@ fn set_attr(d: &Arc<Dentry>, a: Attr) -> Res {
     Ok(0)
 }
 fn set_mode(d: &Arc<Dentry>, mode: u32) -> Res {
-    proc::cred().owns(&d.inode.stat())?;
+    let (c, s) = (proc::cred(), d.inode.stat());
+    c.owns(&s)?;
+    // Nobody makes programs that run as a group they are not in.
+    let foreign = s.gid != c.fsgid && !c.groups.contains(&s.gid) && !c.has(cap::FSETID);
+    let mode = if foreign && s.mode & S_IFMT == S_IFREG { mode & !0o2000 } else { mode };
     set_attr(d, Attr { mode: Some(mode), ..Default::default() })
 }
 pub fn chmod(dir: i32, path: usize, mode: u32, flags: u32) -> Res {
@@ -548,7 +554,7 @@ pub fn fchmod(fd: usize, mode: u32) -> Res {
 fn set_owner(d: &Arc<Dentry>, uid: u32, gid: u32) -> Res {
     let c = proc::cred();
     let s = d.inode.stat();
-    if c.fsuid != 0 && (uid != u32::MAX && uid != s.uid || c.fsuid != s.uid || gid != u32::MAX && gid != c.fsgid && !c.groups.contains(&gid)) {
+    if !c.has(cap::CHOWN) && (uid != u32::MAX && uid != s.uid || c.fsuid != s.uid || gid != u32::MAX && gid != c.fsgid && !c.groups.contains(&gid)) {
         return Err(EPERM);
     }
     let some = |v: u32| (v != u32::MAX).then_some(v);

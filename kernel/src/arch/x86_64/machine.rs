@@ -1,6 +1,5 @@
 //! The devices every PC has: serial port, clocks, interrupt controller.
 use super::*;
-use crate::sync::Mutex;
 
 pub const TIMER_VECTOR: usize = 0x40;
 pub const SERIAL_VECTOR: usize = 0x41;
@@ -71,14 +70,63 @@ fn tsc() -> u64 {
 pub fn now() -> u64 {
     ((tsc().wrapping_sub(TSC_BASE.get())) as u128 * TSC_MULT.get() as u128 >> 32) as u64
 }
+/// This processor's own interrupt controller and timer.
+pub unsafe fn own_clock() {
+    wrmsr(0x1b, 0xfee0_0800 | if smp::me().id.get() == 0 { 0x100 } else { 0 });
+    lapic(0xf0).write_volatile(0x1ff);
+    lapic(0x80).write_volatile(0);
+    lapic(0x3e0).write_volatile(0xb); // count undivided
+    lapic(0x320).write_volatile(TIMER_VECTOR as u32); // once per setting
+}
+/// The number other processors reach this one by.
+pub fn number() -> u32 {
+    unsafe { lapic(0x20).read_volatile() >> 24 }
+}
+fn command(to: u32, what: u32) {
+    unsafe {
+        while lapic(0x300).read_volatile() & 1 << 12 != 0 {
+            core::hint::spin_loop();
+        }
+        lapic(0x310).write_volatile(to << 24);
+        lapic(0x300).write_volatile(what);
+    }
+}
+pub fn send(to: u32, vector: u32) {
+    command(to, 0x4000 | vector);
+}
+fn pause(ns: u64) {
+    let t = now();
+    while now().saturating_sub(t) < ns {
+        core::hint::spin_loop();
+    }
+}
+/// Starts a processor: "init", then twice "start at this page". Real ones want
+/// the pauses from Intel's manual, virtual ones do not.
+pub fn start(to: u32, page: usize) {
+    let real = cpuid(1, 0)[2] >> 31 == 0;
+    command(to, 0x4500);
+    pause(if real { 10_000_000 } else { 10_000 });
+    for _ in 0..2 {
+        command(to, 0x4600 | (page >> 12) as u32);
+        pause(200_000);
+    }
+}
+/// After a panic elsewhere.
+pub fn stop() -> ! {
+    loop {
+        unsafe { asm!("cli", "hlt") };
+    }
+}
+pub fn stop_others() {
+    for c in smp::all().iter().filter(|c| c.id.get() != smp::me().id.get()) {
+        command(c.arch.number.get(), 0x4400);
+    }
+}
 /// Measures the two fast clocks against the old timer chip, whose speed is
 /// fixed at 1193182 Hz.
 pub fn clocks_init() {
     unsafe {
-        wrmsr(0x1b, 0xfee0_0900);
-        lapic(0xf0).write_volatile(0x1ff);
-        lapic(0x80).write_volatile(0);
-        lapic(0x3e0).write_volatile(0xb); // count undivided
+        own_clock();
         lapic(0x320).write_volatile(1 << 16);
         let mut best = (u64::MAX, 0u64);
         const COUNT: u32 = 11932; // 10 ms
@@ -118,6 +166,11 @@ pub fn set_timer(at: u64) {
     let delta = at.saturating_sub(now()).clamp(1000, 1_000_000_000);
     let ticks = (delta as u128 * LAPIC_MULT.get() as u128 >> 32).clamp(1, u32::MAX as u128) as u32;
     unsafe { lapic(0x380).write_volatile(ticks) };
+}
+/// Has the processor's interrupt controller this one in hand?
+pub fn waiting(v: usize) -> bool {
+    let bit = |r: usize| unsafe { lapic(r + v / 32 * 16).read_volatile() >> (v % 32) & 1 != 0 };
+    bit(0x100) || bit(0x200)
 }
 pub fn idle() {
     unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
@@ -180,32 +233,38 @@ pub fn restart() -> ! {
         }
     }
 }
-static MIX: Mutex<u64> = Mutex::new(0x9e37_79b9_7f4a_7c15);
-/// Random bits: the processor's generator, stirred with the clock.
-pub fn random() -> u64 {
-    let mut v = tsc();
-    if cpuid_has_rdrand() {
-        let mut r: u64;
-        let mut ok: u8;
-        for _ in 0..32 {
-            unsafe { asm!("rdrand {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack)) };
-            if ok != 0 {
-                v ^= r;
-                break;
+/// A counter that runs as fast as the processor.
+pub fn cycles() -> u64 {
+    tsc()
+}
+/// 64 bits from the processor's own generator, if it has one. Always the
+/// 64-bit instruction: AMD's Zen 5 processors have a fault in which the shorter
+/// ones report success and deliver zero (AMD-SB-7055).
+pub fn hardware_random() -> Option<u64> {
+    static HAS: Var<(bool, bool, bool)> = Var::new((false, false, false));
+    if !HAS.get().0 {
+        HAS.set((true, cpuid(7, 0)[1] >> 18 & 1 != 0, cpuid(1, 0)[2] >> 30 & 1 != 0));
+    }
+    let (_, seed, rand) = HAS.get();
+    for _ in 0..64 {
+        let (mut r, mut ok) = (0u64, 0u8);
+        unsafe {
+            if seed {
+                asm!("rdseed {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack));
+            }
+            if ok == 0 && rand {
+                asm!("rdrand {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack));
             }
         }
+        if ok != 0 && r != 0 && r != u64::MAX {
+            return Some(r);
+        }
+        if !seed && !rand {
+            return None;
+        }
+        core::hint::spin_loop();
     }
-    let mut m = MIX.lock();
-    *m = (*m ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    *m ^= *m >> 32;
-    *m ^ v
-}
-fn cpuid_has_rdrand() -> bool {
-    static HAS: Var<u8> = Var::new(0);
-    if HAS.get() == 0 {
-        HAS.set(1 + (cpuid(1, 0)[2] >> 30 & 1) as u8);
-    }
-    HAS.get() == 2
+    None
 }
 pub fn cpuinfo() -> alloc::string::String {
     let mut name = alloc::vec::Vec::new();
@@ -238,8 +297,13 @@ pub fn cpuinfo() -> alloc::string::String {
     let model = (a[0] >> 4 & 15) | (a[0] >> 12 & 0xf0);
     let text = |b: &[u8]| alloc::string::String::from_utf8_lossy(b).trim_matches(|c| c == '\0' || c == ' ').into();
     let (vendor, name): (alloc::string::String, alloc::string::String) = (text(&vendor), text(&name));
-    format!(
-        "processor\t: 0\nvendor_id\t: {}\ncpu family\t: {}\nmodel\t\t: {}\nmodel name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {}.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nbogomips\t: 4000.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n\n",
-        vendor, fam, model, name, a[0] & 15, TSC_HZ.get() / 1_000_000, v[0], flags.trim_end()
-    )
+    let n = smp::count();
+    (0..n)
+        .map(|i| {
+            format!(
+                "processor\t: {}\nvendor_id\t: {}\ncpu family\t: {}\nmodel\t\t: {}\nmodel name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {}.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nbogomips\t: 4000.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n\n",
+                i, vendor, fam, model, name, a[0] & 15, TSC_HZ.get() / 1_000_000, n, i, n, v[0], flags.trim_end()
+            )
+        })
+        .collect()
 }

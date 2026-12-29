@@ -3,6 +3,7 @@
 use super::*;
 use crate::mm::PAGE;
 use crate::time;
+use crate::wait::Turn;
 
 #[derive(Clone, Copy)]
 struct Meta {
@@ -31,9 +32,15 @@ pub struct Ram {
     ino: u64,
     meta: Mutex<Meta>,
     kind: Kind,
+    append: Turn, // copying from a program may take a while
 }
 static NEXT_DEV: Global<u64> = Global::new(20);
 
+/// A number for a further file system.
+pub fn new_dev() -> u64 {
+    *NEXT_DEV.get() += 1;
+    *NEXT_DEV.get()
+}
 impl Data {
     fn page(&mut self, idx: u64, make: bool) -> Res<Option<Frame>> {
         if idx < self.base.1 {
@@ -73,11 +80,10 @@ impl Ram {
     fn make(dev: u64, kind: Kind, mode: u32, uid: u32, gid: u32) -> Arc<Ram> {
         let now = time::real();
         let nlink = if matches!(kind, Kind::Dir(_)) { 2 } else { 1 };
-        Arc::new(Ram { dev, ino: new_ino(), meta: Mutex::new(Meta { mode, uid, gid, nlink, atime: now, mtime: now, ctime: now, btime: now }), kind })
+        Arc::new(Ram { dev, ino: new_ino(), meta: Mutex::new(Meta { mode, uid, gid, nlink, atime: now, mtime: now, ctime: now, btime: now }), kind, append: Turn::new() })
     }
     pub fn new_fs(mode: u32) -> Arc<Ram> {
-        *NEXT_DEV.get() += 1;
-        Ram::make(*NEXT_DEV.get(), Kind::Dir(Mutex::new(BTreeMap::new())), S_IFDIR | mode, 0, 0)
+        Ram::make(new_dev(), Kind::Dir(Mutex::new(BTreeMap::new())), S_IFDIR | mode, 0, 0)
     }
     /// A file without a name: shared memory and memfd.
     pub fn nameless(len: u64) -> Arc<Ram> {
@@ -299,6 +305,8 @@ impl Inode for Ram {
     }
     fn write_at(&self, off: u64, buf: &mut Buf) -> Res {
         let data = self.data()?;
+        let _turn = (off == file::END).then(|| self.append.take());
+        let off = if off == file::END { data.lock().len } else { off };
         if off.checked_add(buf.left() as u64).is_none_or(|e| e > i64::MAX as u64) {
             return Err(EFBIG);
         }
@@ -400,7 +408,7 @@ impl Inode for Ram {
         let Kind::Node(rdev, fifo) = &self.kind else { return Ok(None) };
         let mode = self.meta.lock().mode & S_IFMT;
         match mode {
-            S_IFCHR => crate::dev::open(*rdev, flags).map(Some),
+            S_IFCHR | S_IFBLK => crate::dev::open(*rdev, flags).map(Some),
             S_IFIFO => {
                 let mut g = fifo.lock();
                 let p = g.get_or_insert_with(|| pipe::Pipe::new_fifo()).clone();

@@ -6,10 +6,10 @@ drivers, file system, network and updates. No Linux kernel, no Docker.
 It runs in two places: the GMKtec EVO-X1 Pro (AMD Ryzen AI 9 HX 470) and a
 virtual machine.
 
-Status: milestone 0 passed on 28 December 2026. The kernel starts in a virtual
-machine, on x86-64 and on ARM, and runs the unmodified Linux build of Claude
-Code. Files live in memory only, there is no network beyond the machine itself,
-and it does not start on the real PC yet. What comes next is in
+Status: 29 December 2026, milestone 1. In a virtual machine, on x86-64 and on
+ARM, it runs the unmodified Linux build of Claude Code and the real fridolin, with
+a file system and a network of its own. It does not start on the real PC yet, and
+fridolin's brains do not work on it yet. What was tested and what comes next is in
 [docs/PLAN.md](docs/PLAN.md).
 
 ## Try it
@@ -17,12 +17,21 @@ and it does not start on the real PC yet. What comes next is in
 You need Rust (through `rustup`), Go, QEMU, Python 3 and Docker. Docker only
 fetches the ordinary programs (bash, git, Python, Node, Claude Code); nothing of
 it is in the system. The build takes about 2 GB of disk for each processor type,
-in `out/`.
+in `out/`, and 3 GB more with fridolin.
 
-Build everything and start it, with a shell on this terminal:
+Build everything and start it, with a network, a disk that is kept in `out/`, and
+a shell on this terminal:
 
 ```bash
 make run
+```
+
+The same with fridolin, from the checkout in `../fridolin`. Its dashboard is then
+at http://127.0.0.1:18765; `fridolin open --print` in the shell shows the link to
+log in. WhatsApp is always off:
+
+```bash
+make fridolin
 ```
 
 Build everything and run all checks, each in a virtual machine of its own:
@@ -31,7 +40,8 @@ Build everything and run all checks, each in a virtual machine of its own:
 make check
 ```
 
-Leave the shell with `exit`: that switches the machine off.
+`sys off` switches the machine off. `sys` alone shows how everything is, `sys log
+fridolin` what a service said.
 
 | Addition | Meaning |
 | --- | --- |
@@ -42,11 +52,10 @@ Leave the shell with `exit`: that switches the machine off.
 
 `make lint` runs the compiler's stricter checks.
 
-Claude Code inside the machine, against a fake AI server (there is no network
-and no login in milestone 0):
+Open fridolin's dashboard by program, change something, pull the plug, look again:
 
 ```bash
-make check ARCH=arm64 ONLY=console
+make fridolin-check ARCH=arm64
 ```
 
 ## What is where
@@ -54,16 +63,17 @@ make check ARCH=arm64 ONLY=console
 | Folder | What |
 | --- | --- |
 | `kernel/` | The kernel, in Rust, without any outside code. Everything that depends on the processor is in `kernel/src/arch/`, one folder each |
-| `init/` | The first program, in Go: starts a shell or one job, then switches off |
+| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the command `sys` |
 | `tools/` | Runs on your computer: builds the program image, starts the virtual machine, runs the checks |
 | `image/` | The list of ordinary programs and a few settings files |
 | `tests/` | The checks. They run on real Linux too, which is how we know what is right |
-| `docs/` | The plan and the recordings of what programs ask of a kernel |
+| `docs/` | The plan, how the [file system](docs/DISK.md) and the [network](docs/NETWORK.md) work, and the recordings of what programs ask of a kernel |
 
 ## Looking inside
 
 `out/vm` starts a built system directly, for example
-`out/vm -arch arm64 -job 'git --version' -time 30`. `-append` hands options to
+`out/vm -arch arm64 -job 'git --version' -time 30`; with `-up -net user -disk FILE`
+in the whole system. `-append` hands options to
 the kernel:
 
 | Option | Meaning |

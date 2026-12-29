@@ -234,6 +234,31 @@ def stop_and_continue():
     need(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1])); os.kill(p.pid, signal.SIGCONT)
     need(os.WIFCONTINUED(os.waitpid(p.pid, os.WCONTINUED)[1]) and p.wait(5) == 0)
 @test
+def groups_without_a_shell():
+    # A group that nobody outside can bring back: a stopped member is no reason to hang up when another one ends.
+    def alone():
+        os.setsid(); x = os.fork()
+        if x == 0: os.kill(os.getpid(), signal.SIGSTOP); os._exit(0)
+        os.waitpid(x, os.WUNTRACED); y = os.fork()
+        if y == 0: os._exit(0)
+        os.waitpid(y, 0); time.sleep(.01); need(os.waitpid(x, os.WNOHANG | os.WCONTINUED)[0] == 0, "brought back"); os.kill(x, signal.SIGKILL)
+    need(child(alone) == 0); r, w = os.pipe()
+    # Stopped by a key it does not get at all: nobody could bring it back.
+    def keys():
+        os.setsid()
+        for s in (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU): os.kill(os.getpid(), s)
+    need(child(keys) == 0)
+    # And a stopped job whose shell ends hears of it.
+    def shell():
+        os.setsid(); x = os.fork()
+        if x == 0:
+            os.setpgid(0, 0); signal.signal(signal.SIGHUP, lambda *a: os.write(w, b"h")); signal.signal(signal.SIGCONT, lambda *a: os.write(w, b"c"))
+            os.kill(os.getpid(), signal.SIGSTOP); time.sleep(.05); os._exit(0)
+        os.waitpid(x, os.WUNTRACED)
+    need(child(shell) == 0); os.close(w); got = b""
+    while select.select([r], [], [], 3)[0] and (b := os.read(r, 9)): got += b
+    os.close(r); need(sorted(got) == sorted(b"hc"), got)
+@test
 def folders_watched():
     d = tempfile.mkdtemp(); fd = C.inotify_init1(0o4000); need(C.inotify_add_watch(fd, d.encode(), 0xfff) > 0)
     open(d + "/new", "w").write("x"); os.rename(d + "/new", d + "/newer"); os.unlink(d + "/newer")

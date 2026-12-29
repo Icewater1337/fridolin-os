@@ -235,9 +235,10 @@ fn prepare(p: &Arc<Process>, signo: i32) {
         p.pending.lock().drop_set(STOPS);
         if p.stopped.get().is_some() {
             p.stopped.set(None);
+            p.stopping.set(false);
             let all: alloc::vec::Vec<_> = p.threads.lock().clone();
             for t in all {
-                sched::wake(&t);
+                sched::poke(&t);
             }
             if signo == SIGCONT {
                 proc::tell_stop(p, 0xffff);
@@ -287,7 +288,7 @@ pub fn to_process(p: &Arc<Process>, i: Info) {
     });
     if let Some(t) = pick {
         t.attention.set(true);
-        sched::wake(t);
+        sched::poke(t);
     }
 }
 pub fn to_thread(t: &Arc<Thread>, i: Info) {
@@ -310,14 +311,14 @@ pub fn to_thread(t: &Arc<Thread>, i: Info) {
     t.proc.sig_event.wake();
     t.attention.set(true);
     if wake {
-        sched::wake(t);
+        sched::poke(t);
     }
 }
 pub fn to_group(pgid: i32, i: Info) -> usize {
     let mut n = 0;
     for p in proc::all() {
         if p.pgid.get() == pgid && p.status.get().is_none() {
-            to_process(&p, i);
+            proc::signal_member(&p, i);
             n += 1;
         }
     }
@@ -353,12 +354,17 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
     }
     if a.handler == 0 {
         if STOPS & b != 0 {
+            // By a key, but nobody could bring it back.
+            if i.signo != SIGSTOP && proc::on_its_own(&t.proc) {
+                return true;
+            }
             t.proc.stopped.set(Some(i.signo));
-            proc::tell_stop(&t.proc, i.signo << 8 | 0x7f);
+            // The parent hears of it when all of them stand still.
+            t.proc.stopping.set(true);
             let all = t.proc.threads.lock().clone();
             for x in all {
                 x.attention.set(true);
-                sched::wake(&x);
+                sched::poke(&x);
             }
             return true;
         }
@@ -381,7 +387,7 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         hand.lock().set(i.signo, Action::default());
     }
     if let Some(r) = t.restart.replace(None) {
-        if r == ERESTART && a.flags & SA_RESTART != 0 {
+        if r == ERESTARTSURE || r == ERESTART && a.flags & SA_RESTART != 0 {
             f.restart_call();
         } else {
             f.set_ret(-(EINTR.0 as isize) as usize);
@@ -433,6 +439,15 @@ pub fn rseq_moved(f: &mut TrapFrame) {
         f.set_pc(abort as usize);
     }
     let _ = user::put(r.wrapping_add(8), 0u64);
+}
+
+/// Programs with such sequences keep the processor's number in memory.
+pub fn rseq_tell(t: &Thread) {
+    let (r, c) = (t.rseq.get(), crate::smp::me().id.get());
+    if r != 0 && t.rseq_cpu.replace(c) != c {
+        let _ = user::put(r, [c as u32, c as u32]);
+        let _ = user::put(r.wrapping_add(20), [0u32, c as u32]); // node, number within the process
+    }
 }
 
 // ---- timers that send signals: alarm, setitimer, timer_create ----

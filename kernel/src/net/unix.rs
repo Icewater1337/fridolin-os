@@ -279,7 +279,7 @@ impl Socket for Unix {
             let connected = self.kind == SEQPACKET;
             let deadline = self.options.timeout(20).map(crate::time::deadline);
             let nonblock = f.nonblock() || flags & MSG_DONTWAIT != 0;
-            let mut op = || -> Res<Received> {
+            let op = || -> Res<Received> {
                 let mut q = i.q.lock();
                 let Some(d) = q.0.front_mut() else {
                     let gone = connected && self.to.lock().as_ref().is_none_or(|t| t.q.lock().1);
@@ -296,15 +296,7 @@ impl Socket for Unix {
                 }
                 Ok(r)
             };
-            let r = if nonblock {
-                op()?
-            } else {
-                wait::until(|a| a(&i.can_read), deadline, || match op() {
-                    Err(EAGAIN) => None,
-                    r => Some(r),
-                })
-                .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))?
-            };
+            let r = wait::retry_for(nonblock, deadline, |a| a(&i.can_read), op)?;
             i.can_write.wake();
             return Ok(r);
         }

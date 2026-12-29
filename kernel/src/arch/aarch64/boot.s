@@ -1,5 +1,31 @@
 // Entry with the boot protocol for flat ARM images: memory management off,
 // x0 = address of the device tree, loaded at a 2 MB border.
+.macro mmu_on // needs the first tables in x5 and x7; changes x1 to x3
+    ldr x1, =0x04ff             // 0: ordinary memory, 1: devices
+    msr mair_el1, x1
+    // 48-bit addresses on both sides, 4 KB pages, cached walks, 16-bit
+    // address space numbers, top byte of program addresses ignored.
+    ldr x1, =0x30b5103510
+    mrs x2, id_aa64mmfr0_el1
+    and x2, x2, #7
+    mov x3, #5
+    cmp x2, x3
+    csel x2, x2, x3, lo
+    orr x1, x1, x2, lsl #32
+    msr tcr_el1, x1
+    msr ttbr0_el1, x5
+    msr ttbr1_el1, x7
+    dsb sy
+    isb
+    tlbi vmalle1
+    ic iallu
+    dsb sy
+    isb
+    ldr x1, =0x3455d99d         // memory management and caches on
+    msr sctlr_el1, x1
+    isb
+.endm
+
 .section .head, "ax"
 .global _start
 _start:
@@ -55,29 +81,7 @@ boot:
     add x11, x11, #1
     cmp x11, #512
     b.lo 3b
-    ldr x1, =0x04ff             // 0: ordinary memory, 1: devices
-    msr mair_el1, x1
-    // 48-bit addresses on both sides, 4 KB pages, cached walks, 16-bit
-    // address space numbers, top byte of program addresses ignored.
-    ldr x1, =0x30b5103510
-    mrs x2, id_aa64mmfr0_el1
-    and x2, x2, #7
-    mov x3, #5
-    cmp x2, x3
-    csel x2, x2, x3, lo
-    orr x1, x1, x2, lsl #32
-    msr tcr_el1, x1
-    msr ttbr0_el1, x5
-    msr ttbr1_el1, x7
-    dsb sy
-    isb
-    tlbi vmalle1
-    ic iallu
-    dsb sy
-    isb
-    ldr x1, =0x3455d99d         // memory management and caches on
-    msr sctlr_el1, x1
-    isb
+    mmu_on
     ldr x1, =4f
     br x1
 4:  msr spsel, #1
@@ -90,6 +94,39 @@ boot:
     b arm_start
     .ltorg
 
+// A further processor: memory management off, x0 = its number. It uses the
+// first tables for its first steps, too.
+.global arm_ap_entry
+arm_ap_entry:
+    msr daifset, #15
+    mov x19, x0
+    adrp x5, boot_l0
+    adrp x7, boot_l0_hi
+    mmu_on
+    ldr x1, =5f
+    br x1
+5:  msr spsel, #1
+    ldr x1, =arm_ap_root
+    ldr x1, [x1]
+    msr ttbr1_el1, x1
+    isb
+    tlbi vmalle1
+    dsb nsh
+    isb
+    // Its own stack; for finding that one, a small one that the processors
+    // use one after the other.
+    ldr x1, =ap_stack_top
+    mov sp, x1
+    mov x29, xzr
+    mov x30, xzr
+    mov x0, x19
+    bl arm_ap_stack
+    mov sp, x0
+    mov x0, x19
+    mov x30, xzr
+    b arm_ap_start
+    .ltorg
+
 .section .bss
 .balign 4096
 boot_l0: .skip 4096
@@ -98,7 +135,8 @@ boot_l0_hi: .skip 4096
 boot_l1_hi: .skip 4096
 boot_l2_hi: .skip 4096
 boot_stack: .skip 65536
-boot_stack_top:
+boot_stack_top: .skip 4096
+ap_stack_top:
 
 .section .text
 // ---- exceptions and interrupts: 16 kinds, 128 bytes each ----
@@ -293,6 +331,14 @@ arm_uzero:                      // (dst, len)
     sub x9, x9, #1
     b 2b
 3:  mov x0, xzr
+    ret
+// (ptr, out *value) -> 0, or not 0 after a fault
+.global arm_uload
+arm_uload:
+    mov x9, #1
+    ldar w4, [x0]
+    str w4, [x1]
+    mov x0, xzr
     ret
 // (ptr, expected, new, out *old) -> 0, or not 0 after a fault
 .global arm_ucmpxchg

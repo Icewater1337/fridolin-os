@@ -5,6 +5,7 @@ use crate::errno::*;
 use crate::mm::user;
 use crate::proc::Thread;
 use crate::sched;
+use crate::smp;
 use crate::sync::{Global, Mutex, Var};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -39,7 +40,10 @@ pub enum What {
 pub type TimerId = (u64, u64);
 static TIMERS: Mutex<BTreeMap<TimerId, What>> = Mutex::new(BTreeMap::new());
 static SEQ: Global<u64> = Global::new(0);
-static ARMED: Var<u64> = Var::new(u64::MAX);
+/// When the first of them is due, as far as a processor has promised to come,
+/// and which one that is.
+static WATCH: Var<(u64, usize)> = Var::new(NOBODY);
+const NOBODY: (u64, usize) = (u64::MAX, usize::MAX);
 
 pub fn add(at: u64, what: What) -> TimerId {
     *SEQ.get() += 1;
@@ -63,7 +67,11 @@ pub fn remove(id: TimerId) {
 }
 /// The timer interrupt: does what is due.
 pub fn tick() {
-    ARMED.set(u64::MAX);
+    let c = smp::me();
+    c.armed.set(u64::MAX);
+    if WATCH.get().1 == c.id.get() {
+        WATCH.set(NOBODY);
+    }
     let now = now();
     let mut due = Vec::new();
     {
@@ -82,13 +90,20 @@ pub fn tick() {
         }
     }
 }
-/// Sets the hardware to the next event. `slice` is the end of the running
-/// thread's share, if others wait.
+/// Sets this processor's timer to its next event. `slice` is the end of the
+/// running thread's share, if others wait. The list of timers needs only one
+/// processor to look after it: the last one to see an earlier time.
 pub fn arm(slice: Option<u64>) {
-    let first = TIMERS.lock().first_key_value().map(|(k, _)| k.0);
-    let next = first.unwrap_or(u64::MAX).min(slice.unwrap_or(u64::MAX));
-    if next < ARMED.get() {
-        ARMED.set(next);
+    let c = smp::me();
+    let first = TIMERS.lock().first_key_value().map_or(u64::MAX, |(k, _)| k.0);
+    let mut next = slice.unwrap_or(u64::MAX);
+    let (at, who) = WATCH.get();
+    if first < at || who == c.id.get() {
+        WATCH.set(if first == u64::MAX { NOBODY } else { (first, c.id.get()) });
+        next = next.min(first);
+    }
+    if next < c.armed.get() {
+        c.armed.set(next);
         arch::set_timer(next);
     }
 }

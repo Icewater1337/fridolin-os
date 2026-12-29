@@ -43,7 +43,7 @@ pub fn wait(addr: usize, private: bool, val: u32, bits: u32, deadline: Option<u6
     }
     let k = key(addr, private)?;
     let me = sched::current();
-    if user::get::<u32>(addr)? != val {
+    if arch::load_user(addr)? != val {
         return Err(EAGAIN);
     }
     let s = Arc::new(Sleeper { thread: sched::current_arc(), bits, woken: Var::new(false), key: Var::new(k) });
@@ -106,7 +106,7 @@ pub fn wake(addr: usize, private: bool, count: usize, bits: u32) -> Res {
 pub fn requeue(addr: usize, to: usize, private: bool, wake: usize, mv: usize, cmp: Option<u32>) -> Res {
     let (a, b) = (key(addr, private)?, key(to, private)?);
     if let Some(c) = cmp {
-        if user::get::<u32>(addr)? != c {
+        if arch::load_user(addr)? != c {
             return Err(EAGAIN);
         }
     }
@@ -136,7 +136,7 @@ pub fn wake_op(addr: usize, to: usize, private: bool, n1: usize, n2: usize, op: 
         oparg = 1i32.wrapping_shl(oparg as u32);
     }
     let old = loop {
-        let old = user::get::<i32>(to)?;
+        let old = arch::load_user(to)? as i32;
         let new = match op >> 28 & 7 {
             0 => oparg,
             1 => old.wrapping_add(oparg),
@@ -177,7 +177,7 @@ pub fn thread_ends(t: &Thread) {
                 return Err(EINVAL);
             }
             loop {
-                let v = user::get::<u32>(addr)?;
+                let v = arch::load_user(addr)?;
                 if v & 0x3fff_ffff != tid {
                     if pending && v == 0 {
                         let _ = wake(addr, false, 1, u32::MAX);

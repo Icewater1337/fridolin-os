@@ -82,16 +82,7 @@ impl Conn {
                 }
                 Ok(n)
             };
-            let r = if nonblock {
-                op()
-            } else {
-                wait::until(|a| a(&t.can_write), deadline, || match op() {
-                    Err(EAGAIN) => None,
-                    r => Some(r),
-                })
-                .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))
-            };
-            match r {
+            match wait::retry_for(nonblock, deadline, |a| a(&t.can_write), &mut op) {
                 Ok(n) => {
                     done += n;
                     t.can_read.wake();
@@ -127,36 +118,22 @@ impl Conn {
                 // and a read does not run into the next ones.
                 let passed = s.passed;
                 let mut limit = usize::MAX;
-                if let Some((at, _)) = s.files.front() {
-                    if *at == passed && flags & MSG_PEEK == 0 {
-                        out.files = s.files.pop_front().unwrap().1;
-                    }
+                if !s.files.is_empty() {
                     if let Some((next, _)) = s.files.iter().find(|x| x.0 > passed) {
                         limit = (*next - passed) as usize;
                     }
                 }
-                let n = if limit < s.ring.len() && limit < buf.left() {
-                    let mut tmp = vec![0u8; limit];
-                    let k = s.ring.drain(&mut Buf::kernel(tmp.as_mut_ptr(), limit), flags & MSG_PEEK != 0)?;
-                    buf.put(&tmp[..k])?
-                } else {
-                    s.ring.drain(buf, flags & MSG_PEEK != 0)?
-                };
+                let n = s.ring.drain_some(buf, limit, flags & MSG_PEEK != 0)?;
                 if flags & MSG_PEEK == 0 {
+                    if let Some(x) = s.files.pop_front_if(|x| x.0 == passed) {
+                        out.files = x.1;
+                    }
                     s.passed += n as u64;
                 }
                 out.n += n;
                 Ok(flags & MSG_WAITALL == 0 || flags & MSG_PEEK != 0 || out.n >= want || limit != usize::MAX)
             };
-            let res = if nonblock {
-                op()
-            } else {
-                wait::until(|a| a(&r.can_read), deadline, || match op() {
-                    Err(EAGAIN) => None,
-                    r => Some(r),
-                })
-                .unwrap_or_else(|e| Err(if e == ETIMEDOUT { EAGAIN } else { e }))
-            };
+            let res = wait::retry_for(nonblock, deadline, |a| a(&r.can_read), &mut op);
             if flags & MSG_PEEK == 0 {
                 r.can_write.wake();
             }

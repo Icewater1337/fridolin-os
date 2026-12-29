@@ -14,7 +14,7 @@ mod machine;
 pub mod pte;
 mod sig;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
-pub use machine::{clocks_init, console_put, cpuinfo, hwcaps, idle, irq_off, now, power_off, random, restart, set_timer, wall_clock};
+pub use machine::{clocks_init, console_put, cpuinfo, cycles, enable_line, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
 use super::{PhysAddr, USER_TOP};
@@ -22,6 +22,7 @@ use crate::errno::*;
 use crate::mm::{frame, pagetable::PageTable, space, user, PAGE};
 use crate::proc::{self, Thread};
 use crate::sched;
+use crate::smp::{self, Cpu};
 use crate::sync::{Global, Var};
 use core::arch::{asm, global_asm};
 
@@ -90,12 +91,14 @@ impl TrapFrame {
 
 extern "C" {
     fn arm_vectors();
+    fn arm_ap_entry();
     fn arm_thread_start();
     fn arm_switch(save: *mut usize, sp: usize);
     fn arm_fpu_save(p: *mut u8);
     fn arm_fpu_load(p: *const u8);
     fn arm_ucopy(dst: usize, src: usize, len: usize) -> usize;
     fn arm_uzero(dst: usize, len: usize) -> usize;
+    fn arm_uload(p: usize, seen: *mut u32) -> usize;
     fn arm_ucmpxchg(p: usize, old: u32, new: u32, seen: *mut u32) -> usize;
     fn arm_ucopy_fixup();
     static __ucopy_start: u8;
@@ -104,6 +107,23 @@ extern "C" {
     static __rodata_start: u8;
     static __data_start: u8;
     static __kernel_end: u8;
+}
+
+/// A processor's own part.
+pub struct PerCpu {
+    number: Var<usize>, // as the machine names it
+    part: Var<usize>,   // its part of the interrupt controller
+    stack: Var<usize>,  // where it starts
+    kept: Var<u64>,     // address space number that went on when all started anew
+}
+impl PerCpu {
+    pub const fn new() -> PerCpu {
+        PerCpu { number: Var::new(0), part: Var::new(0), stack: Var::new(0), kept: Var::new(0) }
+    }
+}
+#[inline]
+pub fn this_cpu() -> *const Cpu {
+    sysreg!("tpidr_el1") as *const Cpu
 }
 
 // ---- floating point and vector registers ----
@@ -167,33 +187,33 @@ pub fn new_stack_frame(t: &Thread, f: &TrapFrame, sp: Option<usize>, tls: Option
 extern "C" fn arm_thread_begin(f: &mut TrapFrame) {
     sched::after_switch();
     if f.pc == 0 {
+        proc::kernel_job();
         crate::exec::init(f);
     }
     proc::before_user(f);
+    smp::leave();
 }
 unsafe fn load(t: &Thread) {
-    t.tls.load();
     use_root(t.root.get());
-    arm_fpu_load(t.fpu.ptr());
+    if t.is_idle() {
+        return;
+    }
+    t.tls.load();
+    // After a short sleep the registers are often still there.
+    let (c, me) = (smp::me(), t as *const Thread as usize);
+    if c.fpu.replace(me) != me || t.fpu_cpu.get() != c.id.get() {
+        arm_fpu_load(t.fpu.ptr());
+        t.fpu_cpu.set(c.id.get());
+    }
 }
 pub unsafe fn switch(old: &Thread, new: &Thread) {
     old.check_stack();
-    if old.state.get() != sched::State::Dead {
+    if old.state.get() != sched::State::Dead && !old.is_idle() {
         arm_fpu_save(old.fpu.ptr());
         old.tls.save();
     }
     load(new);
     arm_switch(&old.ksp as *const _ as *mut usize, new.ksp.get());
-}
-pub fn enter_first(t: &Thread) -> ! {
-    unsafe {
-        let f: TrapFrame = core::mem::zeroed();
-        t.ksp.set(new_stack_frame(t, &f, None, None));
-        load(t);
-        let mut unused = 0;
-        arm_switch(&mut unused, t.ksp.get());
-    }
-    unreachable!()
 }
 
 // ---- traps ----
@@ -218,32 +238,27 @@ fn page_fault(f: &mut TrapFrame, esr: usize, code: bool) {
         space::R
     };
     let r = match esr & 0x3c {
-        0x04 | 0x08 | 0x0c if va < USER_TOP && (user || copy) => match sched::current().space() {
-            Some(s) => {
-                let r = s.inner.lock().fault(va, want);
-                r
-            }
-            None => Err(space::Fault::NotMapped),
-        },
+        0x04 | 0x08 | 0x0c if va < USER_TOP && (user || copy) => space::serve(va, want),
         0x00 | 0x04 | 0x08 | 0x0c => Err(space::Fault::NotMapped),
         _ if copy => Err(space::Fault::Denied),
         _ => return exception(f, SIGBUS, if esr & 0x3f == 0x21 { 1 } else { 2 }, far),
     };
     let Err(e) = r else { return };
     if copy {
+        if matches!(e, space::Fault::NoMemory) {
+            proc::out_of_memory();
+        }
         f.pc = arm_ucopy_fixup as *const () as usize;
         return;
     }
     let (sig, code) = match e {
         space::Fault::NotMapped => (SIGSEGV, 1),
         space::Fault::Denied => (SIGSEGV, 2),
-        space::Fault::PastEnd => (SIGBUS, 2),
         space::Fault::NoMemory if user => {
-            println!("out of memory: ending process {}", sched::current().proc.pid);
-            proc::exit_group(&sched::current().proc, SIGKILL);
+            proc::out_of_memory();
             return;
         }
-        space::Fault::NoMemory => (SIGBUS, 2),
+        _ => (SIGBUS, 2),
     };
     exception(f, sig, code, far);
 }
@@ -253,8 +268,21 @@ fn page_fault(f: &mut TrapFrame, esr: usize, code: bool) {
 extern "C" fn arm_trap(f: &mut TrapFrame, kind: usize) {
     use crate::signal::*;
     let esr = sysreg!("esr_el1");
+    if kind == 5 || kind == 9 {
+        // In the kernel only an idle thread is interrupted, which has left the
+        // lock. A message from another processor alone does not need it.
+        if machine::interrupt() {
+            if kind == 9 {
+                proc::before_user(f);
+            }
+            smp::leave();
+        }
+        return;
+    }
+    if kind >= 8 {
+        smp::enter();
+    }
     match (kind, esr >> 26 & 63) {
-        (5 | 9, _) => machine::interrupt(),
         (8, 0x15) => crate::syscall::handle(f),
         (8, 0x24) | (4, 0x25) => page_fault(f, esr, false),
         (8, 0x20) => page_fault(f, esr, true),
@@ -269,6 +297,7 @@ extern "C" fn arm_trap(f: &mut TrapFrame, kind: usize) {
     }
     if kind >= 8 {
         proc::before_user(f);
+        smp::leave();
     }
 }
 
@@ -276,12 +305,13 @@ extern "C" fn arm_trap(f: &mut TrapFrame, kind: usize) {
 static ROOT: Global<Option<PageTable>> = Global::new(None);
 /// What stands in for a program's half while none runs.
 static EMPTY: Var<usize> = Var::new(0);
-static ACTIVE: Var<usize> = Var::new(0);
+static FINAL: Var<usize> = Var::new(0); // the kernel's own tables
 // Address space numbers. The number of a table is kept in its last entry,
 // which is outside every program's reach and marked as unused; together with
 // the generation, because after 65535 of them all start anew.
 static GENERATION: Var<u64> = Var::new(1);
 static NUMBER: Var<u64> = Var::new(0);
+static MANY: Var<u64> = Var::new(0);
 
 #[inline]
 pub fn barrier() {
@@ -295,20 +325,51 @@ pub fn kernel_root() -> usize {
 fn slot(root: usize) -> &'static mut u64 {
     unsafe { &mut *((phys_to_virt(root) + 511 * 8) as *mut u64) }
 }
+fn new_number() -> u64 {
+    let many = MANY.get();
+    loop {
+        NUMBER.set(NUMBER.get() + 1);
+        if NUMBER.get() > many {
+            NUMBER.set(1);
+            GENERATION.set(GENERATION.get() + 1);
+            // What runs elsewhere right now keeps its number: that processor
+            // goes on filling its memory of entries under it.
+            // The number stays taken until all start anew again, also when
+            // that program sleeps in the meantime: it comes back with it.
+            for c in smp::all() {
+                c.arch.kept.set(0);
+                if c.id.get() != smp::me().id.get() {
+                    let s = slot(c.root.get());
+                    c.arch.kept.set(*s >> 1 & 0xffff);
+                    *s = (GENERATION.get() << 16 | c.arch.kept.get()) << 1;
+                }
+            }
+            // Nor may this processor go on filling its memory under the number
+            // of the program before: the empty tables have number 0, which
+            // nobody else gets.
+            unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1is", "dsb ish", "isb", in(reg) EMPTY.get(), options(nostack)) };
+        }
+        let n = NUMBER.get();
+        if !smp::all().iter().any(|c| c.arch.kept.get() == n) {
+            return n;
+        }
+    }
+}
+pub fn kernel_tables() -> usize {
+    FINAL.get()
+}
+/// All processors forget everything, the kernel's own memory included.
+pub fn forget_all() {
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+}
 pub fn use_root(root: usize) {
-    if ACTIVE.replace(root) == root {
+    if smp::me().root.replace(root) == root {
         return;
     }
     let s = slot(root);
     if *s >> 17 != GENERATION.get() {
-        NUMBER.set(NUMBER.get() + 1);
-        let many = if sysreg!("id_aa64mmfr0_el1") >> 4 & 15 == 2 { 0xffff } else { 0xff };
-        if NUMBER.get() > many {
-            NUMBER.set(1);
-            GENERATION.set(GENERATION.get() + 1);
-            unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
-        }
-        *s = (GENERATION.get() << 16 | NUMBER.get()) << 1;
+        let number = new_number();
+        *s = (GENERATION.get() << 16 | number) << 1;
     }
     let v = root as u64 | (*s >> 1 & 0xffff) << 48;
     unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) v, options(nostack)) };
@@ -330,6 +391,15 @@ pub fn tlb_flush(root: usize, start: usize, end: usize) {
         }
         asm!("dsb ish", "isb", options(nostack));
     }
+}
+/// An entry now allows more than before.
+pub fn tlb_more(root: usize, va: usize) {
+    tlb_flush(root, va, va + PAGE);
+}
+/// For `membarrier`: everything written elsewhere is seen from here on, code
+/// included. Entries of page tables are forgotten without asking.
+pub fn answer() {
+    unsafe { asm!("dsb ish", "isb", options(nostack)) };
 }
 /// New entries must have arrived before the program goes on.
 #[inline]
@@ -360,6 +430,21 @@ pub fn sync_code(pa: usize) {
     }
 }
 
+/// The checksum CRC-32C, which the processor computes by itself.
+pub fn crc32c(start: u32, data: &[u8]) -> u32 {
+    let mut c = !start;
+    let (words, rest) = data.as_chunks::<8>();
+    unsafe {
+        for w in words {
+            asm!(".arch_extension crc", "crc32cx {0:w}, {0:w}, {1:x}", inout(reg) c, in(reg) u64::from_le_bytes(*w), options(nomem, nostack));
+        }
+        for b in rest {
+            asm!(".arch_extension crc", "crc32cb {0:w}, {0:w}, {1:w}", inout(reg) c, in(reg) *b as u32, options(nomem, nostack));
+        }
+    }
+    !c
+}
+
 static PAN: Var<bool> = Var::new(false);
 #[inline]
 fn with_access<T>(f: impl FnOnce() -> T) -> T {
@@ -381,6 +466,19 @@ pub fn copy_user(dst: usize, src: usize, len: usize) -> usize {
 }
 pub fn zero_user(dst: usize, len: usize) -> usize {
     with_access(|| unsafe { arm_uzero(dst, len) })
+}
+/// A number in one piece, whatever other threads do to it meanwhile.
+pub fn load_user(p: usize) -> Res<u32> {
+    user::check(p, 4)?;
+    if p % 4 != 0 {
+        return Err(EINVAL);
+    }
+    let mut v = 0;
+    if with_access(|| unsafe { arm_uload(p, &mut v) }) == 0 {
+        Ok(v)
+    } else {
+        Err(EFAULT)
+    }
 }
 pub fn cmpxchg_user(p: usize, old: u32, new: u32) -> Res<u32> {
     user::check(p, 4)?;
@@ -438,17 +536,119 @@ impl Tree<'_> {
     }
 }
 
+/// The devices' memory at `pa`, for the kernel.
+pub fn map_device(pa: usize, len: usize) -> usize {
+    const BIG: usize = 2 << 20;
+    let start = pa & !(BIG - 1);
+    let end = (pa + len).next_multiple_of(BIG);
+    ROOT.get().as_ref().expect("page tables").map_kernel(DIRECT + start, start, end - start, pte::Kernel::Device);
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+    phys_to_virt(pa)
+}
+/// One plain instruction each: a virtual machine has to be able to see from
+/// it what is meant.
+#[inline]
+pub unsafe fn device_read(a: usize, size: usize) -> u32 {
+    let v: u32;
+    match size {
+        1 => asm!("ldrb {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        2 => asm!("ldrh {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        _ => asm!("ldr {:w}, [{}]", "dmb oshld", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+    }
+    v
+}
+#[inline]
+pub unsafe fn device_write(a: usize, size: usize, v: u32) {
+    match size {
+        1 => asm!("dmb osh", "strb {:w}, [{}]", in(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        2 => asm!("dmb osh", "strh {:w}, [{}]", in(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        _ => asm!("dmb osh", "str {:w}, [{}]", in(reg) v, in(reg) a, options(nostack, preserves_flags)),
+    }
+}
+/// The PCI bus as the device tree tells: window, free addresses, and the
+/// interrupt of each (slot and pin).
+struct Bus {
+    base: usize,
+    len: usize,
+    free: (usize, usize),
+    lines: [(usize, usize, usize); 16],
+    count: usize,
+}
+static BUS: Global<Bus> = Global::new(Bus { base: 0, len: 0, free: (0, 0), lines: [(0, 0, 0); 16], count: 0 });
+pub fn pci_host() -> Option<crate::dev::pci::Host> {
+    let b = BUS.get();
+    (b.base != 0).then_some(crate::dev::pci::Host { base: b.base, buses: b.len >> 20, free: b.free })
+}
+pub fn message_line() -> Option<usize> {
+    None // needs a further part of the interrupt controller; the lines will do
+}
+pub fn message(_line: usize) -> (u64, u32) {
+    unreachable!()
+}
+pub fn pci_line(slot: usize, pin: usize) -> usize {
+    let b = BUS.get();
+    b.lines[..b.count].iter().find(|l| l.0 == slot % 4 && l.1 == pin).map_or(0, |l| l.2)
+}
+/// What a message from another processor is about.
+pub const KICK: usize = 0;
+pub const ASK: usize = 1;
+pub fn interrupt_cpu(c: &Cpu, what: usize) {
+    machine::send(c.arch.number.get(), what);
+}
+static COUNT: Var<usize> = Var::new(1);
+pub fn cpu_count() -> usize {
+    if let Some(n) = crate::option("numbers").and_then(|n| n.parse::<u64>().ok()) {
+        MANY.set(n.clamp(smp::MAX as u64 + 2, MANY.get()));
+    }
+    COUNT.get()
+}
+// What a starting processor finds before it can find anything else.
+#[no_mangle]
+static mut arm_ap_root: usize = 0;
+pub fn start_cpu(c: &Cpu, stack: usize) -> bool {
+    c.arch.stack.set(stack);
+    unsafe { arm_ap_root = FINAL.get() };
+    barrier();
+    machine::start(c.arch.number.get(), virt_to_phys(arm_ap_entry as *const () as usize), c.id.get())
+}
+/// The stack of a starting processor, for its first instructions.
+#[no_mangle]
+extern "C" fn arm_ap_stack(id: usize) -> usize {
+    smp::cpu(id).arch.stack.get()
+}
+/// First Rust code of a further processor.
+#[no_mangle]
+extern "C" fn arm_ap_start(id: usize) -> ! {
+    unsafe {
+        registers(smp::cpu(id));
+        // No program's half yet, and nothing left of the first tables.
+        let v = EMPTY.get() as u64 | (*slot(EMPTY.get()) >> 1 & 0xffff) << 48;
+        asm!("msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) v);
+        machine::own_part();
+    }
+    smp::join()
+}
+/// What every processor sets up for itself.
+unsafe fn registers(c: &Cpu) {
+    asm!("msr tpidr_el1, {}", in(reg) c);
+    asm!("msr vbar_el1, {}", "msr cpacr_el1, {}", "isb", in(reg) arm_vectors as *const () as usize, in(reg) 3usize << 20);
+    c.arch.number.set(sysreg!("mpidr_el1") & 0xff_00ff_ffff);
+    if PAN.get() {
+        asm!(".inst 0xd500419f"); // program memory is touched only on purpose
+    }
+}
+
 /// First Rust code.
 #[no_mangle]
 extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
     unsafe {
         LOADED_AT.set(loaded);
-        asm!("msr vbar_el1, {}", "msr cpacr_el1, {}", "isb", in(reg) arm_vectors as *const () as usize, in(reg) 3usize << 20);
-        machine::serial_init();
         PAN.set(sysreg!("id_aa64mmfr1_el1") >> 20 & 15 != 0);
-        if PAN.get() {
-            asm!(".inst 0xd500419f"); // program memory is touched only on purpose
-        }
+        registers(smp::cpu(0));
+        machine::serial_init();
+        // At most 65535 address space numbers; the fewer, the sooner they are
+        // used again, which `numbers=` on the command line is for.
+        MANY.set(if sysreg!("id_aa64mmfr0_el1") >> 4 & 15 == 2 { 0xffff } else { 0xff });
         let head = core::slice::from_raw_parts(phys_to_virt(tree) as *const u8, 8);
         assert!(head[..4] == [0xd0, 0x0d, 0xfe, 0xed], "no device tree");
         let size = u32::from_be_bytes(head[4..8].try_into().unwrap()) as usize;
@@ -465,6 +665,33 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
                     ram[n] = (num(&r[..8]), num(&r[..8]) + num(&r[8..]));
                     n += 1;
                 }
+            } else if node.starts_with(b"cpu@") && name == b"reg" {
+                let number = num(v);
+                if number != smp::me().arch.number.get() && COUNT.get() < smp::MAX {
+                    smp::cpu(COUNT.get()).arch.number.set(number);
+                    COUNT.set(COUNT.get() + 1);
+                }
+            } else if node.starts_with(b"pcie@") {
+                let b = BUS.get();
+                let cell = |i: usize| num(&v[4 * i..4 * i + 4]);
+                match name {
+                    b"reg" => (b.base, b.len) = (num(&v[..8]), num(&v[8..16])),
+                    // Of 7 numbers each; kind 2 is memory below 4 GB.
+                    b"ranges" => {
+                        for i in (0..v.len() / 4).step_by(7).filter(|i| cell(*i) >> 24 & 3 == 2) {
+                            let at = num(&v[4 * i + 12..4 * i + 20]);
+                            b.free = (at, at + num(&v[4 * i + 20..4 * i + 28]));
+                        }
+                    }
+                    // Of 10 numbers each: slot, pin, controller, line.
+                    b"interrupt-map" => {
+                        for i in (0..v.len() / 4).step_by(10).filter(|i| i + 10 <= v.len() / 4).take(16) {
+                            b.lines[b.count] = (cell(i) >> 11 & 31, cell(i + 3), 32 + cell(i + 8));
+                            b.count += 1;
+                        }
+                    }
+                    _ => {}
+                }
             } else if node == b"chosen" {
                 match name {
                     b"linux,initrd-start" => image = num(v),
@@ -473,10 +700,8 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
                         len = v.iter().position(|&b| b == 0).unwrap_or(v.len()).min(line.len());
                         line[..len].copy_from_slice(&v[..len]);
                     }
-                    b"rng-seed" => {
-                        let mut m = machine::MIX.lock();
-                        v.chunks(8).for_each(|c| *m = m.rotate_left(17).wrapping_mul(0xff51_afd7_ed55_8ccd) ^ num(c) as u64);
-                    }
+                    // Chance from the machine below, 32 bytes or more.
+                    b"rng-seed" => crate::random::add(v, 8 * v.len()),
                     _ => {}
                 }
             }
@@ -521,9 +746,11 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
         EMPTY.set(none.root);
         core::mem::forget(none);
         asm!("dsb ishst", "msr ttbr1_el1, {}", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1is", "dsb ish", "isb", in(reg) pt.root, in(reg) EMPTY.get());
+        FINAL.set(pt.root);
         *ROOT.get() = Some(pt);
         use_root(EMPTY.get());
         space::init();
+        crate::mm::patch::init();
         clocks_init();
         let img = core::slice::from_raw_parts(phys_to_virt(image) as *const u8, end - image);
         crate::start(crate::Boot { cmdline: alloc::string::String::from_utf8_lossy(&line[..len]).into_owned(), image: img })

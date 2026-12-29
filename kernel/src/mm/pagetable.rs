@@ -18,6 +18,17 @@ fn new_table() -> Option<PhysAddr> {
 fn index(va: usize, level: usize) -> usize {
     (va >> (12 + 9 * level)) & 511
 }
+pub fn entry_in(root: PhysAddr, va: usize) -> Option<&'static mut u64> {
+    let mut t = root;
+    for level in (1..4).rev() {
+        let e = &mut table(t)[index(va, level)];
+        if !pte::is_table(*e) {
+            *e = pte::table(new_table()?);
+        }
+        t = pte::addr(*e);
+    }
+    Some(&mut table(t)[index(va, 0)])
+}
 impl PageTable {
     /// An empty table for a program; the kernel's half is shared.
     pub fn new() -> Option<PageTable> {
@@ -39,15 +50,7 @@ impl PageTable {
     }
     /// The entry for `va`; builds missing tables.
     pub fn entry(&self, va: usize) -> Option<&'static mut u64> {
-        let mut t = self.root;
-        for level in (1..4).rev() {
-            let e = &mut table(t)[index(va, level)];
-            if !pte::is_table(*e) {
-                *e = pte::table(new_table()?);
-            }
-            t = pte::addr(*e);
-        }
-        Some(&mut table(t)[index(va, 0)])
+        entry_in(self.root, va)
     }
     /// Calls `f` for every used entry in the range, skipping empty tables.
     pub fn each(&self, start: usize, end: usize, mut f: impl FnMut(usize, &mut u64)) {

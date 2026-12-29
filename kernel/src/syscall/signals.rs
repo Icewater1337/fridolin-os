@@ -89,7 +89,7 @@ fn valid(s: i32) -> Res<()> {
 }
 fn may(p: &proc::Process) -> bool {
     let c = proc::cred();
-    if c.euid == 0 {
+    if c.has(proc::cap::KILL) {
         return true;
     }
     let Some(l) = p.leader() else { return false };
@@ -118,7 +118,7 @@ pub fn kill(pid: i32, s: i32) -> Res {
         let hit = if pid == -1 { p.pid != 1 && p.pid != me.pid } else { p.pgid.get() == group };
         if hit && p.status.get().is_none() {
             if may(&p) {
-                signal::to_process(&p, i);
+                proc::signal_member(&p, i);
                 n += 1;
             } else {
                 denied = true;

@@ -15,8 +15,10 @@ mod futex;
 mod mm;
 mod net;
 mod proc;
+mod random;
 mod sched;
 mod signal;
+mod smp;
 mod sync;
 mod syscall;
 mod time;
@@ -41,6 +43,8 @@ pub fn start(boot: Boot) -> ! {
     println!("fridolin-os kernel {} ({})", env!("CARGO_PKG_VERSION"), arch::NAME);
     println!("memory: {} MB free, program image: {} MB", mm::frame::free_pages() / 256, boot.image.len() >> 20);
     time::init();
+    dev::start();
+    random::init();
     if let Some(t) = option("trace") {
         syscall::TRACE.set(t.parse().unwrap_or(1));
     }
@@ -48,7 +52,8 @@ pub fn start(boot: Boot) -> ! {
     if let Some(n) = option("dump").and_then(|n| n.parse::<u64>().ok()) {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Dump(n))));
     }
-    sched::run_init();
+    let n = option("cpus").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+    sched::run(arch::cpu_count().min(n).clamp(1, smp::MAX));
 }
 
 /// `dump=N`: every N seconds, print what each thread is doing.
@@ -56,6 +61,10 @@ struct Dump(u64);
 impl time::Alarm for Dump {
     fn ring(self: alloc::sync::Arc<Self>) {
         println!("--- threads at {} s", time::now() / 1_000_000_000);
+        for c in smp::all() {
+            let ms = |n: u64| n / 1_000_000;
+            println!("processor {}: thread {}, idle {} ms, waited {} ms for the lock", c.id.get(), c.current.get().as_ref().map_or(0, |t| t.tid.get()), ms(sched::idle_ns(c)), ms(c.queued_ns.get()));
+        }
         for p in proc::all() {
             let threads = p.threads.lock().clone();
             for t in threads {
@@ -78,8 +87,8 @@ impl time::Alarm for Dump {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     arch::irq_off();
-    print::force();
-    println!("\nKERNEL PANIC: {}", info);
+    arch::stop_others();
+    println!("\nKERNEL PANIC on processor {}: {}", smp::me().id.get(), info);
     if let Some(t) = sched::try_current() {
         println!("in thread {} ({}), system call {}", t.tid.get(), alloc::string::String::from_utf8_lossy(&t.name.get()), t.last_call.get());
     }

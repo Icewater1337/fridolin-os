@@ -3,15 +3,21 @@
 name: check
 on:
   push:
-    branches: [main, m0-kernel]
+    branches: [main, m1]
     paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
     inputs:
       runs:
         description: Runs of Claude Code in a row
         default: "100"
+      only:
+        description: Only these checks, by name; for looking for something rare
+        default: ""
+      times:
+        description: How often those
+        default: "20"
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.ref }}-${{ inputs.only }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -27,10 +33,23 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy --target x86_64-unknown-none
           qemu-system-x86_64 --version; grep -m1 'model name' /proc/cpuinfo; nproc; free -g; go version
       - run: make all
-      - run: make check RUNS=${{ inputs.runs || '100' }} JOBS=2
+      - if: ${{ inputs.only }}
+        env: { ONLY: "${{ inputs.only }}", TIMES: "${{ inputs.times }}" }
+        run: |
+          bad=0; for i in $(seq "$TIMES"); do out/check -arch amd64 -j 2 $ONLY || bad=$((bad + 1)); done
+          echo "$bad of $TIMES failed"; [ $bad = 0 ]
+      - if: ${{ !inputs.only }}
+        run: make check RUNS=${{ inputs.runs || '100' }} JOBS=2
+      - name: network, with a real Linux at the other end
+        if: ${{ always() && !inputs.only }}
+        run: mkdir -p out/check-amd64; tests/linux.sh amd64 2>&1 | tee out/check-amd64/linux.log; grep -c "NET PASS" out/check-amd64/linux.log | grep -qx 2
+      # What we expect must be what a real Linux does.
+      - name: rights and odd addresses, on a real Linux
+        if: ${{ always() && !inputs.only }}
+        run: cp -r tests /tmp/tests && sudo python3 /tmp/tests/rights.py && sudo python3 /tmp/tests/odd.py # where any user may read
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: logs
-          path: out/check-amd64
+          path: out/check-amd64/*.log # not the disks: they are many gigabytes
           retention-days: 7

@@ -1,0 +1,547 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Services: programs that always run. Each is described by a file in one of
+// these folders; one on the data disk takes the place of one with the same
+// name in the system.
+//
+//	run    /opt/fridolin/fridolin run    the program; words may be in "quotes"
+//	user   fridolin                      as whom, else root
+//	folder /data/fridolin                where; made if missing
+//	set    NAME=value                    may come several times
+//	needs  data network time             waits for these
+//	grace  20                            seconds it gets to end by itself
+//	off    yes                           not started by itself
+var serviceFolders = []string{"/etc/system/services", "/data/system/services"}
+
+type service struct {
+	name, user, folder string
+	run, set, needs    []string
+	grace              time.Duration
+	manual             bool
+
+	mu     sync.Mutex
+	wanted bool
+	pid    int
+	since  time.Time
+	starts int
+	last   string        // how it ended the last time
+	poke   chan struct{} // something is wanted
+}
+
+var services = struct {
+	sync.Mutex
+	all    map[string]*service
+	ending bool
+}{all: map[string]*service{}}
+
+func startServices() {
+	for _, e := range load() {
+		say("%v", e)
+	}
+}
+
+// load reads the files and starts what is new. What runs goes on as it is.
+func load() []error {
+	services.Lock()
+	defer services.Unlock()
+	var bad []error
+	files := map[string]string{}
+	for _, d := range serviceFolders {
+		l, _ := os.ReadDir(d)
+		for _, f := range l {
+			if !f.IsDir() && !strings.HasPrefix(f.Name(), ".") {
+				files[f.Name()] = filepath.Join(d, f.Name())
+			}
+		}
+	}
+	for name, file := range files {
+		if services.all[name] != nil {
+			continue
+		}
+		s, err := read(name, file)
+		if err != nil {
+			bad = append(bad, fmt.Errorf("service %s: %w", name, err))
+			continue
+		}
+		services.all[name] = s
+		go s.watch()
+	}
+	return bad
+}
+func read(name, file string) (*service, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	s := &service{name: name, user: "root", folder: "/", grace: 20 * time.Second, poke: make(chan struct{}, 1)}
+	for i, l := range strings.Split(string(b), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || l[0] == '#' {
+			continue
+		}
+		key, rest, _ := strings.Cut(l, " ")
+		rest = strings.TrimSpace(rest)
+		switch key {
+		case "run":
+			s.run = words(rest)
+		case "user":
+			s.user = rest
+		case "folder":
+			s.folder = rest
+		case "set":
+			s.set = append(s.set, rest)
+		case "needs":
+			s.needs = strings.Fields(rest)
+		case "grace":
+			n, err := strconv.Atoi(rest)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", i+1, err)
+			}
+			s.grace = time.Duration(n) * time.Second
+		case "off":
+			s.manual = rest == "yes"
+		default:
+			return nil, fmt.Errorf("line %d: what is %q?", i+1, key)
+		}
+	}
+	if len(s.run) == 0 || !filepath.IsAbs(s.run[0]) {
+		return nil, errors.New("it needs \"run\" and the full path of a program")
+	}
+	s.wanted = !s.manual
+	return s, nil
+}
+func words(s string) []string {
+	var out []string
+	var w strings.Builder
+	in, quoted := false, false
+	for _, r := range s {
+		switch {
+		case r == '"':
+			quoted, in = !quoted, true
+		case r == ' ' && !quoted:
+			if in {
+				out = append(out, w.String())
+				w.Reset()
+			}
+			in = false
+		default:
+			w.WriteRune(r)
+			in = true
+		}
+	}
+	if in {
+		out = append(out, w.String())
+	}
+	return out
+}
+
+// watch runs a service for as long as it is wanted, again and again.
+func (s *service) watch() {
+	wait := time.Second
+	for {
+		s.mu.Lock()
+		wanted := s.wanted
+		s.mu.Unlock()
+		if !wanted {
+			<-s.poke
+			wait = time.Second
+			continue
+		}
+		if !s.ready() {
+			continue
+		}
+		began := time.Now()
+		end, err := s.begin()
+		how := ""
+		if err != nil {
+			how = err.Error()
+		} else {
+			how = s.follow(end)
+		}
+		s.mu.Lock()
+		s.pid, s.last, s.since = 0, how, time.Now()
+		wanted = s.wanted
+		s.mu.Unlock()
+		if !wanted {
+			continue
+		}
+		if time.Since(began) > time.Minute {
+			wait = time.Second
+		}
+		say("%s ended (%s). It starts again in %v", s.name, how, wait)
+		select {
+		case <-time.After(wait):
+		case <-s.poke:
+		}
+		wait = min(2*wait, time.Minute)
+	}
+}
+
+// ready waits for what the service needs. False if something else is wanted
+// in the meantime.
+func (s *service) ready() bool {
+	for _, n := range s.needs {
+		s.mu.Lock()
+		s.last = "waits for " + n
+		s.mu.Unlock()
+		switch n {
+		case "network", "time":
+			c, most := online, 60*time.Second
+			if n == "time" {
+				c, most = timeKnown, 20*time.Second
+			}
+			select {
+			case <-c:
+			case <-time.After(most): // better late than never
+			case <-s.poke:
+				return false
+			}
+		case "data":
+			for !mounted("/data") {
+				select {
+				case <-time.After(5 * time.Second):
+				case <-s.poke:
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+func (s *service) begin() (chan int, error) {
+	env := []string{"PATH=" + path, "LANG=C.UTF-8", "USER=" + s.user}
+	attr := &syscall.SysProcAttr{Setsid: true}
+	uid, gid := 0, 0
+	u, err := user.Lookup(s.user)
+	if err != nil {
+		return nil, err
+	}
+	env = append(env, "HOME="+u.HomeDir)
+	if s.user != "root" {
+		uid, _ = strconv.Atoi(u.Uid)
+		gid, _ = strconv.Atoi(u.Gid)
+		attr.Credential = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+	}
+	if _, err := os.Stat(s.folder); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(s.folder, 0o700); err != nil {
+			return nil, err
+		}
+		os.Chown(s.folder, uid, gid)
+	}
+	log, err := openLog(s.name)
+	if err != nil {
+		return nil, err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer w.Close()
+	null, err := os.Open("/dev/null")
+	if err != nil {
+		return nil, err
+	}
+	defer null.Close()
+	end, pid, err := start(s.run, &os.ProcAttr{Dir: s.folder, Env: append(env, s.set...), Files: []*os.File{null, w, w}, Sys: attr})
+	if err != nil {
+		r.Close()
+		log.Close()
+		return nil, err
+	}
+	go func() {
+		log.copy(r)
+		r.Close()
+		log.Close()
+	}()
+	s.mu.Lock()
+	s.pid, s.since, s.last = pid, time.Now(), ""
+	s.starts++
+	s.mu.Unlock()
+	return end, nil
+}
+
+// follow waits for the end, and asks for it when the service is not wanted
+// any more. Its whole group goes with it.
+func (s *service) follow(end chan int) string {
+	var kill <-chan time.Time
+	for {
+		select {
+		case code := <-end:
+			s.mu.Lock()
+			pid := s.pid
+			s.mu.Unlock()
+			syscall.Kill(-pid, syscall.SIGKILL)
+			if code > 128 {
+				return "signal: " + syscall.Signal(code-128).String()
+			}
+			return fmt.Sprint("status ", code)
+		case <-s.poke:
+			s.mu.Lock()
+			if !s.wanted && kill == nil {
+				syscall.Kill(-s.pid, syscall.SIGTERM)
+				kill = time.After(s.grace)
+			}
+			s.mu.Unlock()
+		case <-kill:
+			syscall.Kill(-s.pid, syscall.SIGKILL)
+			kill = nil
+		}
+	}
+}
+func (s *service) want(on bool) {
+	s.mu.Lock()
+	s.wanted = on
+	s.mu.Unlock()
+	select {
+	case s.poke <- struct{}{}:
+	default:
+	}
+}
+
+// quiet waits until the service has ended.
+func (s *service) quiet() {
+	for end := time.Now().Add(s.grace + 2*time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		s.mu.Lock()
+		pid := s.pid
+		s.mu.Unlock()
+		if pid == 0 {
+			return
+		}
+	}
+}
+func stopServices() {
+	services.Lock()
+	defer services.Unlock()
+	services.ending = true
+	var wait sync.WaitGroup
+	for _, s := range services.all {
+		s.want(false)
+		wait.Add(1)
+		go func() { s.quiet(); wait.Done() }()
+	}
+	wait.Wait()
+}
+
+// ---- what services say ----
+
+const logSize = 8 << 20
+
+type logFile struct {
+	name string
+	f    *os.File
+	n    int64
+}
+
+func logPlace(name string) string {
+	d := "/data/system/log"
+	if !mounted("/data") {
+		d = "/run/log"
+	}
+	return filepath.Join(d, name+".log")
+}
+func openLog(service string) (*logFile, error) {
+	l := &logFile{name: logPlace(service)}
+	if err := os.MkdirAll(filepath.Dir(l.name), 0o755); err != nil {
+		return nil, err
+	}
+	return l, l.open()
+}
+func (l *logFile) open() error {
+	f, err := os.OpenFile(l.name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	if st, err := f.Stat(); err == nil {
+		l.n = st.Size()
+	}
+	l.f = f
+	return nil
+}
+func (l *logFile) Close() { l.f.Close() }
+
+// copy writes line by line with the time before it. When the file is full it
+// becomes the old one, and the one before that goes.
+func (l *logFile) copy(r io.Reader) {
+	b := bufio.NewReaderSize(r, 64<<10)
+	for {
+		line, err := b.ReadSlice('\n')
+		if len(line) > 0 {
+			out := append([]byte(time.Now().UTC().Format("2006-01-02T15:04:05.000Z ")), line...)
+			if out[len(out)-1] != '\n' {
+				out = append(out, '\n')
+			}
+			n, _ := l.f.Write(out)
+			if l.n += int64(n); l.n > logSize {
+				l.f.Close()
+				os.Rename(l.name, l.name+".old")
+				if l.open() != nil {
+					io.Copy(io.Discard, r)
+					return
+				}
+			}
+		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return
+		}
+	}
+}
+
+// ---- sys: how a person or a program tells us what to do ----
+
+const socket = "/run/system/ask" // in a folder only root enters
+const usage = `sys                 how everything is
+sys start NAME      start a service
+sys stop NAME       stop it, until the machine starts anew
+sys restart NAME
+sys log NAME        what it said last
+sys load            look for new services
+sys off             switch the machine off
+sys reboot          start it anew
+`
+
+func listen() {
+	os.MkdirAll(filepath.Dir(socket), 0o700)
+	os.Remove(socket)
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		say("%v", err)
+		return
+	}
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			time.Sleep(time.Second)
+			continue
+		}
+		go func() {
+			defer c.Close()
+			c.SetReadDeadline(time.Now().Add(10 * time.Second))
+			line, err := bufio.NewReader(c).ReadString('\n')
+			if err != nil {
+				return
+			}
+			out, err := do(strings.Fields(line))
+			if err != nil {
+				fmt.Fprintf(c, "1%v\n", err)
+			} else {
+				fmt.Fprintf(c, "0%s", out)
+			}
+		}()
+	}
+}
+func do(w []string) (string, error) {
+	if len(w) == 0 {
+		return status(), nil
+	}
+	if len(w) == 1 {
+		switch w[0] {
+		case "status":
+			return status(), nil
+		case "load":
+			return "", errors.Join(load()...)
+		case "off", "reboot":
+			go func() { time.Sleep(100 * time.Millisecond); shutDown(0, w[0] == "reboot") }()
+			return "", nil
+		}
+	}
+	if len(w) != 2 || !slices.Contains([]string{"start", "stop", "restart"}, w[0]) {
+		return "", errors.New(usage)
+	}
+	services.Lock()
+	s, ending := services.all[w[1]], services.ending
+	services.Unlock()
+	if s == nil {
+		return "", fmt.Errorf("there is no service %q", w[1])
+	}
+	if ending {
+		return "", errors.New("the machine is being switched off")
+	}
+	if w[0] != "start" {
+		s.want(false)
+		s.quiet()
+	}
+	if w[0] != "stop" {
+		s.want(true)
+	}
+	return "", nil
+}
+func status() string {
+	services.Lock()
+	defer services.Unlock()
+	var l []string
+	for _, s := range services.all {
+		s.mu.Lock()
+		state := "off"
+		if s.pid != 0 {
+			state = fmt.Sprintf("runs since %v as process %d", time.Since(s.since).Round(time.Second), s.pid)
+		} else if s.wanted {
+			state = "starts again soon"
+		}
+		if s.last != "" {
+			state += ", " + s.last
+		}
+		if s.starts > 1 {
+			state += fmt.Sprintf(", started %d times", s.starts)
+		}
+		l = append(l, fmt.Sprintf("%-16s %s\n", s.name, state))
+		s.mu.Unlock()
+	}
+	sort.Strings(l)
+	data := "nowhere: gone after switching off"
+	if mounted("/data") {
+		data = "on the disk " + dataDisk
+	}
+	b, _ := os.ReadFile("/dev/net")
+	var own []string
+	for _, x := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(x); len(f) > 2 && f[0] == "address" {
+			own = append(own, f[1]+" "+f[2])
+		}
+	}
+	return fmt.Sprintf("services:\n%sdata: %s\naddresses: %s\n", strings.Join(l, ""), data, strings.Join(own, ", "))
+}
+
+// ask is the other side: the program sys.
+func ask(w []string) int {
+	if len(w) == 2 && w[0] == "log" {
+		b, err := os.ReadFile(logPlace(filepath.Base(w[1])))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sys:", err)
+			return 1
+		}
+		l := strings.SplitAfter(string(b), "\n")
+		fmt.Print(strings.Join(l[max(0, len(l)-60):], ""))
+		return 0
+	}
+	c, err := net.Dial("unix", socket)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sys: the system does not answer:", err)
+		return 1
+	}
+	fmt.Fprintln(c, strings.Join(w, " "))
+	b, _ := io.ReadAll(c)
+	if len(b) == 0 || b[0] != '0' {
+		fmt.Fprint(os.Stderr, "sys: ", string(b[min(1, len(b)):]))
+		return 1
+	}
+	fmt.Print(string(b[1:]))
+	return 0
+}

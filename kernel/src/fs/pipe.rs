@@ -55,7 +55,11 @@ impl Ring {
     }
     /// Copies to `b`; with `keep` the bytes stay.
     pub fn drain(&mut self, b: &mut Buf, keep: bool) -> Res {
-        let want = b.left().min(self.len);
+        self.drain_some(b, usize::MAX, keep)
+    }
+    /// No more than `most` bytes.
+    pub fn drain_some(&mut self, b: &mut Buf, most: usize, keep: bool) -> Res {
+        let want = b.left().min(self.len).min(most);
         let mut done = 0;
         while done < want {
             let at = (self.head + done) % self.buf.len();
