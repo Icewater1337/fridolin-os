@@ -735,7 +735,13 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
         let pt = PageTable::new().expect("memory");
         pt.map_kernel(DIRECT + 0x0800_0000, 0x0800_0000, 0x0200_0000, pte::Kernel::Device);
         for &(s, e) in &ram[..n] {
-            pt.map_kernel(DIRECT + s, s, (e - s).next_multiple_of(2 << 20), pte::Kernel::Data);
+            // The program image is for reading only, so that no mistake changes
+            // it for everybody who sees it.
+            let e = s + (e - s).next_multiple_of(2 << 20);
+            let (i0, i1) = (crate::mm::page_down(image).clamp(s, e), crate::mm::page_up(end).clamp(s, e));
+            for (s, e, how) in [(s, i0, pte::Kernel::Data), (i0, i1, pte::Kernel::Const), (i1, e, pte::Kernel::Data)] {
+                pt.map_kernel(DIRECT + s, s, e - s, how);
+            }
         }
         let (t, r, d) = (&raw const __text_start as usize, &raw const __rodata_start as usize, &raw const __data_start as usize);
         let e = &raw const __kernel_end as usize;

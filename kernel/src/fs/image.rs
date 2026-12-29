@@ -55,7 +55,6 @@ pub fn load(root: &Arc<Ram>, img: &'static [u8]) -> Result<(), alloc::string::St
             }
             _ => {
                 let pa = virt_to_phys(img.as_ptr() as usize + off);
-                crate::mm::frame::lend(pa, size.div_ceil(crate::mm::PAGE as u64) as usize);
                 d.ram().unwrap().add_image_file(name, mode, (uid, gid), mtime, pa, size);
                 continue;
             }

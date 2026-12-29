@@ -54,7 +54,12 @@ pub fn mmap(a: [usize; 6]) -> Res {
         if shared && prot & W != 0 && f.can_write().is_err() {
             return Err(EACCES);
         }
-        f.ops.map(&f)?.map(|spot| Back { spot, off: off as u64, ro: f.can_write().is_err() })
+        let spot = f.ops.map(&f)?;
+        let ro = f.can_write().is_err();
+        if let Some(s) = spot.as_ref().filter(|_| shared && !ro) {
+            s.inode.written_soon()?;
+        }
+        spot.map(|spot| Back { spot, off: off as u64, ro })
     };
     let s = sched::current().space().ok_or(EINVAL)?;
     let at = s.map(MapRequest {

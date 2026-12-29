@@ -257,14 +257,6 @@ pub fn add(s: usize, e: usize) {
         s += PAGE << o;
     }
 }
-/// These pages of the program image belong to a file, and come to the allocator
-/// when it is gone.
-pub fn lend(pa: PhysAddr, pages: usize) {
-    for i in &mut A.get().info[pa / PAGE..pa / PAGE + pages] {
-        i.refs = 1;
-    }
-    USED.get()[0] += pages;
-}
 pub fn free_pages() -> usize {
     A.get().free + A.get().nhot
 }

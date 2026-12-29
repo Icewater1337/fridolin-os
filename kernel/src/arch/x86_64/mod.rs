@@ -709,7 +709,13 @@ extern "C" fn x86_start(info: usize) -> ! {
         frame::init(low.get(), top);
         // Final tables: the kernel's code is read-only, its data not executable.
         let pt = PageTable::new().expect("memory");
-        pt.map_kernel(DIRECT, 0, top.max(FOUR).next_multiple_of(2 << 20), pte::Kernel::Data);
+        // The program image is for reading only, so that no mistake changes it
+        // for everybody who sees it.
+        let (i0, i1) = (crate::mm::page_down(image.0), crate::mm::page_up(image.0 + image.1));
+        let end = top.max(FOUR).max(i1).next_multiple_of(2 << 20);
+        for (s, e, how) in [(0, i0, pte::Kernel::Data), (i0, i1, pte::Kernel::Const), (i1, end, pte::Kernel::Data)] {
+            pt.map_kernel(DIRECT + s, s, e - s, how);
+        }
         let (t, r, d) = (&raw const __text_start as usize, &raw const __rodata_start as usize, &raw const __data_start as usize);
         let e = &raw const __kernel_end as usize;
         pt.map_kernel(t, t - KERNEL_BASE, r - t, pte::Kernel::Code);

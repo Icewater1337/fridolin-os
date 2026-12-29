@@ -130,6 +130,10 @@ pub trait Inode: Send + Sync {
     fn bring(&self, _idx: u64, _write: bool) -> Res<()> {
         Err(EIO)
     }
+    /// Before a program may write to its pages directly.
+    fn written_soon(&self) -> Res<()> {
+        Ok(())
+    }
     /// Does this file have to be told about writes to its shared pages?
     fn watched(&self) -> bool {
         false
