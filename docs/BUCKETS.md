@@ -91,6 +91,7 @@ We do not make a cell look like a bucket: it would be a weaker wall under the sa
 | Gap | Matters when |
 | --- | --- |
 | Tried on real AMD processors only inside GitHub's own virtual machines | The PC is the first without a layer below: M4 starts with these checks |
+| Where the system is itself a virtual machine, the wall between buckets is only as good as the layers below. On GitHub's older AMD computers (EPYC 7763 and 9V74, not on the newer 9V45) a hostile kernel can make another bucket crash: they give the fault with which a machine ended to the next one on that processor. It learns nothing by that | Somebody runs this system with hostile buckets on such a rented computer |
 | The processor's own leaks. Buckets of different cells flush its predictions when they follow each other, but two that run on the two halves of one core at once can measure each other | Before unknown code runs beside secrets on the PC: M4 |
 | All buckets share the memory of the system's programs, read only. By timing, one can tell what another one recently used | Only against somebody who measures patiently |
 | No Docker and no compilers inside. What root installs is gone after a restart | A project that needs them. FrIDE's stacks need Docker and do not run in a bucket |
