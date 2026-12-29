@@ -2,7 +2,7 @@
 use super::file::*;
 use super::*;
 use crate::wait::{self, WaitQueue, Waiter};
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::sync::Weak;
 
 const EDGE: u32 = 1 << 31;
@@ -25,7 +25,13 @@ pub struct Epoll {
     l: Mutex<Lists>,
     ready: Mutex<VecDeque<Arc<Item>>>,
     q: WaitQueue,
+    called: Var<bool>, // on the list below
 }
+/// Those whose waiters are to be woken. One epoll may wait for another, in long
+/// chains and by many ways: each is woken from here, not from within the call
+/// that wakes the one before.
+static CALLED: Mutex<VecDeque<Arc<Epoll>>> = Mutex::new(VecDeque::new());
+static CALLING: Var<bool> = Var::new(false);
 struct Front(Arc<Epoll>);
 impl Item {
     /// The file says something may have changed.
@@ -34,7 +40,7 @@ impl Item {
             // Already listed: waiters still need to hear of a new edge.
             if self.listed.get() {
                 if let Some(e) = self.epoll.upgrade() {
-                    e.q.wake();
+                    e.call();
                 }
             }
             return;
@@ -42,7 +48,7 @@ impl Item {
         if let Some(e) = self.epoll.upgrade() {
             self.listed.set(true);
             e.ready.lock().push_back(self.clone());
-            e.q.wake();
+            e.call();
         }
     }
     fn now(&self) -> u32 {
@@ -61,6 +67,40 @@ impl Item {
     }
 }
 impl Epoll {
+    fn call(self: Arc<Self>) {
+        if self.called.replace(true) {
+            return;
+        }
+        CALLED.lock().push_back(self);
+        if CALLING.replace(true) {
+            return;
+        }
+        loop {
+            let Some(e) = CALLED.lock().pop_front() else { break };
+            e.called.set(false);
+            e.q.wake();
+        }
+        CALLING.set(false);
+    }
+    /// Is there something to report? Goes through epolls that wait for epolls,
+    /// each of them once.
+    fn any(self: &Arc<Self>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut next = Vec::from([self.clone()]);
+        while let Some(e) = next.pop() {
+            let l: Vec<Arc<Item>> = e.ready.lock().iter().cloned().collect();
+            for i in l {
+                let Some(f) = i.file.upgrade() else { continue };
+                match get(&f) {
+                    Ok(x) if i.events.get() & (POLLIN | POLLRDNORM) != 0 && seen.insert(Arc::as_ptr(x)) => next.push(x.clone()),
+                    Ok(_) => {}
+                    Err(_) if i.now() != 0 => return true,
+                    Err(_) => {}
+                }
+            }
+        }
+        false
+    }
     /// Called when a watched file is closed for good.
     pub fn forget(&self, f: &File) {
         let gone: Vec<Arc<Item>> = {
@@ -103,18 +143,29 @@ impl Epoll {
     }
 }
 pub fn create(flags: u32) -> Arc<File> {
-    let e = Arc::new(Epoll { l: Default::default(), ready: Mutex::new(VecDeque::new()), q: WaitQueue::new() });
+    let e = Arc::new(Epoll { l: Default::default(), ready: Mutex::new(VecDeque::new()), q: WaitQueue::new(), called: Var::new(false) });
     anon_file(Arc::new(Front(e)), "eventpoll", flags | O_RDWR)
 }
 fn get(f: &File) -> Res<&Arc<Epoll>> {
     f.ops.any().downcast_ref::<Front>().map(|f| &f.0).ok_or(EINVAL)
 }
-fn contains(e: &Arc<Epoll>, target: &Arc<Epoll>, depth: usize) -> bool {
-    if Arc::ptr_eq(e, target) || depth > 5 {
-        return true;
+/// Does `e` wait for `target`, directly or through others?
+fn contains(e: &Arc<Epoll>, target: &Arc<Epoll>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut next = Vec::from([e.clone()]);
+    while let Some(e) = next.pop() {
+        if Arc::ptr_eq(&e, target) {
+            return true;
+        }
+        for f in e.l.lock().items.values().filter_map(|i| i.file.upgrade()) {
+            if let Ok(x) = get(&f) {
+                if seen.insert(Arc::as_ptr(x)) {
+                    next.push(x.clone());
+                }
+            }
+        }
     }
-    let items: Vec<Arc<Item>> = e.l.lock().items.values().cloned().collect();
-    items.iter().any(|i| i.file.upgrade().is_some_and(|f| get(&f).is_ok_and(|x| contains(x, target, depth + 1))))
+    false
 }
 pub fn control(ep: &Arc<File>, op: i32, fd: i32, f: &Arc<File>, event: Option<(u32, u64)>) -> Res {
     let e = get(ep)?;
@@ -132,7 +183,7 @@ pub fn control(ep: &Arc<File>, op: i32, fd: i32, f: &Arc<File>, event: Option<(u
                 return Err(EEXIST);
             }
             if let Ok(inner) = get(f) {
-                if contains(inner, e, 0) {
+                if contains(inner, e) {
                     return Err(ELOOP);
                 }
             }
@@ -195,8 +246,7 @@ pub fn wait(ep: &File, max: usize, deadline: Option<u64>) -> Res<Vec<(u32, u64)>
 }
 impl Ops for Front {
     fn poll(&self, _: &File) -> u32 {
-        let l: Vec<Arc<Item>> = self.0.ready.lock().iter().cloned().collect();
-        if l.iter().any(|i| i.now() != 0) {
+        if self.0.any() {
             POLLIN | POLLRDNORM
         } else {
             0

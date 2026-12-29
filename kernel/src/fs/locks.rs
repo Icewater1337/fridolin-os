@@ -16,17 +16,24 @@ pub struct Lock {
     pub end: u64, // inclusive
     pub pid: i32,
 }
+/// A file, and for those who can only read it the cell they are in: their locks
+/// are among themselves, or they could stop those who write it.
+type Key = (usize, u16);
 type Held = (Arc<dyn Inode>, Vec<Lock>);
-static LOCKS: Mutex<BTreeMap<usize, Held>> = Mutex::new(BTreeMap::new());
+static LOCKS: Mutex<BTreeMap<Key, Held>> = Mutex::new(BTreeMap::new());
 static CHANGED: WaitQueue = WaitQueue::new();
 
-fn key(f: &File) -> usize {
-    Arc::as_ptr(&f.spot.inode) as *const u8 as usize
+fn key(f: &File) -> Key {
+    let m = &f.spot.mnt;
+    (Arc::as_ptr(&f.spot.inode) as *const u8 as usize, if m.ro.get() { m.cell } else { 0 })
 }
 fn hits(a: &Lock, b: &Lock) -> bool {
     let kind = matches!(a.owner, Owner::Flock(_)) == matches!(b.owner, Owner::Flock(_));
     kind && a.owner != b.owner && (a.write || b.write) && a.start <= b.end && b.start <= a.end
 }
+/// So many pieces of one file may be locked: every lock is compared with all.
+const MOST: usize = 8192;
+
 /// The first lock in the way of `l`.
 pub fn conflict(f: &File, l: &Lock) -> Option<Lock> {
     LOCKS.lock().get(&key(f))?.1.iter().find(|h| hits(h, l)).cloned()
@@ -68,19 +75,24 @@ pub fn lock(f: &File, l: Lock, block: bool) -> Res {
         }
         let mut all = LOCKS.lock();
         let h = all.entry(key(f)).or_insert_with(|| (f.spot.inode.clone(), Vec::new()));
+        if h.1.len() >= MOST {
+            return Some(Err(ENOLCK));
+        }
         clear(&mut h.1, l.owner, l.start, l.end);
         h.1.push(l.clone());
-        Some(())
+        if let Owner::Process(_) = l.owner {
+            crate::sched::current().proc.locks.set(true);
+        }
+        Some(Ok(0))
     };
-    if attempt().is_some() {
+    if let Some(r) = attempt() {
         CHANGED.wake(); // a write lock may have become a read lock
-        return Ok(0);
+        return r;
     }
     if !block {
         return Err(EAGAIN);
     }
-    wait::on(&CHANGED, attempt)?;
-    Ok(0)
+    wait::on(&CHANGED, attempt)?
 }
 /// An open file is gone, and with it its locks.
 pub fn drop_file(f: &File) {

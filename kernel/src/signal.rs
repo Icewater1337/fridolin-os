@@ -1,4 +1,5 @@
 //! Signals: sending, blocking, delivery, and the timers that send them.
+use crate::cell;
 use crate::arch::{self, TrapFrame};
 use crate::errno::*;
 use crate::mm::user;
@@ -89,6 +90,7 @@ pub struct Info {
     pub code: i32,
     pub pid: i32,
     pub uid: u32,
+    pub cell: u16, // that pid and uid belong to
     pub value: u64,
     pub addr: usize,
     pub times: (u64, u64),
@@ -97,7 +99,7 @@ pub struct Info {
 impl Info {
     /// Sent by kill (code 0) or tgkill (code -6).
     pub fn kill(signo: i32, pid: i32, code: i32) -> Info {
-        Info { signo, code, pid, uid: proc::cred().uid, ..Default::default() }
+        Info { signo, code, pid, uid: proc::cred().uid, cell: cell::here(), ..Default::default() }
     }
     pub fn kernel(signo: i32) -> Info {
         Info { signo, code: 0x80, ..Default::default() }
@@ -117,8 +119,9 @@ impl Info {
             put(20, &over.to_le_bytes());
             put(24, &self.value.to_le_bytes());
         } else {
-            put(16, &self.pid.to_le_bytes());
-            put(20, &self.uid.to_le_bytes());
+            let known = self.pid == 0 || cell::here() == 0 || self.cell == cell::here();
+            put(16, &if known { self.pid } else { 0 }.to_le_bytes());
+            put(20, &if self.pid == 0 { self.uid } else { cell::uid(self.uid) }.to_le_bytes());
             put(24, &self.value.to_le_bytes());
             put(32, &self.times.0.to_le_bytes());
             put(40, &self.times.1.to_le_bytes());
@@ -316,7 +319,7 @@ pub fn to_thread(t: &Arc<Thread>, i: Info) {
 }
 pub fn to_group(pgid: i32, i: Info) -> usize {
     let mut n = 0;
-    for p in proc::all() {
+    for p in proc::every() {
         if p.pgid.get() == pgid && p.status.get().is_none() {
             proc::signal_member(&p, i);
             n += 1;
@@ -526,7 +529,7 @@ impl Alarm for Timer {
         }
         self.state.lock().overruns = over;
         if self.tid != 0 {
-            if let Some(t) = proc::thread(self.tid) {
+            if let Some(t) = proc::any_thread(self.tid) {
                 to_thread(&t, i);
             }
         } else {

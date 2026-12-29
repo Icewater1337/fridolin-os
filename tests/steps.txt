@@ -27,6 +27,15 @@ net-speed      150   far mem=1G python3 /tests/net.py speed
 net-world      170   host: tests/world.sh @ARCH@
 rights          60   python3 /tests/rights.py
 odd             60   python3 /tests/odd.py
+cells          120   python3 /tests/cells.py
+deep           120   python3 /tests/deep.py
+deep-disk      150   disk /tests/on-disk.sh python3 /tests/deep.py
+full           150   cutdisk /tests/on-disk.sh python3 /tests/full.py
+long           200   mem=3G python3 /tests/long.py
+greedy         240   mem=3G python3 /tests/greedy.py plain shared hidden pipes sockets tcp
+greedy-many    240   mem=3G python3 /tests/greedy.py small_files links tables pieces words
+greedy-more    240   mem=3G python3 /tests/greedy.py threads watches locks reading
+greedy-busy    240   mem=3G python3 /tests/greedy.py busy
 system         220   host: tests/system.sh @ARCH@
 typing          90   python3 /tests/keyboard.py
 console        240   host: python3 tests/console.py @ARCH@

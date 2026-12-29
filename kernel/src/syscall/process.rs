@@ -1,12 +1,13 @@
 //! Calls about processes, users and the system.
 use super::*;
+use crate::cell;
 use crate::fs;
 use crate::proc::{self, cap, Clone, Process, Who, ALL_CAPS};
 use crate::signal;
 use crate::smp;
 use alloc::vec::Vec;
 
-fn strings(at: usize) -> Res<Vec<Vec<u8>>> {
+pub fn strings(at: usize) -> Res<Vec<Vec<u8>>> {
     let mut v = Vec::new();
     if at == 0 {
         return Ok(v);
@@ -39,7 +40,7 @@ pub fn execve(f: &mut TrapFrame, dir: i32, path: usize, argv: usize, envp: usize
         fs::follow(&place, start, &name, flags & 0x100 == 0)?.get()?
     };
     let shown = if name.is_empty() { format!("/dev/fd/{}", dir).into_bytes() } else { name };
-    crate::exec::exec(f, d, shown, strings(argv)?, strings(envp)?).map(|_| ())
+    crate::exec::exec(f, d, shown, strings(argv)?, strings(envp)?, None).map(|_| ())
 }
 pub fn clone(f: &TrapFrame, n: Nr, a: [usize; 6]) -> Res {
     let c = match n {
@@ -117,6 +118,9 @@ pub fn waitid(kind: i32, id: i32, info: usize, options: u32, ru: usize) -> Res {
         3 => {
             let f = file(id as usize)?;
             let p = fs::events::pidfd_process(&f)?;
+            if !cell::sees(&p) {
+                return Err(ECHILD);
+            }
             if f.nonblock() && p.status.get().is_none() {
                 return Err(EAGAIN);
             }
@@ -275,7 +279,7 @@ pub fn priority(kind: usize, id: i32, new: Option<i32>) -> Res {
         0 => by_tid(id).into_iter().collect(),
         1 => proc::all().into_iter().filter(|p| p.pgid.get() == if id == 0 { me.pgid.get() } else { id }).collect(),
         2 => {
-            let uid = if id == 0 { proc::cred().uid } else { id as u32 };
+            let uid = if id == 0 { proc::cred().uid } else { cell::real_uid(id as u32).map_err(|_| ESRCH)? };
             proc::all().into_iter().filter(|p| p.leader().is_some_and(|l| l.cred.lock().uid == uid)).collect()
         }
         _ => return Err(EINVAL),
@@ -332,8 +336,17 @@ pub fn setsid() -> Res {
 pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
     let old = proc::cred();
     let mut c = (*old).clone();
-    let v = [a[0] as u32, a[1] as u32, a[2] as u32];
     let user = matches!(n, Nr::setuid | Nr::setreuid | Nr::setresuid | Nr::setfsuid);
+    let real = if user { cell::real_uid } else { cell::real_gid };
+    let count = match n {
+        Nr::setresuid | Nr::setresgid => 3,
+        Nr::setreuid | Nr::setregid => 2,
+        _ => 1,
+    };
+    let mut v = [u32::MAX; 3];
+    for i in 0..count {
+        v[i] = real(a[i] as u32)?;
+    }
     let root = c.has(if user { cap::SETUID } else { cap::SETGID });
     let mut ids = if user { [c.uid, c.euid, c.suid, c.fsuid] } else { [c.gid, c.egid, c.sgid, c.fsgid] };
     let had = ids;
@@ -388,11 +401,15 @@ pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
         t.proc.dumpable.set(0);
     }
     *t.cred.lock() = Arc::new(c);
-    Ok(if matches!(n, Nr::setfsuid | Nr::setfsgid) { had[3] as usize } else { 0 })
+    Ok(match n {
+        Nr::setfsuid => cell::uid(had[3]) as usize,
+        Nr::setfsgid => cell::gid(had[3]) as usize,
+        _ => 0,
+    })
 }
 pub fn get_ids(n: Nr, a: [usize; 6]) -> Res {
     let c = proc::cred();
-    let v = if n == Nr::getresuid { [c.uid, c.euid, c.suid] } else { [c.gid, c.egid, c.sgid] };
+    let v = if n == Nr::getresuid { [c.uid, c.euid, c.suid].map(cell::uid) } else { [c.gid, c.egid, c.sgid].map(cell::gid) };
     for i in 0..3 {
         user::put(a[i], v[i])?;
     }
@@ -660,7 +677,8 @@ pub fn uname(out: usize) -> Res {
     Ok(0)
 }
 pub fn sysinfo(out: usize) -> Res {
-    let (total, free) = (crate::mm::frame::total_pages() as u64 * 4096, crate::mm::frame::free_pages() as u64 * 4096);
+    let (total, free) = crate::mm::frame::seen();
+    let (total, free) = (total as u64 * 4096, free as u64 * 4096);
     let mut v = [0u64; 14];
     v[0] = time::now() / 1_000_000_000;
     v[4] = total;

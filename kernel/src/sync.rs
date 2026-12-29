@@ -77,6 +77,11 @@ impl<T> Global<T> {
 pub struct Var<T: Copy>(Cell<T>);
 unsafe impl<T: Copy> Sync for Var<T> {}
 unsafe impl<T: Copy> Send for Var<T> {}
+impl<T: Copy + Default> Default for Var<T> {
+    fn default() -> Self {
+        Var::new(T::default())
+    }
+}
 impl<T: Copy> Var<T> {
     pub const fn new(v: T) -> Self {
         Var(Cell::new(v))

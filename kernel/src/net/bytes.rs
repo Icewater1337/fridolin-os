@@ -1,24 +1,26 @@
 //! A window of a stream of bytes, kept in pages: filled at any place, taken
 //! away from the front. Pages exist only where something was written.
+use crate::cell::MOST;
 use crate::errno::*;
 use crate::mm::frame::Frame;
 use crate::mm::user::Buf;
 use crate::mm::PAGE;
-use crate::sync::Var;
+use crate::sync::Global;
 use alloc::collections::VecDeque;
 
-/// Memory in all of them together.
-static KEPT: Var<usize> = Var::new(0);
-pub fn kept() -> usize {
-    KEPT.get()
+/// Memory in all of them together, by cell.
+static KEPT: Global<[usize; MOST]> = Global::new([0; MOST]);
+pub fn kept(cell: u16) -> usize {
+    KEPT.get()[cell as usize]
 }
 pub struct Bytes {
     pages: VecDeque<Option<Frame>>,
     skip: usize, // of the first page
+    cell: u16,
 }
 impl Bytes {
-    pub const fn new() -> Bytes {
-        Bytes { pages: VecDeque::new(), skip: 0 }
+    pub const fn new(cell: u16) -> Bytes {
+        Bytes { pages: VecDeque::new(), skip: 0, cell }
     }
     /// The page for place `at`, and where in it that is.
     fn page(&mut self, at: usize) -> Option<(&Frame, usize)> {
@@ -29,7 +31,7 @@ impl Bytes {
         let p = &mut self.pages[at / PAGE];
         if p.is_none() {
             *p = Some(Frame::new()?);
-            KEPT.set(KEPT.get() + PAGE);
+            KEPT.get()[self.cell as usize] += PAGE;
         }
         p.as_ref().map(|f| (f, at % PAGE))
     }
@@ -101,7 +103,7 @@ impl Bytes {
         self.skip += n;
         while self.skip >= PAGE {
             if self.pages.pop_front().flatten().is_some() {
-                KEPT.set(KEPT.get() - PAGE);
+                KEPT.get()[self.cell as usize] -= PAGE;
             }
             self.skip -= PAGE;
         }
@@ -110,11 +112,11 @@ impl Bytes {
         }
     }
     pub fn clear(&mut self) {
-        *self = Bytes::new();
+        *self = Bytes::new(self.cell);
     }
 }
 impl Drop for Bytes {
     fn drop(&mut self) {
-        KEPT.set(KEPT.get() - PAGE * self.pages.iter().flatten().count());
+        KEPT.get()[self.cell as usize] -= PAGE * self.pages.iter().flatten().count();
     }
 }

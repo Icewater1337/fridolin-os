@@ -6,37 +6,46 @@ pub mod virtio;
 
 use crate::errno::*;
 use crate::fs::file::*;
-use crate::fs::{self, Dentry, New, Spot};
+use crate::fs::{self, Dentry, Inode, New, Spot};
 use crate::mm::user::Buf;
 use crate::random;
 use crate::tty;
 use alloc::sync::Arc;
 
-pub fn populate() {
-    for (name, major, minor) in [
-        ("null", 1u64, 3u64),
-        ("zero", 1, 5),
-        ("full", 1, 7),
-        ("random", 1, 8),
-        ("urandom", 1, 9),
-        ("kmsg", 1, 11),
-        ("tty", 5, 0),
-        ("console", 5, 1),
-        ("ptmx", 5, 2),
-        ("store", 10, 200),
-        ("net", 10, 201),
-    ] {
-        fs::make_node(&format!("/dev/{}", name), New::Node(fs::S_IFCHR, major << 8 | minor), 0o666);
+/// The small devices, those that are nobody's first: a cell gets only them.
+const SMALL: [(&str, u64, u64); 11] = [
+    ("null", 1, 3),
+    ("zero", 1, 5),
+    ("full", 1, 7),
+    ("random", 1, 8),
+    ("urandom", 1, 9),
+    ("tty", 5, 0),
+    ("ptmx", 5, 2),
+    ("kmsg", 1, 11),
+    ("console", 5, 1),
+    ("store", 10, 200),
+    ("net", 10, 201),
+];
+const NOBODYS: usize = 7;
+/// Makes the names in a /dev.
+pub fn fill(dir: &Arc<dyn Inode>, all: bool) -> Res<()> {
+    let node = |name: &str, what: New, mode: u32| dir.create(name.as_bytes(), what, mode, 0, 0).map(drop);
+    for (name, major, minor) in &SMALL[..if all { SMALL.len() } else { NOBODYS }] {
+        node(name, New::Node(fs::S_IFCHR, major << 8 | minor), 0o666)?;
     }
-    for (i, (name, _)) in disk::all().iter().enumerate() {
-        fs::make_node(&format!("/dev/{}", name), New::Node(fs::S_IFBLK, disk::MAJOR << 8 | 16 * i as u64), 0o600);
-    }
-    fs::make_node("/dev/shm", New::Dir, 0o1777);
-    fs::make_node("/dev/pts", New::Dir, 0o755);
-    fs::mount(&fs::at("/dev/pts").unwrap(), Dentry::new(Arc::new(tty::PtsFolder), None, alloc::vec::Vec::new()));
+    node("shm", New::Dir, 0o1777)?;
+    node("pts", New::Dir, 0o755)?;
     for (name, to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
-        fs::make_node(&format!("/dev/{}", name), New::Link(to.as_bytes()), 0o777);
+        node(name, New::Link(to.as_bytes()), 0o777)?;
     }
+    for (i, (name, _)) in disk::all().iter().enumerate().filter(|_| all) {
+        node(name, New::Node(fs::S_IFBLK, disk::MAJOR << 8 | 16 * i as u64), 0o600)?;
+    }
+    Ok(())
+}
+pub fn populate(dev: &Spot) {
+    fill(&dev.inode, true).expect("/dev");
+    fs::mount(&dev.child(b"pts").expect("/dev/pts"), Dentry::new(Arc::new(tty::PtsFolder), None, alloc::vec::Vec::new()));
 }
 /// Finds the machine's devices. Before the other processors start: they get to
 /// know the devices' memory by then.
@@ -51,6 +60,9 @@ pub fn start() {
     }
 }
 pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
+    if crate::cell::here() != 0 && !SMALL[..NOBODYS].iter().any(|(_, major, minor)| rdev == major << 8 | minor) {
+        return Err(EACCES);
+    }
     Ok(match (rdev >> 8, rdev & 0xff) {
         (1, n @ (3 | 5 | 7 | 8 | 9 | 11)) => Arc::new(Mem(n as u8)),
         (disk::MAJOR, n) => Arc::new(disk::Raw(disk::get(n as usize / 16).ok_or(ENXIO)?)),

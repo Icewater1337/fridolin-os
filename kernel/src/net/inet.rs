@@ -104,8 +104,19 @@ impl Addr {
         self.port == o.port && (self.ip == o.ip || self.takes(o, only6) || o.takes(self, o_only6))
     }
 }
+const PORTS: usize = 60999 - 32767;
 static NEXT_PORT: Global<u16> = Global::new(0);
-fn free_port(used: impl Fn(u16) -> bool) -> Res<u16> {
+/// A port that nobody has, in no cell. `of`: the cells of those that are taken.
+fn free_port(used: impl Fn(u16) -> bool, of: impl Iterator<Item = u16>) -> Res<u16> {
+    let here = cell::here();
+    if here != 0 {
+        // A cell gets no more than it leaves for others.
+        let (mut all, mut mine) = (0, 0);
+        of.for_each(|c| (all, mine) = (all + 1, mine + (c == here) as usize));
+        if mine >= PORTS.saturating_sub(all).max(16) {
+            return Err(EADDRNOTAVAIL);
+        }
+    }
     let n = NEXT_PORT.get();
     if *n == 0 {
         *n = 32768 + (crate::random::number() % 20000) as u16;
@@ -138,6 +149,21 @@ pub struct Tcp {
     changed: WaitQueue,
     options: Arc<Options>,
     me: Weak<Tcp>,
+    cell: u16,
+    chosen: Var<bool>, // the program named the port itself
+    listener: Var<i32>, // the process that listens
+}
+/// A socket that came across the wall of a cell is good for what it is connected
+/// to, and for nothing new.
+fn own(cell: u16) -> Res<()> {
+    if cell == cell::here() { Ok(()) } else { Err(EPERM) }
+}
+/// Where a call to another machine leaves from, if it may.
+fn way_out(to: &Ip, from: Option<Ip>, card: Option<&str>) -> Res<wire::Route> {
+    if cell::mine().is_some_and(|c| !c.net) {
+        return Err(ENETUNREACH);
+    }
+    wire::route(to, from, card)
 }
 static TCP: Mutex<Vec<Weak<Tcp>>> = Mutex::new(Vec::new());
 
@@ -157,6 +183,9 @@ impl Tcp {
             changed: WaitQueue::new(),
             options,
             me: w.clone(),
+            cell: cell::here(),
+            chosen: Var::new(false),
+            listener: Var::new(0),
         })
     }
     fn only6(&self) -> bool {
@@ -198,12 +227,18 @@ impl Tcp {
     fn call(&self, to: Addr) -> Res<()> {
         let from = self.here.get();
         let card = self.options.get(1, 25).map(name_of);
-        let r = wire::route(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
-        if !self.bound.get() {
+        let r = way_out(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        // A port that was chosen in a cell is one of the cell's own. Outside
+        // somebody else may have it, so the call leaves by another.
+        let port = self.chosen.get().then(|| self.here.get().port);
+        if !self.bound.get() || self.cell != 0 && port.is_some() {
             self.take_port(Addr { ip: r.src, port: 0 })?;
         }
-        self.here.set(Addr { ip: r.src, port: self.here.get().port });
-        let t = Tcb::open(self.here.get(), to, self.options.clone())?;
+        let mut a = Addr { ip: r.src, port: self.here.get().port };
+        let t = Tcb::open(a, to, self.options.clone());
+        a.port = port.unwrap_or(a.port);
+        self.here.set(a);
+        let t = t?;
         self.there.set(Some(to));
         *self.role.lock() = Role::Wire(t);
         self.changed.wake();
@@ -228,25 +263,28 @@ impl Tcp {
         let mut l = TCP.lock();
         let live: Vec<Arc<Tcp>> = l.iter().filter_map(|w| w.upgrade()).collect();
         if a.port == 0 {
-            a.port = free_port(|p| live.iter().any(|t| t.here.get().port == p) || tcp::uses(p))?;
+            a.port = free_port(|p| live.iter().any(|t| t.here.get().port == p) || tcp::uses(p), live.iter().map(|t| t.cell))?;
         } else {
+            self.chosen.set(true);
             let reuse = self.options.flag(1, 2) || self.options.flag(1, 15);
             let clash = live.iter().any(|t| {
-                t.here.get().clashes(&a, t.only6(), self.only6()) && (t.listening() || !(reuse && (t.options.flag(1, 2) || t.options.flag(1, 15))) && t.bound.get())
+                t.cell == self.cell && t.here.get().clashes(&a, t.only6(), self.only6()) && (t.listening() || !(reuse && (t.options.flag(1, 2) || t.options.flag(1, 15))) && t.bound.get())
             });
             if clash {
                 return Err(EADDRINUSE);
             }
         }
         self.here.set(a);
-        self.bound.set(true);
-        l.push(self.me.clone());
+        if !self.bound.replace(true) {
+            l.push(self.me.clone());
+        }
         Ok(())
     }
-    /// Connects to a listener on this machine.
+    /// Connects to a listener on this machine: one in the same cell, or one of
+    /// the program that keeps the cell. That is how it offers something to it.
     fn reach(&self, f: &File, to: Addr) -> Res {
-        let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
-        let Some(t) = live.into_iter().find(|t| t.listening() && t.here.get().takes(&to, t.only6())) else {
+        let kept = |t: &Tcp| t.cell == 0 && cell::mine().is_some_and(|c| c.is_kept_by(t.listener.get()));
+        let Some(t) = listener(&to, self.cell).or_else(|| listener(&to, 0).filter(|t| kept(t))) else {
             return Err(ECONNREFUSED);
         };
         if !self.bound.get() {
@@ -255,7 +293,7 @@ impl Tcp {
         if self.here.get().any() {
             self.here.set(Addr { ip: to.ip, port: self.here.get().port });
         }
-        let (a, b) = stream::pair(true, me(), (0, 0, 0));
+        let (a, b) = stream::pair(true, me(), Peer::default());
         let other = Tcp::with(t.family, Role::Here(b), to, Some(self.here.get()), Arc::new(t.options.copy()));
         wait::retry(f.nonblock(), |a| a(&t.changed), || match &mut *t.role.lock() {
             Role::Listening { backlog, waiting } => {
@@ -280,6 +318,7 @@ impl Socket for Tcp {
     }
     fn bind(&self, _f: &File, addr: &[u8]) -> Res {
         let a = Addr::parse(addr, self.family)?;
+        own(self.cell)?;
         if self.bound.get() {
             return Err(EINVAL);
         }
@@ -290,6 +329,8 @@ impl Socket for Tcp {
         Ok(0)
     }
     fn listen(&self, backlog: usize) -> Res {
+        own(self.cell)?;
+        self.listener.set(me().pid);
         if !self.bound.get() {
             self.take_port(Addr::unset(self.family))?;
         }
@@ -314,6 +355,7 @@ impl Socket for Tcp {
         if let Some(t) = self.wire() {
             return if t.known() { Err(EISCONN) } else { self.await_call(f, &t) };
         }
+        own(self.cell)?;
         match &*self.role.lock() {
             Role::Fresh => {}
             Role::Here(_) => return Err(EISCONN),
@@ -367,7 +409,7 @@ impl Socket for Tcp {
         let Some(c) = self.conn() else {
             return Err(if m.flags & MSG_NOSIGNAL == 0 { crate::fs::pipe::broken_pipe() } else { EPIPE });
         };
-        m.files.clear();
+        m.files = Default::default();
         c.send(f, buf, &mut m, self.options.timeout(21))
     }
     fn recv(&self, f: &File, buf: &mut Buf, flags: u32) -> Res<Received> {
@@ -470,10 +512,11 @@ impl Ops for Tcp {
     }
 }
 
-/// The socket that takes calls to this address.
-pub fn listener(to: &Addr) -> Option<Arc<Tcp>> {
+/// The socket that takes calls to this address in a cell. Those from other
+/// machines are for the sockets outside of cells only.
+pub fn listener(to: &Addr, cell: u16) -> Option<Arc<Tcp>> {
     let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
-    live.into_iter().find(|t| t.listening() && t.here.get().takes(to, t.only6()))
+    live.into_iter().find(|t| t.cell == cell && t.listening() && t.here.get().takes(to, t.only6()))
 }
 /// The name of a card, as an option holds it.
 fn name_of(v: Vec<u8>) -> String {
@@ -497,6 +540,11 @@ pub struct Udp {
     q: WaitQueue,
     options: Options,
     me: Weak<Udp>,
+    cell: u16,
+    /// Of one in a cell: the port it has outside, and whom it wrote to. Only they
+    /// can answer.
+    outside: Var<u16>,
+    asked: Mutex<VecDeque<Addr>>,
 }
 static UDP: Mutex<Vec<Weak<Udp>>> = Mutex::new(Vec::new());
 impl Udp {
@@ -511,18 +559,25 @@ impl Udp {
             q: WaitQueue::new(),
             options: Options::new(),
             me: w.clone(),
+            cell: cell::here(),
+            outside: Var::new(0),
+            asked: Mutex::new(VecDeque::new()),
         })
     }
     fn only6(&self) -> bool {
         self.options.flag(41, 26)
+    }
+    fn any_port(live: &[Arc<Udp>]) -> Res<u16> {
+        free_port(|p| live.iter().any(|t| t.here.get().port == p || t.outside.get() == p), live.iter().map(|t| t.cell))
     }
     fn take_port(&self, mut a: Addr) -> Res<()> {
         a.allowed()?;
         let mut l = UDP.lock();
         let live: Vec<Arc<Udp>> = l.iter().filter_map(|w| w.upgrade()).collect();
         if a.port == 0 {
-            a.port = free_port(|p| live.iter().any(|t| t.here.get().port == p))?;
-        } else if live.iter().any(|t| t.here.get().clashes(&a, t.only6(), self.only6()) && !(self.options.flag(1, 2) && t.options.flag(1, 2))) {
+            a.port = Self::any_port(&live)?;
+            self.outside.set(a.port);
+        } else if live.iter().any(|t| t.cell == self.cell && t.here.get().clashes(&a, t.only6(), self.only6()) && !(self.options.flag(1, 2) && t.options.flag(1, 2))) {
             return Err(EADDRINUSE);
         }
         self.here.set(a);
@@ -530,11 +585,17 @@ impl Udp {
         l.push(self.me.clone());
         Ok(())
     }
-    /// The socket for a datagram: rather one that is connected to its sender.
-    fn find(from: &Addr, to: &Addr) -> Option<Arc<Udp>> {
+    /// The socket for a datagram within a cell, or from outside if that is 0:
+    /// rather one that is connected to its sender.
+    fn find(from: &Addr, to: &Addr, cell: u16) -> Option<Arc<Udp>> {
         let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
-        let fits = |t: &&Arc<Udp>| t.here.get().takes(to, t.only6()) && t.there.get().is_none_or(|p| p == *from);
+        let fits = |t: &&Arc<Udp>| t.cell == cell && t.here.get().takes(to, t.only6()) && t.there.get().is_none_or(|p| p == *from);
         live.iter().filter(fits).max_by_key(|t| t.there.get().is_some()).cloned()
+    }
+    /// The socket in a cell that a datagram from outside answers.
+    fn answered(from: &Addr, to: &Addr) -> Option<Arc<Udp>> {
+        let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
+        live.into_iter().find(|t| t.cell != 0 && t.outside.get() == to.port && t.there.get().is_none_or(|p| p == *from) && t.asked.lock().contains(from))
     }
     fn give(&self, d: Datagram) {
         {
@@ -549,7 +610,21 @@ impl Udp {
     fn send_out(&self, to: Addr, data: &[u8]) -> Res<()> {
         let card = self.options.get(1, 25).map(name_of);
         let from = self.here.get();
-        let r = wire::route(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        let r = way_out(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        if self.cell != 0 {
+            if self.outside.get() == 0 {
+                let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
+                self.outside.set(Self::any_port(&live)?);
+            }
+            let mut a = self.asked.lock();
+            if !a.contains(&to) {
+                a.push_back(to);
+                if a.len() > 256 {
+                    a.pop_front();
+                }
+            }
+        }
+        let port = if self.cell == 0 { from.port } else { self.outside.get() };
         if r.everybody(&to.ip) && !self.options.flag(1, 6) {
             return Err(EACCES);
         }
@@ -561,7 +636,7 @@ impl Udp {
         };
         let len = 8 + data.len();
         wire::send(&r, &to.ip, wire::UDP, hops.clamp(1, 255) as u8, len, 6, |b| {
-            b[..2].copy_from_slice(&from.port.to_be_bytes());
+            b[..2].copy_from_slice(&port.to_be_bytes());
             b[2..4].copy_from_slice(&to.port.to_be_bytes());
             b[4..6].copy_from_slice(&(len as u16).to_be_bytes());
             b[8..].copy_from_slice(data);
@@ -571,12 +646,12 @@ impl Udp {
 /// A datagram came from outside. False if nobody here wants it.
 pub fn udp_input(from: Addr, to: Addr, data: &[u8], p: &Packet) -> bool {
     if p.mine {
-        let Some(t) = Udp::find(&from, &to) else { return false };
+        let Some(t) = Udp::find(&from, &to, 0).or_else(|| Udp::answered(&from, &to)) else { return false };
         t.give(Datagram { from, data: data.to_vec() });
         return true;
     }
     let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
-    for t in live.iter().filter(|t| t.here.get().takes(&to, t.only6()) && t.there.get().is_none_or(|p| p == from)) {
+    for t in live.iter().filter(|t| t.cell == 0 && t.here.get().takes(&to, t.only6()) && t.there.get().is_none_or(|p| p == from)) {
         t.give(Datagram { from, data: data.to_vec() });
     }
     true
@@ -584,7 +659,8 @@ pub fn udp_input(from: Addr, to: Addr, data: &[u8], p: &Packet) -> bool {
 /// One that we sent did not arrive.
 pub fn udp_complaint(here: &Addr, there: &Addr, e: Errno) {
     let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
-    for t in live.iter().filter(|t| t.there.get() == Some(*there) && t.here.get() == *here) {
+    let port = |t: &Udp| if t.cell == 0 { t.here.get().port } else { t.outside.get() };
+    for t in live.iter().filter(|t| t.there.get() == Some(*there) && t.here.get().ip == here.ip && port(t) == here.port) {
         t.err.set(e.0);
         t.q.wake();
     }
@@ -595,6 +671,7 @@ impl Socket for Udp {
     }
     fn bind(&self, _f: &File, addr: &[u8]) -> Res {
         let a = Addr::parse(addr, self.family)?;
+        own(self.cell)?;
         if self.bound.get() {
             return Err(EINVAL);
         }
@@ -609,9 +686,10 @@ impl Socket for Udp {
             self.there.set(None);
             return Ok(0);
         }
+        own(self.cell)?;
         let to = Addr::parse(addr, self.family)?.target();
         let here = self.here.get();
-        let ip = if to.local() { to.ip } else { wire::route(&to.ip, (!here.any()).then_some(here.ip), None)?.src };
+        let ip = if to.local() { to.ip } else { way_out(&to.ip, (!here.any()).then_some(here.ip), None)?.src };
         if !self.bound.get() {
             self.take_port(Addr { ip, port: 0 })?;
         } else if here.any() || self.there.get().is_some() {
@@ -628,7 +706,10 @@ impl Socket for Udp {
     }
     fn send(&self, _f: &File, buf: &mut Buf, m: Message) -> Res {
         let to = match &m.to {
-            Some(a) => Addr::parse(a, self.family)?.target(),
+            Some(a) => {
+                own(self.cell)?;
+                Addr::parse(a, self.family)?.target()
+            }
             None => self.there.get().ok_or(EDESTADDRREQ)?,
         };
         if buf.left() > 65507 {
@@ -648,7 +729,7 @@ impl Socket for Udp {
             return Ok(n);
         }
         let from = Addr { port: self.here.get().port, ip: if self.here.get().any() { to.ip } else { self.here.get().ip } };
-        match Udp::find(&from, &to) {
+        match Udp::find(&from, &to, self.cell) {
             Some(t) => t.give(Datagram { from, data }),
             None => {
                 if self.there.get().is_some() {
@@ -732,7 +813,8 @@ impl Card {
 }
 pub fn cards() -> Vec<Card> {
     let lo = Card { index: 1, name: "lo".into(), loopback: true, mac: [0; 6], mtu: 65536, own: vec![(wire::v4([127, 0, 0, 1]), 8), (Addr::one6(), 128)] };
-    let more = wire::all().into_iter().map(|i| Card {
+    let out = cell::mine().is_none_or(|c| c.net);
+    let more = wire::all().into_iter().filter(|_| out).map(|i| Card {
         index: i.index,
         name: i.name.clone(),
         loopback: false,

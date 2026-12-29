@@ -49,6 +49,7 @@ def user_has_none():
     s = socket.socket(); no(lambda: s.bind(("127.0.0.1", 80)), 13); s.bind(("127.0.0.1", 1024))
     no(lambda: os.setpriority(os.PRIO_PROCESS, 0, -5), 13); os.setpriority(os.PRIO_PROCESS, 0, 5); no(lambda: prctl(24, 5))
     assert C.reboot(0) != 0 and ctypes.get_errno() == 1
+    adj = "/proc/self/oom_score_adj"; least = int(open(adj).read()); tell(adj, b"%d" % (least + 9)); tell(adj, b"%d" % least); no(lambda: tell(adj, b"%d" % (least - 1)), 13); no(lambda: tell(adj, b"1001"), 22)
 def root_without_rights():
     "still user 0, but nothing special any more"
     with open(D + "/other", "w") as f: f.write("x")

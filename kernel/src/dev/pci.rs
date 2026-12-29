@@ -175,6 +175,7 @@ impl Device {
 }
 static LINES: Global<Vec<(usize, Arc<dyn Interrupt>)>> = Global::new(Vec::new());
 pub fn interrupt(line: usize) {
+    let _all = crate::mm::frame::no_charge();
     for (l, who) in LINES.get().iter() {
         if *l == line {
             who.interrupt();

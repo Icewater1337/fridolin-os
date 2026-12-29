@@ -2,6 +2,7 @@
 //! and `inet`, which decides between the network and the short way inside the
 //! machine.
 mod bytes;
+pub mod flight;
 pub mod inet;
 pub mod netlink;
 pub mod stream;
@@ -9,11 +10,13 @@ pub mod tcp;
 pub mod unix;
 pub mod wire;
 
+use crate::cell;
 use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::{self, File};
 use crate::mm::user::Buf;
 use crate::sync::Mutex;
+use self::flight::Files;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -35,16 +38,30 @@ pub const MSG_WAITALL: u32 = 0x100;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
-/// pid, uid, gid of the other side.
-pub type Peer = (i32, u32, u32);
+/// Who is on the other side.
+#[derive(Clone, Copy, Default)]
+pub struct Peer {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    cell: u16,
+}
+impl Peer {
+    /// pid, uid, gid, as the caller sees them.
+    pub fn seen(&self) -> [u32; 3] {
+        let here = cell::here();
+        let pid = if here == 0 || self.cell == here { self.pid } else { 0 };
+        [pid as u32, cell::uid(self.uid), cell::gid(self.gid)]
+    }
+}
 pub fn me() -> Peer {
     let c = crate::proc::cred();
-    (crate::sched::try_current().map_or(0, |t| t.proc.pid), c.euid, c.egid)
+    Peer { pid: crate::sched::try_current().map_or(0, |t| t.proc.pid), uid: c.euid, gid: c.egid, cell: cell::here() }
 }
 #[derive(Default)]
 pub struct Message {
     pub to: Option<Vec<u8>>,
-    pub files: Vec<Arc<File>>,
+    pub files: Files,
     pub flags: u32,
 }
 #[derive(Default)]

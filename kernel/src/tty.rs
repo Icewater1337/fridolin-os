@@ -1,5 +1,6 @@
 //! Terminals: the serial console and pseudo terminals (PTYs), with the line
 //! editing, signals and job control programs expect.
+use crate::cell;
 use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::pipe::Ring;
@@ -94,6 +95,7 @@ struct State {
 }
 pub struct Tty {
     number: i32, // of the PTY, -1 for the console
+    cell: u16,   // that opened it
     s: Mutex<State>,
     can_read: WaitQueue,
     can_write: WaitQueue,
@@ -104,6 +106,10 @@ static CONSOLE: Mutex<Option<Arc<Tty>>> = Mutex::new(None);
 static PTYS: Mutex<BTreeMap<i32, Arc<Tty>>> = Mutex::new(BTreeMap::new());
 
 impl Tty {
+    fn is_seen(&self) -> bool {
+        let here = cell::here();
+        here == 0 || self.cell == here
+    }
     fn new(number: i32) -> Arc<Tty> {
         let now = time::real();
         let c = proc::cred();
@@ -114,6 +120,7 @@ impl Tty {
         };
         Arc::new(Tty {
             number,
+            cell: cell::here(),
             s: Mutex::new(State {
                 t: DEFAULT,
                 size,
@@ -355,7 +362,7 @@ impl Tty {
         if off {
             return if sig == signal::SIGTTIN { Err(EIO) } else { Ok(()) };
         }
-        let held = proc::all().iter().any(|m| {
+        let held = proc::every().iter().any(|m| {
             m.pgid.get() == p.pgid.get()
                 && m.parent.lock().upgrade().is_some_and(|q| q.pgid.get() != p.pgid.get() && q.sid.get() == p.sid.get())
         });
@@ -417,7 +424,7 @@ impl Tty {
             if !force || !proc::cred().has(proc::cap::SYS_ADMIN) {
                 return Err(EPERM);
             }
-            for q in proc::all() {
+            for q in proc::every() {
                 if q.sid.get() == old {
                     q.tty.lock().take();
                 }
@@ -445,7 +452,7 @@ impl Tty {
             signal::to_group(g, Info::kernel(signal::SIGHUP));
             signal::to_group(g, Info::kernel(signal::SIGCONT));
         }
-        for p in proc::all() {
+        for p in proc::every() {
             if p.sid.get() == sid {
                 p.tty.lock().take();
             }
@@ -458,7 +465,7 @@ impl Tty {
             (s.session, s.group)
         };
         if sid > 0 {
-            if let Some(p) = proc::process(sid) {
+            if let Some(p) = proc::any_process(sid) {
                 signal::to_process(&p, Info::kernel(signal::SIGHUP));
                 signal::to_process(&p, Info::kernel(signal::SIGCONT));
             }
@@ -528,12 +535,14 @@ impl Tty {
                 }
                 self.foreground(signal::SIGTTOU)?;
                 let sid = self.s.lock().session;
-                if !proc::all().iter().any(|q| q.pgid.get() == g && q.sid.get() == sid) {
+                if !proc::every().iter().any(|q| q.pgid.get() == g && q.sid.get() == sid) {
                     return Err(EPERM);
                 }
                 self.s.lock().group = g;
             }
             0x5411 => user::put(arg, 0i32)?,
+            // Whoever has a terminal in common with others could type for them.
+            0x5412 if cell::here() != 0 => return Err(EPERM),
             0x5412 => {
                 let c: u8 = user::get(arg)?;
                 self.input(&[c]);
@@ -582,7 +591,8 @@ impl Tty {
                 user::put(arg, l)?;
             }
             0x5441 if master => {
-                let d = fs::at(&format!("/dev/pts/{}", self.number))?;
+                let p = sched::current().place();
+                let d = fs::follow(&p, p.root.clone(), format!("/dev/pts/{}", self.number).as_bytes(), true)?.get()?;
                 let f = File::open(&d, arg as u32 & !O_CLOEXEC)?;
                 return Ok(sched::current().files().lock().add(f, 0, arg as u32 & O_CLOEXEC != 0)? as usize);
             }
@@ -593,6 +603,7 @@ impl Tty {
 }
 /// A byte from the serial port.
 pub fn console_input(b: u8) {
+    let _all = crate::mm::frame::no_charge();
     let c = CONSOLE.lock().clone();
     if let Some(c) = c {
         c.input(&[b]);
@@ -628,6 +639,10 @@ pub fn open_own(flags: u32) -> Res<Arc<dyn Ops>> {
 }
 pub fn open_ptmx() -> Res<Arc<dyn Ops>> {
     let mut l = PTYS.lock();
+    let here = cell::here();
+    if here != 0 && (l.len() >= 3072 || l.values().filter(|t| t.cell == here).count() >= 256) {
+        return Err(ENOSPC);
+    }
     let n = (0..4096).find(|n| !l.contains_key(n)).ok_or(ENOSPC)?;
     let t = Tty::new(n);
     l.insert(n, t.clone());
@@ -805,7 +820,7 @@ impl Ops for Master {
     }
 }
 
-/// The folder /dev/pts.
+/// The folder /dev/pts. In a cell: only with what was opened there.
 pub struct PtsFolder;
 struct PtsNode(Arc<Tty>);
 impl Inode for PtsFolder {
@@ -813,15 +828,12 @@ impl Inode for PtsFolder {
         Stat { dev: 24, ino: 1, mode: fs::S_IFDIR | 0o755, nlink: 2, ..Default::default() }
     }
     fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
-        if name == b"ptmx" {
-            return fs::at("/dev/ptmx").map(|d| d.inode.clone());
-        }
         let n: i32 = core::str::from_utf8(name).ok().and_then(|s| s.parse().ok()).ok_or(ENOENT)?;
-        let t = PTYS.lock().get(&n).cloned().ok_or(ENOENT)?;
+        let t = PTYS.lock().get(&n).filter(|t| t.is_seen()).cloned().ok_or(ENOENT)?;
         Ok(Arc::new(PtsNode(t)))
     }
     fn list(&self) -> Res<Vec<Entry>> {
-        Ok(PTYS.lock().keys().map(|n| Entry { name: format!("{}", n).into_bytes(), ino: 3 + *n as u64, mode: fs::S_IFCHR }).collect())
+        Ok(PTYS.lock().iter().filter(|(_, t)| t.is_seen()).map(|(n, _)| Entry { name: format!("{}", n).into_bytes(), ino: 3 + *n as u64, mode: fs::S_IFCHR }).collect())
     }
     fn changing(&self) -> bool {
         true

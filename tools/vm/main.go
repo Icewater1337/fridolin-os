@@ -39,7 +39,11 @@ func main() {
 	lies := flag.Int("lies", 0, "every how manieth time that disk says that things are safe when they are not; 0 for never")
 	delay := flag.Int("cutdelay", 500, "microseconds each request to that disk may take")
 	mem := flag.String("mem", "3G", "memory of the machine")
-	out := flag.String("out", "out", "folder with the kernel and the program image")
+	usual := "out"
+	if d := os.Getenv("FOS_OUT"); d != "" {
+		usual = d // so the checks can use a copy while the next kernel is built
+	}
+	out := flag.String("out", usual, "folder with the kernel and the program image")
 	image := flag.String("image", "", "program image, instead of the usual one in that folder")
 	more := flag.String("append", "", "more options for the kernel")
 	card := flag.String("net", "none", "network card: none, or as QEMU's -netdev takes it, such as user or user,hostfwd=tcp:127.0.0.1:8080-:80")

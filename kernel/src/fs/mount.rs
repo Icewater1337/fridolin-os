@@ -39,7 +39,6 @@ impl Mount {
     fn over(&self, dir: &Arc<Dentry>, name: &[u8]) -> Option<Arc<Mount>> {
         self.below.lock().iter().rev().find(|(d, n, _)| Arc::ptr_eq(d, dir) && n == name).map(|b| b.2.clone())
     }
-    #[allow(dead_code)] // for the view of a cell
     pub fn children(&self) -> Vec<Below> {
         self.below.lock().clone()
     }
@@ -60,7 +59,6 @@ impl Mount {
         true
     }
     /// Those above and below know each other, so none would ever go away.
-    #[allow(dead_code)]
     pub fn take_apart(&self) {
         let b = core::mem::take(&mut *self.below.lock());
         let o = self.on.lock().take();
@@ -93,16 +91,31 @@ impl Spot {
     fn with(&self, d: Arc<Dentry>) -> Spot {
         Spot { mnt: self.mnt.clone(), d }
     }
-    /// What this folder has under a name, with everything mounted there.
+    /// What this folder has under a name: what is mounted there, or else its own.
+    /// A name that was covered stays so, whatever becomes of what is below.
     pub fn child(&self, name: &[u8]) -> Res<Spot> {
-        Ok(self.seen(name, self.d.child(name)?))
+        match self.mnt.over(&self.d, name) {
+            Some(m) => Ok(m.spot()),
+            None => self.d.child(name).map(|d| self.with(d)),
+        }
     }
     /// The same for who holds NAMES.
     pub(super) fn child_now(&self, name: &[u8]) -> Res<Spot> {
-        Ok(self.seen(name, self.d.child_now(name)?))
+        match self.mnt.over(&self.d, name) {
+            Some(m) => Ok(m.spot()),
+            None => self.d.child_now(name).map(|d| self.with(d)),
+        }
     }
-    fn seen(&self, name: &[u8], d: Arc<Dentry>) -> Spot {
-        self.mnt.over(&self.d, name).map_or_else(|| self.with(d), |m| m.spot())
+    /// All names in this folder.
+    pub fn list(&self) -> Res<Vec<Entry>> {
+        let mut l = self.d.inode.list()?;
+        for (dir, name, m) in self.mnt.below.lock().iter() {
+            if Arc::ptr_eq(dir, &self.d) && !l.iter().any(|e| e.name == *name) {
+                let s = m.root.inode.stat();
+                l.push(Entry { name: name.clone(), ino: s.ino, mode: s.mode });
+            }
+        }
+        Ok(l)
     }
     /// Is something mounted under this name?
     pub fn is_covered(&self, name: &[u8]) -> bool {
@@ -144,9 +157,14 @@ impl Spot {
         }
         Some(self.with(p).top())
     }
-    /// The full name, as seen from `root`.
+    /// The full name, as seen from `root`, for people to read.
     pub fn path(&self, root: &Spot) -> Vec<u8> {
+        self.full(root).unwrap_or(b"(too long)".to_vec())
+    }
+    /// The same for programs. A folder can be deeper than any name may be long.
+    pub fn full(&self, root: &Spot) -> Res<Vec<u8>> {
         let mut parts: Vec<Name> = Vec::new();
+        let mut len = 0;
         let mut at = self.clone();
         let mut lost = false;
         while at != *root {
@@ -155,6 +173,7 @@ impl Spot {
                     lost = !self.is_foreign();
                     break;
                 };
+                len += n.len() + 1;
                 parts.push(n);
                 at = s;
                 continue;
@@ -162,19 +181,23 @@ impl Spot {
             let (p, n) = at.d.place.lock().clone();
             let Some(p) = p else {
                 if !n.is_empty() {
-                    return n; // pipes, sockets and the like: just their label
+                    return Ok(n); // pipes, sockets and the like: just their label
                 }
                 lost = true;
                 break;
             };
+            len += n.len() + 1;
             parts.push(n);
+            if len >= 4096 {
+                return Err(ENAMETOOLONG);
+            }
             at = at.with(p);
         }
         let mut out = Vec::new();
         if lost {
             out.extend_from_slice(b"(unreachable)");
             if root.mnt.cell != 0 {
-                return out; // the names are of a part it does not see
+                return Ok(out); // the names are of a part it does not see
             }
         }
         for p in parts.iter().rev() {
@@ -187,7 +210,7 @@ impl Spot {
         if self.d.gone.get() {
             out.extend_from_slice(b" (deleted)");
         }
-        out
+        Ok(out)
     }
     /// Does this belong to a view the caller is not in? A program in a cell can
     /// be given open files from outside. They are of use as they are, but not
@@ -232,14 +255,21 @@ pub fn unmount(m: &Arc<Mount>) -> Res<()> {
         mine
     };
     drop(gone);
-    // What is remembered below holds what is above it and the other way round,
-    // so it would stay in memory for ever. Files still open keep working.
-    let mut all = Vec::from([m.root.clone()]);
+    forget_below(&m.root);
+    Ok(())
+}
+/// A file system is no longer seen anywhere. What is remembered below holds what
+/// is above it and the other way round, so it would stay in memory for ever.
+/// Files still open keep working.
+pub(super) fn forget_below(root: &Arc<Dentry>) {
+    let mut all = Vec::from([root.clone()]);
     while let Some(d) = all.pop() {
         let below = core::mem::take(&mut *d.children.lock());
         all.extend(below.into_values());
+        if all.len() % 256 == 0 {
+            crate::smp::rest();
+        }
     }
-    Ok(())
 }
 
 /// Where pipes and sockets are: nowhere.

@@ -151,7 +151,7 @@ pub fn queue(pid: i32, tid: Option<i32>, s: i32, at: usize) -> Res {
     }
     let w = user::get::<[u32; 8]>(at)?;
     let mut i = Info::kill(s, w[4] as i32, w[2] as i32);
-    i.uid = w[5];
+    i.uid = crate::cell::real_uid(w[5]).unwrap_or(u32::MAX);
     i.value = w[6] as u64 | (w[7] as u64) << 32;
     let p = proc::process(pid).ok_or(ESRCH)?;
     // Only the kernel and `kill` may say that a signal is theirs.
@@ -168,7 +168,7 @@ pub fn queue(pid: i32, tid: Option<i32>, s: i32, at: usize) -> Res {
 pub fn pidfd_send(fd: usize, s: i32) -> Res {
     valid(s)?;
     let p = crate::fs::events::pidfd_process(&*file(fd)?)?;
-    if p.status.get().is_some() {
+    if p.status.get().is_some() || !crate::cell::sees(&p) {
         return Err(ESRCH);
     }
     if !may(&p) {

@@ -20,6 +20,7 @@ pub struct Data {
     len: u64,
     base: (usize, u64), // pages in a row from the image: address, count
     pages: BTreeMap<u64, Frame>,
+    named: bool, // else it is a program's memory, only by another way
 }
 enum Kind {
     Dir(Mutex<BTreeMap<Name, Arc<dyn Inode>>>),
@@ -52,6 +53,9 @@ impl Data {
         if !make {
             return Ok(None);
         }
+        if self.named && crate::cell::here() != 0 && crate::mm::frame::for_files().1 == 0 {
+            return Err(ENOSPC);
+        }
         let f = Frame::zeroed().ok_or(ENOMEM)?;
         self.pages.insert(idx, f.clone());
         Ok(Some(f))
@@ -60,9 +64,16 @@ impl Data {
         let keep = len.div_ceil(PAGE as u64);
         while self.base.1 > keep {
             self.base.1 -= 1;
+            if self.base.1 % 1024 == 0 {
+                crate::smp::rest();
+            }
             drop(unsafe { Frame::from_raw(self.base.0 + self.base.1 as usize * PAGE) });
         }
-        drop(self.pages.split_off(&keep));
+        for (n, _page) in self.pages.split_off(&keep) {
+            if n % 1024 == 0 {
+                crate::smp::rest();
+            }
+        }
         let tail = (len % PAGE as u64) as usize;
         if tail != 0 {
             if let Ok(Some(f)) = self.page(keep - 1, false) {
@@ -74,6 +85,21 @@ impl Data {
 impl Drop for Data {
     fn drop(&mut self) {
         self.cut(0);
+    }
+}
+impl Drop for Ram {
+    /// A whole tree goes: in a loop, as it may be deeper than the stack.
+    fn drop(&mut self) {
+        let Kind::Dir(e) = &self.kind else { return };
+        let mut all: Vec<Arc<dyn Inode>> = core::mem::take(&mut *e.lock()).into_values().collect();
+        while let Some(i) = all.pop() {
+            if all.len() % 64 == 0 {
+                crate::smp::rest();
+            }
+            if let Some(Ram { kind: Kind::Dir(e), .. }) = i.ram().filter(|_| Arc::strong_count(&i) == 1) {
+                all.extend(core::mem::take(&mut *e.lock()).into_values());
+            }
+        }
     }
 }
 impl Ram {
@@ -90,13 +116,13 @@ impl Ram {
         Self::nameless_on(1, len)
     }
     pub fn nameless_on(dev: u64, len: u64) -> Arc<Ram> {
-        let f = Ram::make(dev, Kind::File(Mutex::new(Data { len, base: (0, 0), pages: BTreeMap::new() })), S_IFREG | 0o600, 0, 0);
+        let f = Ram::make(dev, Kind::File(Mutex::new(Data { len, base: (0, 0), pages: BTreeMap::new(), named: false })), S_IFREG | 0o600, 0, 0);
         f.meta.lock().nlink = 0;
         f
     }
     /// For the image: a file whose pages are already in memory.
     pub fn add_image_file(&self, name: &[u8], mode: u32, ids: (u32, u32), mtime: i64, pa: usize, len: u64) -> Arc<Ram> {
-        let d = Data { len, base: (pa, len.div_ceil(PAGE as u64)), pages: BTreeMap::new() };
+        let d = Data { len, base: (pa, len.div_ceil(PAGE as u64)), pages: BTreeMap::new(), named: true };
         let f = Ram::make(self.dev, Kind::File(Mutex::new(d)), S_IFREG | mode, ids.0, ids.1);
         {
             let mut m = f.meta.lock();
@@ -177,7 +203,7 @@ impl Inode for Ram {
         let dir = matches!(what, New::Dir);
         let (kind, mode) = match what {
             New::Dir => (Kind::Dir(Mutex::new(BTreeMap::new())), S_IFDIR | mode),
-            New::File => (Kind::File(Mutex::new(Data { len: 0, base: (0, 0), pages: BTreeMap::new() })), S_IFREG | mode),
+            New::File => (Kind::File(Mutex::new(Data { len: 0, base: (0, 0), pages: BTreeMap::new(), named: true })), S_IFREG | mode),
             New::Link(t) => (Kind::Link(t.to_vec()), S_IFLNK | 0o777),
             New::Node(t, r) => (Kind::Node(r, Mutex::new(None)), t | mode),
         };
@@ -357,16 +383,20 @@ impl Inode for Ram {
         Ok(())
     }
     fn punch(&self, off: u64, len: u64) -> Res<()> {
+        const P: u64 = PAGE as u64;
         let mut d = self.data()?.lock();
         let end = off.saturating_add(len).min(d.len);
-        let mut at = off;
-        while at < end {
-            let skip = (at % PAGE as u64) as usize;
-            let n = ((PAGE - skip) as u64).min(end - at) as usize;
-            if let Some(f) = d.page(at / PAGE as u64, false)? {
-                unsafe { core::ptr::write_bytes(f.ptr().add(skip), 0, n) };
+        if off >= end {
+            return Ok(());
+        }
+        // Only pages that are there: a file may be far longer than its contents.
+        let mut all: Vec<u64> = (off / P..end.div_ceil(P).min(d.base.1)).collect();
+        all.extend(d.pages.range(off / P..end.div_ceil(P)).map(|(n, _)| *n));
+        for n in all {
+            let (a, b) = (off.max(n * P), end.min((n + 1) * P));
+            if let Some(f) = d.page(n, false)? {
+                unsafe { core::ptr::write_bytes(f.ptr().add((a - n * P) as usize), 0, (b - a) as usize) };
             }
-            at += n as u64;
         }
         Ok(())
     }

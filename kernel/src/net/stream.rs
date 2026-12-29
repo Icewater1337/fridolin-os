@@ -10,7 +10,7 @@ const ROOM: usize = 212_992;
 struct Side {
     ring: Ring,
     passed: u64, // bytes read so far
-    files: VecDeque<(u64, Vec<Arc<File>>)>, // files travel with the byte at this position
+    files: VecDeque<(u64, Files)>, // files travel with the byte at this position
     ended: bool, // the sender is done
     deaf: bool,  // the receiver is gone
     reset: bool,
@@ -126,7 +126,7 @@ impl Conn {
                 let n = s.ring.drain_some(buf, limit, flags & MSG_PEEK != 0)?;
                 if flags & MSG_PEEK == 0 {
                     if let Some(x) = s.files.pop_front_if(|x| x.0 == passed) {
-                        out.files = x.1;
+                        out.files = x.1.land();
                     }
                     s.passed += n as u64;
                 }
@@ -196,6 +196,10 @@ impl Conn {
             e |= POLLERR | POLLHUP;
         }
         e
+    }
+    /// Shows the files that wait to be received here.
+    pub fn carries(&self, f: &mut dyn FnMut(&mut Files)) {
+        self.rx.s.lock().files.iter_mut().for_each(|x| f(&mut x.1));
     }
     pub fn queues(&self, add: &mut dyn FnMut(&WaitQueue)) {
         add(&self.rx.can_read);

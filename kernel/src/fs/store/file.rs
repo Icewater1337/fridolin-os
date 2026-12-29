@@ -6,6 +6,7 @@
 use super::tree::{bytes, u64_at, Key, Tree, Trees};
 use super::{Core, Volume};
 use crate::arch::crc32c;
+use crate::cell;
 use crate::dev::disk::{Group, Op};
 use crate::errno::*;
 use crate::fs::file::{Ops, END};
@@ -68,7 +69,7 @@ impl Meta {
             nlink: u32_at(12),
             rdev: u64_at(b, 16),
             size: u64_at(b, 24).min(i64::MAX as u64),
-            blocks: u64_at(b, 32),
+            blocks: u64_at(b, 32).min(1 << 48), // more is damage, and could not be counted on
             atime: i64_at(40),
             mtime: i64_at(48),
             ctime: i64_at(56),
@@ -158,10 +159,24 @@ pub struct Ino {
     fifo: Mutex<Option<Arc<dyn Ops>>>,
     /// Reading in order: the page expected next, and how many to fetch then.
     ahead: Var<(u64, u64)>,
+    /// Whose changes these are, for the bill.
+    cell: Var<u16>,
+}
+/// What a name takes on the disk, more or less.
+const NAME: i64 = 512;
+fn bill(cell: u16, more: u64, less: u64) {
+    cell::bill(cell, (more as i64 - less as i64) * P as i64);
+}
+fn let_go(pages: BTreeMap<u64, Page>) {
+    for (n, _page) in pages {
+        if n % 1024 == 0 {
+            crate::smp::rest();
+        }
+    }
 }
 impl Drop for Ino {
     fn drop(&mut self) {
-        let p = self.pages.lock();
+        let p = core::mem::take(&mut *self.pages.lock());
         self.vol.store.pages.set(self.vol.store.pages.get() - p.map.len());
         self.vol.store.changed_pages(-(p.changed.len() as isize));
         let mut all = self.vol.inodes.lock();
@@ -169,9 +184,12 @@ impl Drop for Ino {
             all.remove(&self.ino);
         }
         if self.meta.lock().nlink == 0 {
+            bill(self.cell.get(), 0, self.meta.lock().blocks);
             self.vol.unused.lock().push(self.ino);
             self.vol.store.counts.changed.set(true);
         }
+        drop(all);
+        let_go(p.map);
     }
 }
 impl Ino {
@@ -187,6 +205,7 @@ impl Ino {
             maps: Mutex::new(Vec::new()),
             fifo: Mutex::new(None),
             ahead: Var::new((0, 0)),
+            cell: Var::new(0),
         });
         vol.inodes.lock().insert(ino, Arc::downgrade(&i));
         i
@@ -238,12 +257,17 @@ impl Ino {
         self.pages.lock().map.contains_key(&idx)
     }
     fn insert(&self, idx: u64, frame: Frame) {
+        // From here on it is everybody's: it goes when memory gets short.
+        crate::mm::frame::disown(frame.pa());
+        let _all = crate::mm::frame::no_charge();
         let old = self.pages.lock().map.insert(idx, Page { frame, saved: 0, recent: true });
         assert!(old.is_none(), "a page twice in memory");
         self.vol.store.pages.set(self.vol.store.pages.get() + 1);
     }
     fn change(&self, idx: u64) {
+        let _all = crate::mm::frame::no_charge();
         if self.pages.lock().changed.insert(idx) {
+            self.cell.set(cell::here());
             self.vol.store.changed_pages(1);
             self.touch();
         }
@@ -439,6 +463,7 @@ impl Ino {
             let mut m = self.meta.lock();
             m.blocks = (m.blocks + n as u64).saturating_sub(gone);
             drop(m);
+            bill(self.cell.get(), n as u64, gone);
             g.wait(super::most_moving())?;
         }
     }
@@ -456,6 +481,7 @@ impl Ino {
                     m.blocks = m.blocks.saturating_sub(gone);
                     let mut now = self.meta.lock();
                     now.blocks = now.blocks.saturating_sub(gone);
+                    bill(self.cell.get(), 0, gone);
                 }
             }
         }
@@ -502,7 +528,9 @@ impl Ino {
     /// until nobody has it open.
     fn less(&self, trees: &mut Trees, t: &mut Tree, by: i32) -> Res<()> {
         self.links(-by);
+        cell::bill(cell::here(), -NAME);
         if self.meta.lock().nlink == 0 {
+            self.cell.set(cell::here());
             trees.put(t, (LOST, self.ino), Vec::new())?;
         }
         Ok(())
@@ -514,6 +542,7 @@ impl Ino {
         v.next_ino += 1;
         let i = Ino::new(&self.vol, ino, Meta { mode, uid, gid, nlink, rdev, atime: now, mtime: now, ctime: now, btime: now, ..Default::default() });
         i.put_meta(c)?;
+        cell::bill(cell::here(), NAME);
         Ok(i)
     }
     fn put_meta(&self, c: &mut Core) -> Res<()> {
@@ -689,6 +718,7 @@ impl Inode for Ino {
             }
             self.set(trees, &mut v.tree, name, Some((i.ino, m.mode)))?;
             i.links(1);
+            cell::bill(cell::here(), NAME);
             self.times();
             Ok(())
         })
@@ -1089,12 +1119,15 @@ impl Ino {
                 self.change(i);
             }
         } else {
-            let Pages { map, changed } = &mut *self.pages.lock();
+            let mut p = self.pages.lock();
+            let Pages { map, changed } = &mut *p;
             let gone = map.split_off(&a);
             self.vol.store.pages.set(self.vol.store.pages.get() - gone.len());
             n = changed.split_off(&a).len();
             // Some may be on their way to the disk right now.
             on_disk |= gone.values().any(|p| p.saved > 0);
+            drop(p);
+            let_go(gone);
         }
         self.vol.store.changed_pages(-(n as isize));
         if !on_disk {
@@ -1106,6 +1139,7 @@ impl Ino {
             let mut m = self.meta.lock();
             m.blocks = m.blocks.saturating_sub(gone);
             drop(m);
+            bill(cell::here(), 0, gone);
             self.touch();
             Ok(())
         })

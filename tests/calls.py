@@ -292,6 +292,25 @@ def many_threads():
     for t in l: t.start()
     b.wait(); [t.join() for t in l]
 @test
+def holes_in_empty_files():
+    f = os.memfd_create("x"); os.ftruncate(f, 1 << 45); os.pwrite(f, b"abc" * 4096, 1 << 30); C.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
+    need(C.fallocate(f, 3, (1 << 30) + 1, 1 << 44) == 0 and os.pread(f, 3, 1 << 30) == b"a\0\0" and os.pread(f, 2, (1 << 30) + 12286) == b"\0\0" and os.fstat(f).st_size == 1 << 45)
+@test
+def moved_while_in_use():
+    # Another thread reads what is being moved, replaced and given back.
+    n = 2048; a = new(n); [put(a + i * P, b"%04d" % i) for i in range(n)]; stop = []
+    def look():
+        while not stop: [bytes((ctypes.c_char * 4).from_address(b + i * P)) for i in range(0, n, 64)]
+    b = new(n); t = threading.Thread(target=look); t.start()
+    for _ in range(50): need(C.mmap(b, n * P, 3, PRIVATE | ANON | FIXED, -1, 0) == b and C.madvise(b, n * P, 4) == 0 and C.mprotect(b, n * P, 1) == 0 and C.mprotect(b, n * P, 3) == 0)
+    stop.append(1); t.join()
+    for _ in range(5):
+        a = C.mremap(a, n * P, (n + 1) * P, 1, None); need(a not in (None, FAILED)); C.munmap(a + n * P, P)
+    need(all(get(a + i * P, 4) == b"%04d" % i for i in range(n)))
+    pid = os.fork()
+    if pid == 0: os._exit(0 if all(get(a + i * P, 4) == b"%04d" % i for i in range(n)) else 1)
+    need(os.waitpid(pid, 0)[1] == 0)
+@test
 def what_proc_tells():
     s = dict(l.split(":", 1) for l in open("/proc/self/status")); need(int(s["Pid"]) == os.getpid() and int(s["VmRSS"].split()[0]) > 1000)
     need(os.readlink("/proc/self/exe") == os.path.realpath(sys.executable) and b"calls.py" in open("/proc/self/cmdline", "rb").read())

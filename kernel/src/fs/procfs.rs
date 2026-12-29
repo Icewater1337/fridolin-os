@@ -1,6 +1,7 @@
 //! /proc and /sys: the parts that programs read.
 use super::file::*;
 use super::*;
+use crate::cell;
 use crate::mm::{frame, space, PAGE};
 use crate::proc::{self, Process, Thread};
 use crate::sched;
@@ -72,10 +73,11 @@ fn ranges(mut set: u64) -> String {
     s
 }
 const ROOT: &[(&str, Fixed)] = &[
-    ("cmdline", Fixed::Gen(|| crate::CMDLINE.get().clone() + "\n")),
+    ("cells", Fixed::Gen(|| if cell::here() == 0 { cell::list() } else { String::new() })),
+    ("cmdline", Fixed::Gen(|| if cell::here() == 0 { crate::CMDLINE.get().clone() + "\n" } else { String::from("\n") })),
     ("cpuinfo", Fixed::Gen(crate::arch::cpuinfo)),
     ("filesystems", Fixed::Str("nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n")),
-    ("loadavg", Fixed::Gen(|| format!("0.00 0.00 0.00 {}/{} {}\n", sched::running(), proc::thread_count(), proc::FORKS.get()))),
+    ("loadavg", Fixed::Gen(|| format!("0.00 0.00 0.00 {}/{} {}\n", sched::running(cell::mine().map(|c| &**c)), proc::thread_count(), if cell::here() == 0 { proc::FORKS.get() as i32 } else { sched::current().proc.pid }))),
     ("meminfo", Fixed::Gen(meminfo)),
     ("stat", Fixed::Gen(stat)),
     ("uptime", Fixed::Gen(|| {
@@ -147,7 +149,8 @@ fn uuid() -> String {
     format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}\n", a as u32, a >> 32 & 0xffff, a >> 48 & 0xfff, b & 0x3fff | 0x8000, b >> 16)
 }
 fn meminfo() -> String {
-    let (t, f) = (frame::total_pages() * 4, frame::free_pages() * 4);
+    let (t, f) = frame::seen();
+    let (t, f) = (t * 4, f * 4);
     let mut s = String::new();
     for (n, v) in [
         ("MemTotal", t),
@@ -192,7 +195,7 @@ fn stat() -> String {
         sched::switches(),
         time::offset() / 1_000_000_000,
         proc::FORKS.get() + 1,
-        sched::running()
+        sched::running(cell::mine().map(|c| &**c))
     )
 }
 
@@ -212,9 +215,9 @@ const TEXTS: &[(&str, Text)] = &[
     ("cgroup", |_, _| Ok(b"0::/\n".to_vec())),
     ("mounts", |_, _| Ok(mounts(false).into_bytes())),
     ("mountinfo", |_, _| Ok(mounts(true).into_bytes())),
-    ("uid_map", |_, _| Ok(b"         0          0 4294967295\n".to_vec())),
-    ("gid_map", |_, _| Ok(b"         0          0 4294967295\n".to_vec())),
-    ("setgroups", |_, _| Ok(b"allow\n".to_vec())),
+    ("uid_map", |_, _| Ok(cell::map(false).into_bytes())),
+    ("gid_map", |_, _| Ok(cell::map(true).into_bytes())),
+    ("setgroups", |_, _| Ok(if cell::here() == 0 { &b"allow\n"[..] } else { b"deny\n" }.to_vec())),
     ("personality", |_, _| Ok(b"00000000\n".to_vec())),
     ("wchan", |_, _| Ok(b"0".to_vec())),
     ("io", |_, _| Ok(b"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n".to_vec())),
@@ -251,7 +254,7 @@ fn maps(p: &Arc<Process>, detail: bool) -> Vec<u8> {
         }
         v
     };
-    let root = root_place().root;
+    let root = sched::current().place().root;
     let mut out = Vec::new();
     for (start, a, pages) in rows {
         let f = |b: u8, c: char| if a.prot & b != 0 { c } else { '-' };
@@ -405,7 +408,7 @@ fn status(p: &Arc<Process>, t: &Arc<Thread>) -> String {
     format!(
         "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, p.pid, t.tid.get(), p.parent_pid(),
-        c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid, groups.concat(), p.pid, t.tid.get(), p.pgid.get(), p.sid.get(),
+        cell::uid(c.uid), cell::uid(c.euid), cell::uid(c.suid), cell::uid(c.fsuid), cell::gid(c.gid), cell::gid(c.egid), cell::gid(c.sgid), cell::gid(c.fsgid), groups.concat(), p.pid, t.tid.get(), p.pgid.get(), p.sid.get(),
         n.size / 1024, n.size / 1024, n.peak * 4, n.rss * 4, n.rss * 4, n.data / 1024, (n.l.code.1 - n.l.code.0) / 1024,
         p.threads.lock().len(), own, shared, mask, ign, cat, c.inheritable, c.permitted, c.effective, c.bounding, c.ambient, t.no_new_privs.get() as u8, t.affinity.get() & smp::all_mask(), ranges(t.affinity.get() & smp::all_mask())
     )
@@ -438,8 +441,8 @@ fn limits(p: &Arc<Process>) -> String {
 }
 fn mounts(info: bool) -> String {
     let mut s = String::new();
-    let all = crate::cell::mounts();
-    let root = all[0].spot();
+    let all = cell::mounts();
+    let Some(root) = all.first().map(|m| m.spot()) else { return s };
     for (i, m) in all.iter().enumerate() {
         let m = m.spot();
         let kind = match m.inode.fs_type() {
@@ -635,8 +638,8 @@ impl Inode for P {
     fn readlink(&self) -> Res<Vec<u8>> {
         match &self.node {
             Node::Link(s) => Ok(s.clone().into_bytes()),
-            Node::Fd(t, n) => Ok(fd_file(t, *n)?.spot.path(&sched::current().place().root)),
-            Node::Jump(..) => Ok(self.jump().unwrap()?.path(&sched::current().place().root)),
+            Node::Fd(t, n) => fd_file(t, *n)?.spot.full(&sched::current().place().root),
+            Node::Jump(..) => self.jump().unwrap()?.full(&sched::current().place().root),
             _ => Err(EINVAL),
         }
     }
@@ -773,7 +776,18 @@ impl Ops for Snapshot {
         let b = buf.take_all()?;
         if name.starts_with("oom") {
             let v = core::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<i32>().ok()).ok_or(EINVAL)?;
-            p.upgrade().ok_or(ESRCH)?.oom_adj.set(v);
+            let p = p.upgrade().ok_or(ESRCH)?;
+            let may = crate::proc::cred().has(crate::proc::cap::SYS_RESOURCE);
+            match *name {
+                "oom_score" => return Err(EACCES),
+                _ if !(-1000..=1000).contains(&v) => return Err(EINVAL),
+                _ if v < p.oom_least.get() && !may => return Err(EACCES),
+                _ => {}
+            }
+            p.oom_adj.set(v);
+            if may {
+                p.oom_least.set(v);
+            }
         }
         Ok(b.len())
     }

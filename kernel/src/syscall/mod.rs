@@ -48,10 +48,12 @@ calls! {
     rt_tgsigqueueinfo recvmmsg prlimit64 syncfs sendmmsg getcpu renameat2 seccomp getrandom memfd_create execveat membarrier
     mlock2 copy_file_range preadv2 pwritev2 statx rseq pidfd_send_signal io_uring_setup pidfd_open clone3 close_range openat2
     faccessat2 epoll_pwait2 fchmodat2
+    cell
 }
 
 pub const AT_FDCWD: i32 = -100;
 
+pub use process::strings;
 pub fn file(fd: usize) -> Res<Arc<File>> {
     sched::current().files().lock().get(fd as i32).cloned()
 }
@@ -69,7 +71,13 @@ pub fn handle(f: &mut TrapFrame) {
     t.last_call.set(raw);
     let a = f.args();
     t.last_args.set(a);
-    let nr = arch::call_number(raw);
+    if crate::mm::frame::too_much() {
+        crate::cell::relief();
+        if t.dying.get() {
+            return;
+        }
+    }
+    let nr = if raw == crate::cell::CALL { Some(Nr::cell) } else { arch::call_number(raw) };
     let trace = TRACE.get();
     if trace > 1 {
         println!("[{}] {:?}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})", t.tid.get(), nr, a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -81,6 +89,7 @@ pub fn handle(f: &mut TrapFrame) {
         }
         Some(Nr::execve) => process::execve(f, AT_FDCWD, a[0], a[1], a[2], 0).map(|_| None),
         Some(Nr::execveat) => process::execve(f, a[0] as i32, a[1], a[2], a[3], a[4] as u32).map(|_| None),
+        Some(Nr::cell) => crate::cell::enter(f, a).map(|_| None),
         Some(n) => call(f, n, a).map(Some),
         None => {
             if trace > 0 {
@@ -335,10 +344,10 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         getsid => Ok(process::other(a[0] as i32)?.sid.get() as usize),
         setpgid => process::setpgid(a[0] as i32, a[1] as i32),
         setsid => process::setsid(),
-        getuid => Ok(crate::proc::cred().uid as usize),
-        geteuid => Ok(crate::proc::cred().euid as usize),
-        getgid => Ok(crate::proc::cred().gid as usize),
-        getegid => Ok(crate::proc::cred().egid as usize),
+        getuid => Ok(crate::cell::uid(crate::proc::cred().uid) as usize),
+        geteuid => Ok(crate::cell::uid(crate::proc::cred().euid) as usize),
+        getgid => Ok(crate::cell::gid(crate::proc::cred().gid) as usize),
+        getegid => Ok(crate::cell::gid(crate::proc::cred().egid) as usize),
         setuid | setgid | setreuid | setregid | setresuid | setresgid | setfsuid | setfsgid => process::set_ids(n, a),
         getresuid | getresgid => process::get_ids(n, a),
         getgroups => process::getgroups(a[0], a[1]),
@@ -482,6 +491,6 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             _ => Err(EINVAL),
         },
         restart_syscall => Err(EINTR),
-        execve | execveat | rt_sigreturn => unreachable!(),
+        execve | execveat | rt_sigreturn | cell => unreachable!(),
     }
 }

@@ -1,5 +1,6 @@
 //! Loading programs: ELF files, their dynamic loader, and "#!" scripts.
 use crate::arch::{self, TrapFrame};
+use crate::cell;
 use crate::errno::*;
 
 use crate::fs::{self, File, Inode, Spot};
@@ -129,10 +130,11 @@ fn load(s: &Space, d: &Spot, e: &Elf, base: usize, clear: &mut Vec<(usize, usize
     Ok(bias)
 }
 
-/// Replaces the running program. On success the frame leads into the new one.
-pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Res {
+/// Replaces the running program. On success the frame leads into the new one,
+/// which is in the cell `into`, if there is one.
+pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>, into: Option<cell::Entry>) -> Res {
     let t = sched::current();
-    let place = t.place();
+    let place = into.as_ref().map_or_else(|| t.place(), |e| e.place.clone());
     let cred = proc::cred();
     let mut shown = name;
     let mut depth = 0;
@@ -225,6 +227,9 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
     arch::use_root(space.root);
     proc::release_parent(t);
     drop(old);
+    if let Some(e) = into {
+        e.commit(t);
+    }
     let done = (|| -> Res<usize> {
         for (a, l) in clear {
             user::zero(a, l)?;
@@ -285,10 +290,10 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
             (7, loader_base),
             (8, 0),
             (9, elf.entry.wrapping_add(bias)),
-            (11, c.uid as usize),
-            (12, c.euid as usize),
-            (13, c.gid as usize),
-            (14, c.egid as usize),
+            (11, cell::uid(c.uid) as usize),
+            (12, cell::uid(c.euid) as usize),
+            (13, cell::gid(c.gid) as usize),
+            (14, cell::gid(c.egid) as usize),
             (23, 0),
             (25, random),
             (26, hw2),
@@ -326,6 +331,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
     let own = Arc::new(Mutex::new(files.lock().clone()));
     let closed = own.lock().exec();
     let before = t.files.lock().replace(own);
+    closed.iter().for_each(crate::net::flight::closed);
     drop(closed);
     drop(before);
     drop(files);
@@ -391,7 +397,7 @@ pub fn init(f: &mut TrapFrame) {
         "TERM=linux",
     ];
     let env = env.iter().map(|s| s.as_bytes().to_vec()).collect();
-    let r = fs::at(path).and_then(|d| exec(f, d, path.as_bytes().to_vec(), argv, env));
+    let r = fs::at(path).and_then(|d| exec(f, d, path.as_bytes().to_vec(), argv, env, None));
     if let Err(e) = r {
         println!("cannot start {}: error {}", path, e.0);
         arch::power_off(103);

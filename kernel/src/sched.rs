@@ -1,7 +1,12 @@
-//! Which thread runs next, and where. All processors take from one queue.
+//! Which thread runs next, and where. All processors take from the same queues.
 //! Threads are ordered by the processor time they have used, so one that slept
 //! is served before one that computes.
+//!
+//! There are two levels. A cell counts like one single thread outside, however
+//! many it has: all of them together make its time. Which of them runs when it
+//! is the cell's turn is settled by a queue of its own.
 use crate::arch;
+use crate::cell::Cell;
 use crate::proc::Thread;
 use crate::smp::{self, Cpu};
 use crate::sync::{Global, Var, HELD};
@@ -18,9 +23,40 @@ pub enum State {
 const SLICE: u64 = 4_000_000;
 const BONUS: u64 = 3_000_000;
 
-static QUEUE: Global<BTreeMap<(u64, u64), Arc<Thread>>> = Global::new(BTreeMap::new());
+/// Threads that want to run, by the time they have had.
+pub struct Queue {
+    threads: BTreeMap<(u64, u64), Arc<Thread>>,
+    min: u64, // of the last one taken: where new ones begin
+}
+impl Queue {
+    pub const fn new() -> Queue {
+        Queue { threads: BTreeMap::new(), min: 0 }
+    }
+    /// The first thread that may run on a processor. In a cell not all are
+    /// looked at: it could have thousands that may not.
+    fn first(&self, cpu: usize, most: usize) -> Option<(u64, u64)> {
+        self.threads.iter().take(most).find(|(_, t)| t.allowed(cpu)).map(|(k, _)| *k)
+    }
+}
+/// What the scheduler knows about a cell.
+pub struct Share {
+    queue: Global<Queue>,
+    vrun: Var<u64>, // at the level of the threads outside
+    used: Var<u64>, // nanoseconds
+}
+impl Share {
+    pub const fn new() -> Share {
+        Share { queue: Global::new(Queue::new()), vrun: Var::new(0), used: Var::new(0) }
+    }
+    pub fn used(&self) -> u64 {
+        self.used.get()
+    }
+}
+static OUTSIDE: Global<Queue> = Global::new(Queue::new());
+/// The cells that have threads in their queue.
+static READY: Global<alloc::vec::Vec<Arc<Cell>>> = Global::new(alloc::vec::Vec::new());
+static WAITING: Var<usize> = Var::new(0); // threads in all queues
 static SEQ: Global<u64> = Global::new(0);
-static MIN: Var<u64> = Var::new(0);
 
 #[inline]
 pub fn current() -> &'static Thread {
@@ -33,8 +69,13 @@ pub fn current_arc() -> Arc<Thread> {
 pub fn try_current() -> Option<&'static Thread> {
     smp::me().current.get().as_deref()
 }
-pub fn running() -> usize {
-    QUEUE.get().len() + smp::all().iter().filter(|c| c.current.get().as_ref().is_some_and(|t| !t.is_idle())).count()
+/// How many threads run or want to, of a cell or (0) of all.
+pub fn running(cell: Option<&Cell>) -> usize {
+    let on = smp::all().iter().filter_map(|c| c.current.get().as_ref()).filter(|t| !t.is_idle() && cell.is_none_or(|c| t.proc.cell_id() == c.id)).count();
+    cell.map_or(WAITING.get(), |c| c.share.queue.get().threads.len()) + on
+}
+pub fn waiting() -> usize {
+    WAITING.get()
 }
 pub fn switches() -> u64 {
     smp::all().iter().map(|c| c.switches.get()).sum()
@@ -44,10 +85,48 @@ pub fn idle_ns(c: &Cpu) -> u64 {
     c.idle.get().as_ref().map_or(0, |t| t.cpu_ns())
 }
 
+/// The queue a thread belongs to.
+fn queue(t: &Thread) -> &mut Queue {
+    t.proc.cell().map_or_else(|| OUTSIDE.get(), |c| c.share.queue.get())
+}
 fn enqueue(t: &Arc<Thread>) {
     *SEQ.get() += 1;
     t.queued.set(true);
-    QUEUE.get().insert((t.vrun.get(), *SEQ.get()), t.clone());
+    WAITING.set(WAITING.get() + 1);
+    let q = queue(t);
+    if let Some(c) = t.proc.cell() {
+        if q.threads.is_empty() {
+            READY.get().push(c.clone());
+        }
+    }
+    q.threads.insert((t.vrun.get(), *SEQ.get()), t.clone());
+}
+/// Takes the thread out that should run next on a processor.
+fn take(cpu: usize) -> Option<Arc<Thread>> {
+    let outside = OUTSIDE.get().first(cpu, usize::MAX);
+    let cells = READY.get().iter().enumerate().filter_map(|(i, c)| c.share.queue.get().first(cpu, 64).map(|k| (c.share.vrun.get(), i, k)));
+    let (vrun, t) = match (outside, cells.min()) {
+        (o, Some((vrun, i, k))) if o.is_none_or(|o| vrun < o.0) => {
+            let c = &READY.get()[i];
+            let q = c.share.queue.get();
+            let t = q.threads.remove(&k)?;
+            q.min = q.min.max(k.0);
+            // Paid before it runs, so that other processors do not all turn to
+            // the same cell. `account` settles it.
+            c.share.vrun.set(vrun + SLICE);
+            t.prepaid.set(SLICE);
+            if q.threads.is_empty() {
+                drop(READY.get().swap_remove(i));
+            }
+            (vrun, t)
+        }
+        (Some(k), _) => (k.0, OUTSIDE.get().threads.remove(&k)?),
+        (None, _) => return None,
+    };
+    OUTSIDE.get().min = OUTSIDE.get().min.max(vrun);
+    WAITING.set(WAITING.get() - 1);
+    t.queued.set(false);
+    Some(t)
 }
 /// Finds a processor for a thread that was just put in the queue: one with
 /// nothing to do, or, if `push`, one whose thread has had more than this one.
@@ -59,10 +138,18 @@ fn offer(t: &Thread, push: bool) {
     }
     let now = time::now();
     let busy = || smp::all().iter().filter(|c| t.allowed(c.id.get())).filter_map(|c| c.current.get().as_deref().filter(|r| !r.is_idle()).map(|r| (c, r)));
-    let had = |r: &Thread| r.vrun.get() + now.saturating_sub(r.started.get());
     if push {
+        let mine = t.proc.cell();
+        let had = |r: &Thread| {
+            let since = now.saturating_sub(r.started.get());
+            match (mine, r.proc.cell()) {
+                // In the same cell the two are compared, else what they are part of.
+                (a, b) if a.map(|c| c.id) == b.map(|c| c.id) => (r.vrun.get() + since).saturating_sub(t.vrun.get()),
+                (a, b) => (b.map_or(r.vrun.get(), |c| c.share.vrun.get()) + since).saturating_sub(a.map_or(t.vrun.get(), |c| c.share.vrun.get())),
+            }
+        };
         if let Some((c, r)) = busy().max_by_key(|(_, r)| had(r)) {
-            if had(r) > t.vrun.get() {
+            if had(r) > 0 {
                 c.resched.set(true);
                 return smp::kick(c);
             }
@@ -83,7 +170,10 @@ pub fn wake(t: &Arc<Thread>) {
     if t.queued.get() || t.cpu.get().is_some() {
         return; // it is still on its way to sleep
     }
-    t.vrun.set(t.vrun.get().max(MIN.get().saturating_sub(BONUS)));
+    t.vrun.set(t.vrun.get().max(queue(t).min.saturating_sub(BONUS)));
+    if let Some(c) = t.proc.cell() {
+        c.share.vrun.set(c.share.vrun.get().max(OUTSIDE.get().min.saturating_sub(BONUS)));
+    }
     enqueue(t);
     offer(t, true);
 }
@@ -97,7 +187,8 @@ pub fn poke(t: &Arc<Thread>) {
 }
 /// Starts a new thread.
 pub fn start(t: &Arc<Thread>) {
-    t.vrun.set(current().vrun.get().max(MIN.get()));
+    let kin = current().proc.cell_id() == t.proc.cell_id();
+    t.vrun.set(queue(t).min.max(if kin { current().vrun.get() } else { 0 }));
     enqueue(t);
     offer(t, false);
 }
@@ -115,14 +206,14 @@ pub fn set_affinity(t: &Arc<Thread>, mask: u64) {
 }
 pub fn need_resched() -> bool {
     let c = smp::me();
-    c.resched.get() || (!QUEUE.get().is_empty() && time::now() >= c.slice_end.get())
+    c.resched.get() || (WAITING.get() > 0 && time::now() >= c.slice_end.get())
 }
 /// Sets the timer before a program continues. From here on this processor
 /// can be kicked again.
 pub fn arm() {
     let c = smp::me();
     c.kicked.set(false);
-    let mut end = if QUEUE.get().is_empty() { u64::MAX } else { c.slice_end.get() };
+    let mut end = if WAITING.get() == 0 { u64::MAX } else { c.slice_end.get() };
     for k in &current().proc.cpu_clocks {
         if k.get().0 > 0 {
             // Not at once, or the program would never get to run.
@@ -140,6 +231,10 @@ fn account(t: &Thread) {
     t.used.set(t.used.get() + used);
     if t.is_idle() {
         return;
+    }
+    if let Some(c) = t.proc.cell() {
+        c.share.vrun.set((c.share.vrun.get() + used).saturating_sub(t.prepaid.replace(0)));
+        c.share.used.set(c.share.used.get() + used);
     }
     t.vrun.set(t.vrun.get() + used * WEIGHT[(t.proc.nice.get() + 20) as usize] as u64 / 1024);
     crate::signal::cpu_clocks(&t.proc, used);
@@ -169,14 +264,16 @@ const WEIGHT: [u32; 40] = {
 };
 /// Lets others run; the caller stays runnable.
 pub fn yield_now(last: bool) {
+    smp::let_in();
+    time::look();
     let t = current_arc();
     account(&t);
     if last {
-        if let Some((k, _)) = QUEUE.get().last_key_value() {
+        if let Some((k, _)) = queue(&t).threads.last_key_value() {
             t.vrun.set(t.vrun.get().max(k.0));
         }
     }
-    if !QUEUE.get().is_empty() || !t.allowed(smp::me().id.get()) {
+    if WAITING.get() > 0 || !t.allowed(smp::me().id.get()) {
         enqueue(&t);
         offer(&t, false);
     }
@@ -207,6 +304,10 @@ pub fn block(deadline: Option<u64>) {
     if current().proc.stopping.get() {
         crate::proc::stands(&current().proc);
     }
+    // A chain of threads that wake each other inside the kernel would never
+    // leave it.
+    smp::let_in();
+    time::look();
     if current().state.get() == State::Sleeping {
         pick();
     }
@@ -222,13 +323,8 @@ fn pick() {
     let c = smp::me();
     c.resched.set(false);
     let me = current_arc();
-    let first = QUEUE.get().iter().find(|(_, t)| t.allowed(c.id.get())).map(|(k, _)| *k);
-    let next = match first.and_then(|k| QUEUE.get().remove(&k)) {
-        Some(t) => {
-            MIN.set(MIN.get().max(first.unwrap().0));
-            t.queued.set(false);
-            t
-        }
+    let next = match take(c.id.get()) {
+        Some(t) => t,
         None if me.state.get() == State::Running && !me.queued.get() => me.clone(),
         None => c.idle.get().clone().expect("idle thread"),
     };
@@ -277,6 +373,11 @@ pub fn idle() -> ! {
         smp::enter();
         c.waiting.set(false);
     }
+}
+/// The running thread is in a cell from now on, as its first.
+pub fn enter_cell(c: &Cell) {
+    account(current());
+    c.share.vrun.set(current().vrun.replace(0).max(OUTSIDE.get().min));
 }
 /// Starts the other processors and the first process. The start of the kernel
 /// becomes this processor's idle thread.

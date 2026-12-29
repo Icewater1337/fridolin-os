@@ -6,7 +6,8 @@
 //	init=/sbin/init args=job,ZWNobyBoaQo=        only that command: what most checks use
 //	init=/sbin/init args=shell                   only a shell
 //
-// Called by its other name, sys, it tells the running one what to do.
+// Called by another name it is something else: sys tells the running one what to
+// do, bwrap starts a program in a cell.
 package main
 
 import (
@@ -22,6 +23,9 @@ import (
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == "bwrap" {
+		os.Exit(cellMain(os.Args[1:]))
+	}
 	if os.Getpid() != 1 || filepath.Base(os.Args[0]) == "sys" {
 		os.Exit(ask(os.Args[1:]))
 	}

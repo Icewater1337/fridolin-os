@@ -1,6 +1,7 @@
 //! Calls about files and their names.
 use super::*;
 use crate::arch::{O_DIRECTORY, O_NOFOLLOW};
+use crate::cell;
 use crate::fs::locks::{self, Lock, Owner};
 use crate::fs::{self, notify, pipe as pipes, ram::Ram, Attr, Found, New, Rename, Spot, Stat, S_IFDIR, S_IFMT, S_IFREG};
 use crate::mm::{space, PAGE};
@@ -120,6 +121,7 @@ pub fn close(fd: i32) -> Res {
     let t = sched::current();
     let f = t.files().lock().take(fd)?;
     locks::closed(&f, t.proc.pid);
+    crate::net::flight::closed(&f);
     Ok(0)
 }
 pub fn close_range(first: usize, last: usize, flags: u32) -> Res {
@@ -136,6 +138,9 @@ pub fn close_range(first: usize, last: usize, flags: u32) -> Res {
     for n in nums {
         if (n as usize) < first || n as usize > last {
             continue;
+        }
+        if n % 64 == 0 {
+            crate::smp::rest();
         }
         if flags & 4 != 0 {
             *t.files().lock().cloexec(n)? = true;
@@ -263,7 +268,7 @@ fn range_lock(f: &Arc<File>, cmd: i32, arg: usize) -> Res {
                     user::put(arg, [if c.write { 1i16 } else { 0 }, 0])?;
                     let len = if c.end >= i64::MAX as u64 { 0 } else { (c.end - c.start + 1) as i64 };
                     user::put(arg.wrapping_add(8), [c.start as i64, len])?;
-                    user::put(arg.wrapping_add(24), c.pid)?;
+                    user::put(arg.wrapping_add(24), if c.pid < 0 || proc::process(c.pid).is_some() { c.pid } else { 0 })?;
                 }
                 None => user::put(arg, 2i16)?,
             }
@@ -321,17 +326,17 @@ pub fn pipe(at: usize, flags: u32) -> Res {
     Ok(0)
 }
 pub fn stat(dir: i32, path: usize, out: usize, flags: u32) -> Res {
-    let s = get(dir, path, flags)?.inode.stat();
+    let s = cell::stat(get(dir, path, flags)?.inode.stat());
     user::put(out, arch::stat_bytes(&s))?;
     Ok(0)
 }
 pub fn fstat(fd: usize, out: usize) -> Res {
-    let s = file(fd)?.spot.inode.stat();
+    let s = cell::stat(file(fd)?.spot.inode.stat());
     user::put(out, arch::stat_bytes(&s))?;
     Ok(0)
 }
 pub fn statx(dir: i32, path: usize, flags: u32, _mask: u32, out: usize) -> Res {
-    let s: Stat = get(dir, path, flags)?.inode.stat();
+    let s: Stat = cell::stat(get(dir, path, flags)?.inode.stat());
     let mut b = [0u8; 256];
     let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
     put(0, &0xfffu32.to_le_bytes());
@@ -361,7 +366,10 @@ pub fn statfs(path: Option<usize>, fd: usize, out: usize) -> Res {
         Some(p) => path_only(p)?,
         None => file(fd)?.spot.clone(),
     };
-    let (total, free) = d.inode.blocks().unwrap_or((crate::mm::frame::total_pages() as u64, crate::mm::frame::free_pages() as u64));
+    let (total, free) = d.inode.blocks().unwrap_or_else(|| {
+        let (t, f) = crate::mm::frame::for_files();
+        (t as u64, f as u64)
+    });
     let v: [u64; 15] = [d.inode.fs_type() as u64, 4096, total, free, free, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
     user::put(out, v)?;
     Ok(0)
@@ -401,7 +409,7 @@ pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
             fs::Entry { name: b".".to_vec(), ino: me, mode: S_IFDIR },
             fs::Entry { name: b"..".to_vec(), ino: up, mode: S_IFDIR },
         ];
-        v.extend(f.spot.inode.list()?);
+        v.extend(f.spot.list()?);
         v
     };
     let mut b: Vec<u8> = Vec::new();
@@ -441,7 +449,7 @@ pub fn getcwd(out: usize, size: usize) -> Res {
     if p.cwd.deleted() {
         return Err(ENOENT);
     }
-    let mut s = p.cwd.path(&p.root);
+    let mut s = p.cwd.full(&p.root)?;
     s.push(0);
     if s.len() > size {
         return Err(ERANGE);
@@ -567,6 +575,7 @@ pub fn fchmod(fd: usize, mode: u32) -> Res {
     set_mode(&file(fd)?.spot, mode)
 }
 fn set_owner(d: &Spot, uid: u32, gid: u32) -> Res {
+    let (uid, gid) = (cell::real_uid(uid)?, cell::real_gid(gid)?);
     let c = proc::cred();
     let s = d.inode.stat();
     if !c.has(cap::CHOWN) && (uid != u32::MAX && uid != s.uid || c.fsuid != s.uid || gid != u32::MAX && gid != c.fsgid && !c.groups.contains(&gid)) {

@@ -53,6 +53,7 @@ pub fn start(boot: Boot) -> ! {
     if let Some(n) = option("dump").and_then(|n| n.parse::<u64>().ok()) {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Dump(n))));
     }
+    smp::STAY.set(option("stay").and_then(|n| n.parse().ok()).unwrap_or(0));
     let n = option("cpus").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     sched::run(arch::cpu_count().min(n).clamp(1, smp::MAX));
 }
@@ -66,7 +67,7 @@ impl time::Alarm for Dump {
             let ms = |n: u64| n / 1_000_000;
             println!("processor {}: thread {}, idle {} ms, waited {} ms for the lock", c.id.get(), c.current.get().as_ref().map_or(0, |t| t.tid.get()), ms(sched::idle_ns(c)), ms(c.queued_ns.get()));
         }
-        for p in proc::all() {
+        for p in proc::every() {
             let threads = p.threads.lock().clone();
             for t in threads {
                 let a = t.last_args.get();
@@ -87,7 +88,11 @@ impl time::Alarm for Dump {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    static AGAIN: sync::Var<bool> = sync::Var::new(false);
     arch::irq_off();
+    if AGAIN.replace(true) {
+        arch::power_off(103); // telling about the first one failed
+    }
     arch::stop_others();
     println!("\nKERNEL PANIC on processor {}: {}", smp::me().id.get(), info);
     if let Some(t) = sched::try_current() {

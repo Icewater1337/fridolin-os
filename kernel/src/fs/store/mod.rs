@@ -20,6 +20,7 @@ pub mod tree;
 
 use super::*;
 use crate::arch::crc32c;
+use crate::cell::{self, Cell};
 use crate::dev::disk::{Disk, Group, Op};
 use crate::mm::PAGE;
 use crate::random::{self, Blake};
@@ -158,7 +159,7 @@ impl Volume {
         MOUNTS.lock().iter().any(|m| m.spot() == *d)
     }
     /// Has anybody a file or folder open? `root` is where it is mounted.
-    pub fn in_use(&self, root: &Dentry) -> bool {
+    pub fn in_use(&self, root: &Arc<Dentry>) -> bool {
         root.prune(); // the first time it only notes who is not used
         while root.prune() > 0 {}
         let mut other = self.inodes.lock().values().filter_map(|w| w.upgrade()).collect::<Vec<_>>();
@@ -374,9 +375,24 @@ impl Store {
     /// All blocks, and those a program can still fill.
     pub fn usage(&self) -> (u64, u64) {
         let free = self.counts.free.get() + self.counts.held.get();
-        (self.disk.blocks(), free.saturating_sub(self.reserve() + self.wanted(0)))
+        let free = free.saturating_sub(self.reserve() + self.wanted(0));
+        (self.disk.blocks(), cell::mine().map_or(free, |c| self.share(c, free).max(0) as u64))
+    }
+    /// How much more a cell may take of what is free. It leaves at least as much
+    /// to the others as it takes, and the last sixteenth of the disk to those
+    /// outside of cells.
+    fn share(&self, c: &Cell, free: u64) -> i64 {
+        let last = (self.disk.blocks() / 16).min(1 << 20);
+        (free as i64 - last as i64 - c.stored.get() / PAGE as i64) / 2
     }
     pub fn has_room(&self, pages: usize, new: bool) -> bool {
+        if let Some(c) = cell::mine().filter(|_| new) {
+            // Nor may it keep the others from changing anything.
+            let free = self.counts.free.get().saturating_sub(self.reserve() + self.wanted(0));
+            if self.share(c, free) < pages as i64 || self.unsaved.get() > most_unsaved() / 4 {
+                return false;
+            }
+        }
         let keep = if new { self.reserve() } else { self.reserve() / 4 };
         !self.dead.get() && !self.counts.full.get() && self.unsaved.get() <= most_unsaved() && self.counts.free.get() >= keep + self.wanted(pages)
     }

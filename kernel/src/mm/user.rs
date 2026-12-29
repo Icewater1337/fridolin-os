@@ -101,18 +101,19 @@ pub struct Buf {
     left: usize,
     more: VecDeque<(usize, usize)>,
     total: usize,
+    busy: usize, // bytes since others could enter the kernel
 }
 impl Buf {
     pub fn user(addr: usize, len: usize) -> Res<Buf> {
         let len = len.min(0x7fff_f000);
         check(addr, len)?;
-        Ok(Buf { kernel: false, at: addr, left: len, more: VecDeque::new(), total: len })
+        Ok(Buf { kernel: false, at: addr, left: len, more: VecDeque::new(), total: len, busy: 0 })
     }
     pub fn iov(addr: usize, count: usize) -> Res<Buf> {
         if count > 1024 {
             return Err(EINVAL);
         }
-        let mut b = Buf { kernel: false, at: 0, left: 0, more: VecDeque::new(), total: 0 };
+        let mut b = Buf { kernel: false, at: 0, left: 0, more: VecDeque::new(), total: 0, busy: 0 };
         for i in 0..count {
             let [base, len] = get::<[usize; 2]>(addr.wrapping_add(i * 16))?;
             if len > isize::MAX as usize {
@@ -130,7 +131,7 @@ impl Buf {
     }
     /// The kernel's own memory. Only for the length of the borrow in the caller.
     pub fn kernel(p: *mut u8, len: usize) -> Buf {
-        Buf { kernel: true, at: p as usize, left: len, more: VecDeque::new(), total: len }
+        Buf { kernel: true, at: p as usize, left: len, more: VecDeque::new(), total: len, busy: 0 }
     }
     fn next(&mut self) {
         while self.left == 0 {
@@ -147,6 +148,11 @@ impl Buf {
         self.left -= n;
         self.total -= n;
         self.next();
+        self.busy += n;
+        if self.busy >= 1 << 18 {
+            self.busy = 0;
+            crate::smp::rest();
+        }
     }
     /// A copy ended early: some of it counts, unless it will be tried again.
     fn broke(&mut self, start: Option<Buf>, done: usize) -> Res<usize> {
@@ -197,7 +203,11 @@ impl Buf {
         }
         Ok(done)
     }
+    /// All of it, for what is taken in one piece. No such thing is large.
     pub fn take_all(&mut self) -> Res<Vec<u8>> {
+        if self.total > 1 << 20 {
+            return Err(EINVAL);
+        }
         let mut v = vec![0u8; self.total];
         let n = self.take(&mut v)?;
         if n < v.len() {

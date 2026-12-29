@@ -103,7 +103,7 @@ fn run(line: &str) -> Res<()> {
             vol.store.sync()?;
             {
                 let _commit = vol.store.commit.take();
-                if vol.in_use(&d) {
+                if vol.in_use(&d.d) {
                     return Err(EBUSY);
                 }
                 unmount(&d.mnt)?;

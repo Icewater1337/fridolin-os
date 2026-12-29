@@ -54,6 +54,21 @@ impl PageTable {
     }
     /// Calls `f` for every used entry in the range, skipping empty tables.
     pub fn each(&self, start: usize, end: usize, mut f: impl FnMut(usize, &mut u64)) {
+        self.walk(start, end, |va, e| {
+            f(va, e);
+            true
+        });
+    }
+    /// How far one gets from `start` with so many used entries.
+    pub fn reach(&self, start: usize, end: usize, most: usize) -> usize {
+        let mut n = 0;
+        self.walk(start, end, |_, _| {
+            n += 1;
+            n <= most
+        })
+    }
+    /// The same while `f` says true. Returns where it stopped.
+    fn walk(&self, start: usize, end: usize, mut f: impl FnMut(usize, &mut u64) -> bool) -> usize {
         let mut va = start;
         'next: while va < end {
             let mut t = self.root;
@@ -69,13 +84,14 @@ impl PageTable {
             let t = table(t);
             let mut i = index(va, 0);
             while i < 512 && va < end {
-                if t[i] != 0 {
-                    f(va, &mut t[i]);
+                if t[i] != 0 && !f(va, &mut t[i]) {
+                    return va;
                 }
                 i += 1;
                 va += PAGE;
             }
         }
+        end
     }
     /// Maps kernel memory with 2 MB pages where possible.
     pub fn map_kernel(&self, mut va: usize, mut pa: PhysAddr, mut len: usize, prot: pte::Kernel) {

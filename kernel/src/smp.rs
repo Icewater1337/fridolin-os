@@ -93,10 +93,25 @@ static TAKEN: AtomicBool = AtomicBool::new(true); // the first processor starts 
 static URGENT: AtomicUsize = AtomicUsize::new(0);
 const TOO_LONG: u64 = 100_000;
 
+/// `stay=N`: tells when somebody had the lock for more than N microseconds.
+pub static STAY: Var<u64> = Var::new(0);
+static SINCE: Var<u64> = Var::new(0);
+
 #[inline]
 pub fn enter() {
     if URGENT.load(Relaxed) != 0 || TAKEN.swap(true, Acquire) {
         enter_slowly();
+    }
+    if STAY.get() != 0 {
+        SINCE.set(arch::now());
+    }
+}
+#[cold]
+fn stayed() {
+    let long = arch::now().saturating_sub(SINCE.get()) / 1000;
+    if long > STAY.get() {
+        let t = me().current.get().as_ref().expect("a thread");
+        println!("stay: {} us, process {} of cell {}, thread {}, call {} {:x?}{}", long, t.proc.pid, t.proc.cell_id(), t.tid.get(), t.last_call.get(), t.last_args.get(), if t.dying.get() { ", ending" } else { "" });
     }
 }
 #[cold]
@@ -126,14 +141,24 @@ fn enter_slowly() {
 #[inline]
 pub fn leave() {
     assert!(*HELD.get() == 0, "left the kernel with a lock held");
+    if STAY.get() != 0 {
+        stayed();
+    }
     TAKEN.store(false, Release);
 }
 
 /// Lets a processor in that waits, if there is one.
 pub fn let_in() {
-    if URGENT.load(Relaxed) != 0 {
+    if URGENT.load(Relaxed) != 0 || STAY.get() != 0 {
         leave();
         enter();
+    }
+}
+
+/// The same in the middle of long work that may also be done with a lock held.
+pub fn rest() {
+    if *HELD.get() == 0 {
+        let_in();
     }
 }
 

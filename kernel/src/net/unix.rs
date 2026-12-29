@@ -11,7 +11,7 @@ use alloc::sync::Weak;
 struct Datagram {
     data: Vec<u8>,
     from: Vec<u8>,
-    files: Vec<Arc<File>>,
+    files: Files,
     peer: Peer,
 }
 enum Role {
@@ -24,6 +24,7 @@ struct Inbox {
     q: Mutex<(VecDeque<Datagram>, bool)>, // and: closed
     can_read: WaitQueue,
     can_write: WaitQueue,
+    carrying: Var<usize>, // how many of them have files with them
 }
 pub struct Unix {
     kind: i32,
@@ -42,7 +43,7 @@ pub struct Unix {
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
 enum Key {
     File(usize),
-    Abstract(Vec<u8>),
+    Abstract(u16, Vec<u8>), // every cell has names of its own
 }
 type Entry = (Weak<Unix>, Option<Arc<dyn fs::Inode>>);
 static BOUND: Mutex<BTreeMap<Key, Entry>> = Mutex::new(BTreeMap::new());
@@ -64,7 +65,7 @@ fn find(addr: &[u8]) -> Res<Arc<Unix>> {
         return Err(EINVAL);
     }
     let key = if name[0] == 0 {
-        Key::Abstract(name.to_vec())
+        Key::Abstract(cell::here(), name.to_vec())
     } else {
         let p = crate::sched::current().place();
         let d = fs::follow(&p, p.cwd.clone(), path_of(name), true)?.get()?;
@@ -73,6 +74,8 @@ fn find(addr: &[u8]) -> Res<Arc<Unix>> {
         if s.mode & S_IFMT != S_IFSOCK {
             return Err(ECONNREFUSED);
         }
+        // Whoever may only read cannot speak to what is there either.
+        d.writable()?;
         Key::File(Arc::as_ptr(&d.inode) as *const u8 as usize)
     };
     BOUND.lock().get(&key).and_then(|e| e.0.upgrade()).ok_or(ECONNREFUSED)
@@ -87,7 +90,7 @@ impl Unix {
             role: Mutex::new(role),
             name: Mutex::new(Vec::new()),
             peer_name: Mutex::new(Vec::new()),
-            inbox: Arc::new(Inbox { q: Mutex::new((VecDeque::new(), false)), can_read: WaitQueue::new(), can_write: WaitQueue::new() }),
+            inbox: Arc::new(Inbox { q: Mutex::new((VecDeque::new(), false)), can_read: WaitQueue::new(), can_write: WaitQueue::new(), carrying: Var::new(0) }),
             to: Mutex::new(None),
             changed: WaitQueue::new(),
             options: Options::new(),
@@ -101,6 +104,21 @@ impl Unix {
             Role::Connected(c) => Some(c.clone()),
             _ => None,
         }
+    }
+    /// Shows the files that wait to be received here, or at a connection that
+    /// waits to be accepted. Whoever takes them out takes all.
+    pub fn carries(&self, f: &mut dyn FnMut(&mut Files)) {
+        if let Some(c) = self.conn() {
+            c.carries(f);
+        }
+        if self.inbox.carrying.get() > 0 {
+            self.inbox.q.lock().0.iter_mut().for_each(|d| f(&mut d.files));
+        }
+        let waiting: Vec<Arc<Unix>> = match &*self.role.lock() {
+            Role::Listening { waiting, .. } => waiting.iter().cloned().collect(),
+            _ => return,
+        };
+        waiting.iter().for_each(|w| w.carries(f));
     }
     fn packets(&self) -> bool {
         self.kind != STREAM
@@ -119,6 +137,9 @@ impl Unix {
             }
             if q.0.len() >= 512 {
                 return Err(EAGAIN);
+            }
+            if d.as_ref().is_some_and(|d| !d.files.is_empty()) {
+                to.carrying.set(to.carrying.get() + 1);
             }
             q.0.extend(d.take());
             Ok(())
@@ -159,7 +180,7 @@ impl Socket for Unix {
             name.extend_from_slice(format!("{:05x}", fs::new_ino()).as_bytes());
         }
         let (key, inode) = if name[0] == 0 {
-            (Key::Abstract(name.clone()), None)
+            (Key::Abstract(cell::here(), name.clone()), None)
         } else {
             let p = crate::sched::current().place();
             let found = fs::follow(&p, p.cwd.clone(), path_of(&name), false)?;
@@ -291,7 +312,11 @@ impl Socket for Unix {
                     r.flags |= MSG_TRUNC;
                 }
                 if flags & MSG_PEEK == 0 {
-                    r.files = core::mem::take(&mut d.files);
+                    let files = core::mem::take(&mut d.files);
+                    if !files.is_empty() {
+                        i.carrying.set(i.carrying.get() - 1);
+                        r.files = files.land();
+                    }
                     q.0.pop_front();
                 }
                 Ok(r)
@@ -407,6 +432,7 @@ impl Ops for Unix {
         let left = {
             let mut q = self.inbox.q.lock();
             q.1 = true;
+            self.inbox.carrying.set(0);
             core::mem::take(&mut q.0)
         };
         drop(left);

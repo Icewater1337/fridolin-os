@@ -1,6 +1,10 @@
-//! Physical memory: a buddy allocator, and counted references to frames.
+//! Physical memory: a buddy allocator, counted references to frames, and whose
+//! they are: what a cell takes up counts for it, wherever in the kernel that is.
 use super::PAGE;
 use crate::arch::{phys_to_virt, PhysAddr};
+use crate::cell::MOST;
+use crate::proc::Thread;
+use crate::sched;
 use crate::sync::Global;
 use core::ptr;
 
@@ -13,7 +17,32 @@ const NEVER: u32 = 1 << 31;
 #[derive(Clone, Copy)]
 struct Info {
     refs: u32,
+    owner: u16,     // the cell that pays for this frame, 0 if none does
     free_order: u8, // order + 1 when this frame heads a free block
+    class: u8,      // of a page the heap hands out in pieces, plus 1
+}
+/// The same for a page of the heap. Nobody counts references to those.
+#[repr(C)]
+pub struct Shelf {
+    pub pieces: u32,
+    pub owner: u16,
+    free_order: u8,
+    pub class: u8,
+}
+impl Shelf {
+    /// How many pieces are in use, and the first that is not (from 1, 0 is none).
+    pub fn used(&self) -> u16 {
+        (self.pieces >> 16) as u16
+    }
+    pub fn first(&self) -> u16 {
+        self.pieces as u16
+    }
+    pub fn set(&mut self, used: u16, first: u16) {
+        self.pieces = (used as u32) << 16 | first as u32;
+    }
+}
+pub fn shelf(page: u32) -> &'static mut Shelf {
+    unsafe { &mut *(&raw mut A.get().info[page as usize] as *mut Shelf) }
 }
 #[repr(C)]
 struct Link {
@@ -29,6 +58,104 @@ struct Alloc {
     nhot: usize,
 }
 static A: Global<Alloc> = Global::new(Alloc { info: &mut [], heads: [0; MAX_ORDER], free: 0, total: 0, hot: [0; HOT], nhot: 0 });
+
+// ---- who pays ----
+/// Pages of each cell, and how many it may have.
+static USED: Global<[usize; MOST]> = Global::new([0; MOST]);
+static LIMIT: Global<[usize; MOST]> = Global::new([usize::MAX; MOST]);
+/// The cell that pays for what the running thread takes now.
+#[inline]
+pub fn payer() -> u16 {
+    sched::try_current().map_or(0, |t| t.pays.get())
+}
+pub fn used(cell: u16) -> usize {
+    USED.get()[cell as usize]
+}
+pub fn limit(cell: u16) -> usize {
+    LIMIT.get()[cell as usize]
+}
+pub fn set_limit(cell: u16, pages: usize) {
+    LIMIT.get()[cell as usize] = pages;
+}
+/// While this lives the machine pays, not the cell: for what others have use of
+/// as well and what goes when memory gets short, and in an interrupt, which only
+/// happens to meet the thread that runs.
+pub struct NoCharge(Option<(&'static Thread, u16)>);
+pub fn no_charge() -> NoCharge {
+    NoCharge(sched::try_current().map(|t| (t, t.pays.replace(0))))
+}
+impl Drop for NoCharge {
+    fn drop(&mut self) {
+        if let Some((t, cell)) = self.0 {
+            t.pays.set(cell);
+        }
+    }
+}
+/// So much stays free of what cells may take. Those outside have it for
+/// themselves, down to their own reserve, which is for the kernel's heap.
+fn floor() -> usize {
+    (total_pages() / 32).clamp(2048, 65536)
+}
+fn reserve() -> usize {
+    (total_pages() / 256).clamp(1024, 65536)
+}
+/// Must something end before the caller may go on? The heap never says no, so
+/// this is asked on the way into the kernel and out of it.
+#[inline]
+pub fn too_much() -> bool {
+    let cell = payer();
+    if cell == 0 { free_pages() < 2 * reserve() && used(0) < total_pages() / 2 } else { used(cell) > limit(cell) || free_pages() < floor() / 2 }
+}
+/// Is a cell at its own limit, whatever the machine has?
+pub fn full(cell: u16) -> bool {
+    used(cell) >= limit(cell)
+}
+/// Is there memory for a further page?
+pub fn enough(cell: u16) -> bool {
+    !full(cell) && free_pages() >= if cell == 0 { reserve() } else { floor() }
+}
+/// The machine as the caller sees it: all of its memory, and what is free.
+pub fn seen() -> (usize, usize) {
+    match crate::cell::here() {
+        0 => (total_pages(), free_pages()),
+        c => (limit(c).min(total_pages()), limit(c).saturating_sub(used(c)).min(free_pages())),
+    }
+}
+/// Files in memory leave a part of a cell's share to its programs. How much
+/// they may take, and how much of that is left.
+pub fn for_files() -> (usize, usize) {
+    let (all, free) = seen();
+    let keep = if crate::cell::here() == 0 { 0 } else { all / 8 };
+    (all - keep, free.saturating_sub(keep))
+}
+/// This frame is of use to all now, no matter who got it.
+pub fn disown(pa: PhysAddr) {
+    let i = &mut A.get().info[pa / PAGE];
+    if i.owner != 0 {
+        USED.get()[i.owner as usize] -= 1;
+        USED.get()[0] += 1;
+        i.owner = 0;
+    }
+}
+/// What cells that are gone left behind belongs to nobody. Slow: looks at all of
+/// the memory.
+pub fn sweep(gone: impl Fn(u16) -> bool) {
+    let a = A.get();
+    for page in 1..a.info.len() {
+        let i = a.info[page];
+        if i.owner == 0 || !gone(i.owner) {
+            continue;
+        }
+        let mark = || A.get().info[page].owner = 0;
+        if i.class != 0 {
+            super::heap::disown(page as u32, mark);
+        } else {
+            mark();
+        }
+        USED.get()[i.owner as usize] -= 1;
+        USED.get()[0] += 1;
+    }
+}
 
 fn link(pa: usize) -> &'static mut Link {
     unsafe { &mut *(phys_to_virt(pa) as *mut Link) }
@@ -131,6 +258,7 @@ pub fn lend(pa: PhysAddr, pages: usize) {
     for i in &mut A.get().info[pa / PAGE..pa / PAGE + pages] {
         i.refs = 1;
     }
+    USED.get()[0] += pages;
 }
 pub fn free_pages() -> usize {
     A.get().free + A.get().nhot
@@ -138,8 +266,17 @@ pub fn free_pages() -> usize {
 pub fn total_pages() -> usize {
     A.get().total
 }
-/// 2^order frames in a row; not counted.
+/// 2^order frames in a row, without counted references.
 pub fn alloc_block(order: usize) -> Option<PhysAddr> {
+    let pa = take(order)?;
+    let cell = payer();
+    USED.get()[cell as usize] += 1 << order;
+    if cell != 0 {
+        A.get().info[pa / PAGE..][..1 << order].iter_mut().for_each(|i| i.owner = cell);
+    }
+    Some(pa)
+}
+fn take(order: usize) -> Option<PhysAddr> {
     let a = A.get();
     if order == 0 && a.nhot > 0 {
         a.nhot -= 1;
@@ -159,6 +296,10 @@ pub fn free_block(pa: PhysAddr, order: usize) {
     let a = A.get();
     let i = a.info[pa / PAGE];
     assert!(i.refs == 0 && i.free_order == 0, "frame {:#x} given back wrongly: {:#x} references, order {}", pa, i.refs, i.free_order);
+    USED.get()[i.owner as usize] -= 1 << order;
+    if i.owner != 0 {
+        a.info[pa / PAGE..][..1 << order].iter_mut().for_each(|i| i.owner = 0);
+    }
     if order == 0 {
         if a.nhot == HOT {
             for _ in 0..HOT / 2 {
@@ -177,8 +318,9 @@ pub fn free_block(pa: PhysAddr, order: usize) {
 pub struct Frame(PhysAddr);
 impl Frame {
     pub fn new() -> Option<Frame> {
-        // Keep a reserve so that the kernel's own heap does not run dry.
-        if free_pages() < (total_pages() / 256).clamp(1024, 65536) {
+        // Keep a reserve so that the kernel's own heap does not run dry, and for
+        // those outside of cells a larger one.
+        if !enough(payer()) {
             return None;
         }
         let pa = alloc_block(0)?;
@@ -188,6 +330,7 @@ impl Frame {
     /// From the reserve, for work that frees memory in the end or must not stop
     /// half way. The caller limits how many there are at a time.
     pub fn spare() -> Frame {
+        let _all = no_charge();
         let pa = alloc_block(0).expect("memory for the kernel");
         A.get().info[pa / PAGE].refs = 1;
         Frame(pa)

@@ -141,6 +141,7 @@ struct State {
     heard: u64,
     keep_tries: u32,
     due: Due,
+    cell: u16, // whose memory this takes
 }
 /// The curve of RFC 9438, in packets and milliseconds.
 #[derive(Default, Clone, Copy)]
@@ -165,15 +166,15 @@ pub struct Tcb {
     me: Weak<Tcb>,
 }
 static ALL: Mutex<BTreeMap<(Addr, Addr), Arc<Tcb>>> = Mutex::new(BTreeMap::new());
-/// What all connections together should keep at most.
-fn budget() -> usize {
-    crate::mm::frame::total_pages() * crate::mm::PAGE / 4
+/// What all connections of a cell, or all outside of them, should keep at most.
+fn budget(cell: u16) -> usize {
+    crate::mm::frame::total_pages() * crate::mm::PAGE / if cell == 0 { 4 } else { 16 }
 }
 /// How much one connection may keep right now.
-fn share() -> usize {
-    match kept() {
-        k if k > budget() => 16 << 10,
-        k if k > budget() / 2 => 64 << 10,
+fn share(cell: u16) -> usize {
+    match kept(cell) {
+        k if k > budget(cell) => 16 << 10,
+        k if k > budget(cell) / 2 => 64 << 10,
         _ => MOST,
     }
 }
@@ -308,7 +309,7 @@ pub fn input(p: &Packet) -> Option<()> {
         return Some(());
     }
     let first = h.is(SYN) && !h.is(ACK) && !h.is(RST);
-    match first.then(|| inet::listener(&here)).flatten() {
+    match first.then(|| inet::listener(&here, 0)).flatten() {
         Some(l) => {
             if l.has_room() {
                 Tcb::answer(here, there, &h, &l);
@@ -366,7 +367,7 @@ pub fn uses(port: u16) -> bool {
 }
 
 impl State {
-    fn new(phase: Phase, iss: u32, stamp_off: u32) -> State {
+    fn new(phase: Phase, iss: u32, stamp_off: u32, cell: u16) -> State {
         let now = time::now();
         State {
             phase,
@@ -376,7 +377,7 @@ impl State {
             nxt: 0,
             end: 1,
             fin: false,
-            out: Bytes::new(),
+            out: Bytes::new(cell),
             segs: VecDeque::new(),
             wnd: 1,
             wnd_most: 0,
@@ -405,7 +406,8 @@ impl State {
             rcv: 0,
             told: 0,
             unread: 0,
-            data: Bytes::new(),
+            data: Bytes::new(cell),
+            cell,
             later: Vec::new(),
             their_fin: None,
             ack_now: false,
@@ -460,11 +462,11 @@ impl State {
     /// The whole room for data that arrives, read or not.
     fn room(&self, options: &Options) -> usize {
         let wish = options.number(1, 8).map_or(MOST, |n| 2 * n.max(1152) as usize);
-        wish.min(share())
+        wish.min(share(self.cell))
     }
     /// How much may wait to be sent.
     fn queue(&self) -> usize {
-        (2 * self.cwnd + (64 << 10)).clamp(128 << 10, MOST).min(share())
+        (2 * self.cwnd + (64 << 10)).clamp(128 << 10, MOST).min(share(self.cell))
     }
     fn queued(&self) -> usize {
         (self.end - self.una.max(1).min(self.end)) as usize
@@ -486,7 +488,9 @@ impl Tcb {
     fn make(here: Addr, there: Addr, phase: Phase, options: Arc<Options>, parent: Weak<inet::Tcp>) -> Arc<Tcb> {
         let clock = (time::now() / 4000) as u32; // as RFC 6528 wants it
         let iss = secret(&here, &there, 0).wrapping_add(clock);
-        let s = State::new(phase, iss, secret(&here, &there, 1));
+        // Who is called is outside of all cells.
+        let cell = if phase == SynSent { crate::cell::here() } else { 0 };
+        let s = State::new(phase, iss, secret(&here, &there, 1), cell);
         Arc::new_cyclic(|me| Tcb { here, there, s: Mutex::new(s), can_read: WaitQueue::new(), can_write: WaitQueue::new(), options, timer: Var::new(None), parent, called: phase == SynReceived, me: me.clone() })
     }
     fn join(self: &Arc<Self>) -> Res<()> {
@@ -1187,7 +1191,8 @@ impl Tcb {
             let b = a + data.len() as u64;
             let at = s.unread + (a - s.rcv) as usize;
             // With memory short, what came early goes first: it comes again.
-            let full = kept() > if a == s.rcv { budget() / 2 * 3 } else { budget() };
+            let most = budget(s.cell);
+            let full = kept(s.cell) > if a == s.rcv { most / 2 * 3 } else { most };
             if data.is_empty() || full || !s.data.put(at, data) {
                 s.ack_now = true;
             } else if a == s.rcv {

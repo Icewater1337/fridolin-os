@@ -1,5 +1,6 @@
 //! Processes and threads: how they start, end, and are waited for.
 use crate::arch::{self, TrapFrame};
+use crate::cell::{self, Cell};
 use crate::errno::*;
 use crate::fs::{FdTable, Place, Spot, Stat};
 use crate::mm::frame::Frame;
@@ -71,6 +72,10 @@ pub mod cap {
 }
 pub const ALL_CAPS: u64 = (1 << 41) - 1;
 impl Cred {
+    /// A user without any rights, and without a way to get some.
+    pub fn plain(uid: u32, gid: u32) -> Cred {
+        Cred { uid, euid: uid, suid: uid, fsuid: uid, gid, egid: gid, sgid: gid, fsgid: gid, groups: Vec::new(), effective: 0, permitted: 0, inheritable: 0, ambient: 0, bounding: 0, bits: 0 }
+    }
     pub fn has(&self, right: u32) -> bool {
         self.effective >> right & 1 != 0
     }
@@ -214,6 +219,7 @@ pub struct Thread {
     pub last: Var<usize>,        // and was on before
     pub affinity: Var<u64>,      // may be on
     pub vrun: Var<u64>,
+    pub prepaid: Var<u64>, // by its cell, for the slice it has now
     pub used: Var<u64>,
     pub started: Var<u64>,
     // processor state
@@ -226,6 +232,8 @@ pub struct Thread {
     pub space: Mutex<Option<Arc<Space>>>,
     pub root: Var<usize>,
     pub files: Mutex<Option<Arc<Mutex<FdTable>>>>,
+    /// Files nobody received, on the way out: see `net::flight`.
+    pub leaving: Mutex<Option<Vec<Arc<crate::fs::File>>>>,
     pub place: Mutex<Arc<Mutex<Place>>>,
     pub hand: Mutex<Arc<Mutex<Handlers>>>,
     pub cred: Mutex<Arc<Cred>>,
@@ -249,6 +257,9 @@ pub struct Thread {
     pub death_signal: Var<i32>,
     pub no_new_privs: Var<bool>,
     job: Mutex<Option<Job>>, // of a thread that never becomes a program
+    pub task: Mutex<Option<cell::Task>>,
+    /// The cell that pays for the memory this thread takes, 0 for none.
+    pub pays: Var<u16>,
 }
 type Job = Box<dyn FnOnce() + Send>;
 #[derive(Clone, Copy)]
@@ -288,6 +299,8 @@ pub struct Process {
     pub pending: Mutex<Pending>,
     pub group_code: Var<Option<i32>>,
     pub status: Var<Option<i32>>, // set once it has ended
+    /// Has locked parts of files.
+    pub locks: Var<bool>,
     forking: Var<u32>, // calls under way that make a child
     missed: Mutex<Vec<Info>>, // and what a whole group was sent meanwhile
     pub stopped: Var<Option<i32>>,
@@ -307,19 +320,45 @@ pub struct Process {
     pub reaper: Var<bool>,
     pub dumpable: Var<i32>,
     pub oom_adj: Var<i32>,
+    /// Below this only somebody with the right RESOURCE sets it.
+    pub oom_least: Var<i32>,
     pub timers: Mutex<signal::Timers>,
     pub did_exec: Var<bool>,
     pub nice: Var<i32>,
     pub policy: Var<(i32, i32)>, // as asked for; all threads are treated alike
     /// setitimer for processor time: what is left and the interval.
     pub cpu_clocks: [Var<(u64, u64)>; 2],
+    cell: Global<Option<Arc<Cell>>>, // set once
 }
 impl Process {
+    #[inline]
+    pub fn cell(&self) -> Option<&Arc<Cell>> {
+        self.cell.get().as_ref()
+    }
+    pub fn cell_id(&self) -> u16 {
+        self.cell().map_or(0, |c| c.id)
+    }
+    pub fn set_cell(&self, c: Arc<Cell>) {
+        let was = self.cell.get().replace(c);
+        assert!(was.is_none(), "out of one cell into another");
+    }
+    /// How much would its end give back? In pages, and as far as it says itself
+    /// that it does or does not matter (oom_score_adj).
+    pub fn weight(&self) -> usize {
+        let rss = self.space().map_or(0, |s| s.inner.lock().rss);
+        rss * (1000 + self.oom_adj.get()).max(0) as usize / 1000
+    }
     pub fn cpu_ns(&self) -> u64 {
         self.used_dead.get() + self.threads.lock().iter().map(|t| t.cpu_ns()).sum::<u64>()
     }
+    /// The parent, as the caller sees it. One it does not see, or that is gone
+    /// for good, counts as the first process.
     pub fn parent_pid(&self) -> i32 {
-        self.parent.lock().upgrade().map_or(0, |p| p.pid)
+        match self.parent.lock().upgrade() {
+            Some(p) if cell::sees(&p) => p.pid,
+            None if self.cell().is_none() => 0,
+            _ => 1,
+        }
     }
     pub fn leader(&self) -> Option<Arc<Thread>> {
         let t = self.threads.lock();
@@ -377,17 +416,27 @@ static NEXT: Global<i32> = Global::new(1);
 pub static FORKS: Var<u64> = Var::new(0);
 pub const PID_MAX: i32 = 4_194_304;
 
+/// Those the caller sees. For the kernel's own needs there are the three below.
 pub fn thread(tid: i32) -> Option<Arc<Thread>> {
-    THREADS.lock().get(&tid).cloned()
+    any_thread(tid).filter(|t| cell::sees(&t.proc))
 }
 pub fn process(pid: i32) -> Option<Arc<Process>> {
-    PROCESSES.lock().get(&pid).cloned()
+    any_process(pid).filter(|p| cell::sees(p))
 }
 pub fn all() -> Vec<Arc<Process>> {
+    PROCESSES.lock().values().filter(|p| cell::sees(p)).cloned().collect()
+}
+pub fn any_thread(tid: i32) -> Option<Arc<Thread>> {
+    THREADS.lock().get(&tid).cloned()
+}
+pub fn any_process(pid: i32) -> Option<Arc<Process>> {
+    PROCESSES.lock().get(&pid).cloned()
+}
+pub fn every() -> Vec<Arc<Process>> {
     PROCESSES.lock().values().cloned().collect()
 }
 pub fn thread_count() -> usize {
-    THREADS.lock().len()
+    cell::mine().map_or_else(|| THREADS.lock().len(), |c| c.tasks.get())
 }
 pub fn cred() -> Arc<Cred> {
     sched::try_current().map_or_else(root_cred, |t| t.cred.lock().clone())
@@ -427,6 +476,7 @@ fn new_process(pid: i32, limits: [(u64, u64); 16]) -> Process {
         pending: Mutex::new(Pending::new()),
         group_code: Var::new(None),
         status: Var::new(None),
+        locks: Var::new(false),
         forking: Var::new(0),
         missed: Mutex::new(Vec::new()),
         stopped: Var::new(None),
@@ -446,11 +496,13 @@ fn new_process(pid: i32, limits: [(u64, u64); 16]) -> Process {
         reaper: Var::new(false),
         dumpable: Var::new(1),
         oom_adj: Var::new(0),
+        oom_least: Var::new(0),
         timers: Mutex::new(signal::Timers::new()),
         did_exec: Var::new(false),
         nice: Var::new(0),
         policy: Var::new((0, 0)),
         cpu_clocks: [Var::new((0, 0)), Var::new((0, 0))],
+        cell: Global::new(None),
     }
 }
 fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread> {
@@ -458,6 +510,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         Some(t) => t.place.lock().clone(),
         None => Arc::new(Mutex::new(crate::fs::root_place())),
     };
+    let pays = proc.cell_id();
     let fpu = Frame::zeroed().ok_or(ENOMEM)?;
     arch::fpu_init(fpu.ptr());
     Ok(Thread {
@@ -470,6 +523,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         last: Var::new(like.map_or(0, |t| t.last.get())),
         affinity: Var::new(like.map_or(u64::MAX, |t| t.affinity.get())),
         vrun: Var::new(0),
+        prepaid: Var::new(0),
         used: Var::new(0),
         started: Var::new(time::now()),
         stack: new_stack()?,
@@ -480,6 +534,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         space: Mutex::new(None),
         root: Var::new(arch::kernel_root()),
         files: Mutex::new(None),
+        leaving: Mutex::new(None),
         place: Mutex::new(place),
         hand: Mutex::new(match like {
             Some(t) => t.hand.lock().clone(),
@@ -507,6 +562,8 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         death_signal: Var::new(0),
         no_new_privs: Var::new(like.is_some_and(|t| t.no_new_privs.get())),
         job: Mutex::new(None),
+        task: Mutex::new(None),
+        pays: Var::new(pays),
     })
 }
 
@@ -526,8 +583,12 @@ pub fn idle_thread(p: &Arc<Process>, cpu: usize) -> Arc<Thread> {
 /// out of the kernel.
 pub fn out_of_memory() {
     let p = &sched::current().proc;
-    println!("out of memory: ending process {}", p.pid);
-    exit_group(p, signal::SIGKILL);
+    if p.group_code.get().is_none() {
+        if p.cell().is_none() {
+            println!("out of memory: ending process {}", p.pid);
+        }
+        exit_group(p, signal::SIGKILL);
+    }
 }
 /// Starts a thread of the kernel's own.
 pub fn kernel_thread(name: &str, job: impl FnOnce() + Send + 'static) {
@@ -594,7 +655,7 @@ const CLONE_SETTLS: u64 = 0x80000;
 const CLONE_PARENT_SETTID: u64 = 0x100000;
 const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 const CLONE_CHILD_SETTID: u64 = 0x1000000;
-const CLONE_NEW: u64 = 0x7e020080; // name spaces: come with cells
+const CLONE_NEW: u64 = 0x7e020080; // name spaces: there are cells instead
 const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 
 /// Making a child may take a while, with sleep in between. A signal to its group
@@ -639,9 +700,16 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
         return Err(EPERM);
     }
     let is_thread = fl & CLONE_THREAD != 0;
-    if thread_count() > 30000 {
+    // The last ones are for those outside of cells.
+    let cell = me.proc.cell();
+    if thread_count() > if cell.is_some() { 24000 } else { 30000 } {
         return Err(EAGAIN);
     }
+    // The first process of a cell has a parent outside, which wants no others.
+    if fl & CLONE_PARENT != 0 && me.proc.parent.lock().upgrade().is_some_and(|q| q.cell_id() != me.proc.cell_id()) {
+        return Err(EINVAL);
+    }
+    let task = cell.map(|c| c.task()).transpose()?;
     // What was sent before comes first: a program that is to end has no more
     // children, and none that the signal to its group has missed.
     if me.interrupted() {
@@ -663,10 +731,15 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
         // A sibling reports to a parent that did not choose its signal.
         p.exit_signal.set(if a.flags & CLONE_PARENT != 0 { me.proc.exit_signal.get() } else { a.signal });
         p.oom_adj.set(me.proc.oom_adj.get());
+        p.oom_least.set(me.proc.oom_least.get());
         p.dumpable.set(me.proc.dumpable.get());
+        if let Some(c) = cell {
+            p.set_cell(c.clone());
+        }
         Arc::new(p)
     };
     let t = new_thread(tid, proc.clone(), Some(me))?;
+    *t.task.lock() = task;
     let space = me.space().ok_or(EINVAL)?;
     let space = if fl & CLONE_VM != 0 { space } else { space.fork()? };
     t.root.set(space.root);
@@ -734,6 +807,12 @@ pub fn clone(f: &TrapFrame, a: Clone) -> Res {
         for i in forking.missed() {
             signal::to_process(&proc, i);
         }
+        if let Some(c) = cell {
+            c.joined();
+            if c.ending.get() {
+                exit_group(&proc, signal::SIGKILL);
+            }
+        }
     }
     sched::start(&t);
     drop(t);
@@ -785,6 +864,9 @@ pub fn before_user(f: &mut TrapFrame) {
     loop {
         if t.dying.get() {
             end_thread();
+        }
+        if crate::mm::frame::too_much() && cell::relief() {
+            continue;
         }
         if t.proc.stopped.get().is_some() {
             t.state.set(State::Sleeping);
@@ -872,8 +954,11 @@ pub fn release_parent(t: &Thread) {
 fn end_thread() -> ! {
     let t = sched::current();
     let p = t.proc.clone();
-    crate::futex::thread_ends(t);
     let last = p.threads.lock().len() == 1;
+    if let Some(c) = p.cell().filter(|c| last && c.begins_with(&p)) {
+        c.end();
+    }
+    crate::futex::thread_ends(t);
     if last {
         if let Some(s) = t.space() {
             p.peak.set(p.peak.get().max(s.inner.lock().peak));
@@ -913,7 +998,9 @@ fn end_process(p: &Arc<Process>, status: i32) {
         arch::power_off(if status == 0 { 0 } else { 102 });
     }
     signal::stop_timers(p);
-    crate::fs::locks::drop_process(p.pid);
+    if p.locks.get() {
+        crate::fs::locks::drop_process(p.pid);
+    }
     // The leader of a session takes its terminal along.
     let tty = p.tty.lock().take();
     if let Some(tty) = tty {
@@ -927,6 +1014,7 @@ fn end_process(p: &Arc<Process>, status: i32) {
     if p.parent.lock().upgrade().is_some_and(|q| ties(&q, p)) {
         tied.push(p.pgid.get());
     }
+    cell::keeper_gone(p);
     let heir = heir(p);
     let children = core::mem::take(&mut *p.children.lock());
     for c in &children {
@@ -935,7 +1023,7 @@ fn end_process(p: &Arc<Process>, status: i32) {
         }
     }
     for c in children {
-        *c.parent.lock() = Arc::downgrade(&heir);
+        *c.parent.lock() = heir.as_ref().map_or(Weak::new(), Arc::downgrade);
         // The signal was agreed on with the old parent, not with this one.
         c.exit_signal.set(signal::SIGCHLD);
         if let Some(l) = c.leader() {
@@ -944,7 +1032,9 @@ fn end_process(p: &Arc<Process>, status: i32) {
             }
         }
         let ended = c.status.get().is_some();
-        heir.children.lock().push(c.clone());
+        if let Some(heir) = &heir {
+            heir.children.lock().push(c.clone());
+        }
         if ended {
             tell_parent(&c);
         }
@@ -954,17 +1044,28 @@ fn end_process(p: &Arc<Process>, status: i32) {
     }
     p.status.set(Some(status));
     p.ended.wake();
+    if let Some(c) = p.cell() {
+        c.left();
+        if c.begins_with(p) {
+            c.over();
+        }
+    }
     tell_parent(p);
 }
-fn heir(p: &Arc<Process>) -> Arc<Process> {
+/// Who takes care of the children of a process that ended. In a cell nobody has
+/// to: its first program does not know that this would be its job.
+fn heir(p: &Arc<Process>) -> Option<Arc<Process>> {
     let mut a = p.parent.lock().upgrade();
     while let Some(x) = a {
+        if x.cell_id() != p.cell_id() {
+            break;
+        }
         if x.reaper.get() && x.status.get().is_none() {
-            return x;
+            return Some(x);
         }
         a = x.parent.lock().upgrade();
     }
-    process(1).expect("init")
+    if p.cell().is_some() { None } else { any_process(1) }
 }
 /// Can the parent bring back the group of its child when that is stopped?
 fn ties(parent: &Process, child: &Process) -> bool {
@@ -974,7 +1075,7 @@ fn ties(parent: &Process, child: &Process) -> bool {
 /// that can bring it back. `gone` counts as neither.
 fn group(g: i32, gone: Option<&Arc<Process>>) -> (Vec<Arc<Process>>, bool) {
     let gone = |x: &Arc<Process>| x.status.get().is_some() || gone.is_some_and(|p| Arc::ptr_eq(x, p));
-    let members: Vec<Arc<Process>> = all().into_iter().filter(|x| x.pgid.get() == g && !gone(x)).collect();
+    let members: Vec<Arc<Process>> = every().into_iter().filter(|x| x.pgid.get() == g && !gone(x)).collect();
     let tied = members.iter().any(|m| m.parent.lock().upgrade().is_some_and(|q| ties(&q, m) && !gone(&q)));
     (members, tied)
 }
@@ -995,6 +1096,7 @@ fn untied(g: i32, p: &Arc<Process>) {
 fn child_info(p: &Process, code: i32, status: i32) -> Info {
     let mut i = Info::kill(signal::SIGCHLD, p.pid, 0);
     i.code = code;
+    i.cell = p.cell_id();
     i.value = status as u32 as u64;
     i.times = (p.cpu_ns() / 10_000_000, 0);
     i
@@ -1007,7 +1109,11 @@ fn split(status: i32) -> (i32, i32) {
     }
 }
 fn tell_parent(p: &Arc<Process>) {
-    let Some(q) = p.parent.lock().upgrade() else { return };
+    let Some(q) = p.parent.lock().upgrade() else {
+        let gone = PROCESSES.lock().remove(&p.pid);
+        drop(gone);
+        return;
+    };
     let (code, st) = split(p.status.get().unwrap_or(0));
     let ignored = signal::ignores_children(&q);
     let sig = p.exit_signal.get();

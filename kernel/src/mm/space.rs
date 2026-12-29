@@ -6,7 +6,9 @@ use super::{page_down, page_up, PAGE};
 use crate::arch::{self, pte, USER_TOP};
 use crate::errno::*;
 use crate::fs::{Inode, Spot};
+use crate::smp;
 use crate::sync::{Global, Mutex, HELD};
+use crate::wait::Turn;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -92,7 +94,12 @@ pub struct Space {
     pub id: u64,
     pub root: usize,
     pub inner: Mutex<Inner>,
+    /// Of those who change what is mapped where. That may take several steps,
+    /// with others in the kernel between them; faults are served all the time.
+    turn: Turn,
 }
+/// So many pages, or areas, in one step: well below a millisecond.
+const STEP: usize = 1024;
 /// Why a fault could not be served.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fault {
@@ -214,6 +221,14 @@ impl Inner {
         self.rss += 1;
         self.peak = self.peak.max(self.rss);
     }
+    /// The entry for a page. New tables count like any other memory.
+    fn entry(&mut self, va: usize) -> Result<&'static mut u64, Fault> {
+        match self.pt.find(va) {
+            None if !super::frame::enough(super::frame::payer()) => Err(Fault::NoMemory),
+            None => self.pt.entry(va).ok_or(Fault::NoMemory),
+            Some(e) => Ok(e),
+        }
+    }
     /// A page of a file, if it is in memory.
     fn page_of(&mut self, inode: &Arc<dyn Inode>, idx: u64, write: bool) -> Result<Frame, Fault> {
         inode.page(idx, write).map_err(|e| match e {
@@ -231,7 +246,7 @@ impl Inner {
         let (prot, idx) = (area.prot, area.page_index(start, va));
         let inode = area.back.as_ref().unwrap().spot.inode.clone();
         let root = self.pt.root;
-        let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
+        let e = self.entry(va)?;
         if pte::present(*e) && pte::writable(*e) {
             arch::tlb_more(root, va);
             return Ok(());
@@ -263,8 +278,8 @@ impl Inner {
         if write && watched {
             return self.write_watched(start, va);
         }
+        let e = self.entry(va)?;
         let area = &self.areas[&start];
-        let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
         if pte::present(*e) {
             let pa = pte::addr(*e);
             let root = self.pt.root;
@@ -325,7 +340,7 @@ impl Inner {
             let hi = end.min((va & !(AROUND * PAGE - 1)) + AROUND * PAGE);
             let mut v = lo;
             while v < hi {
-                let e = self.pt.entry(v).ok_or(Fault::NoMemory)?;
+                let Ok(e) = self.entry(v) else { break };
                 if !pte::present(*e) {
                     let Some(p) = inode.cached_page(idx + (v as u64 / PAGE as u64) - (va as u64 / PAGE as u64)) else { break };
                     if prot & X != 0 {
@@ -365,6 +380,7 @@ impl Space {
         let s = Arc::new(Space {
             id,
             root: pt.root,
+            turn: Turn::new(),
             inner: Mutex::new(Inner {
                 id,
                 missing: None,
@@ -390,14 +406,18 @@ impl Space {
         if len > USER_TOP {
             return Err(ENOMEM);
         }
-        let mut i = self.inner.lock();
-        let start = if r.fixed {
+        let _turn = self.turn.take();
+        if r.fixed {
             if r.addr % PAGE != 0 || r.addr > USER_TOP - len {
                 return Err(if r.addr % PAGE != 0 { EINVAL } else { ENOMEM });
             }
-            if r.no_replace && i.overlaps(r.addr, r.addr + len) {
+            if r.no_replace && self.inner.lock().overlaps(r.addr, r.addr + len) {
                 return Err(EEXIST);
             }
+            self.thin_out(r.addr, r.addr + len);
+        }
+        let mut i = self.inner.lock();
+        let start = if r.fixed {
             i.unmap(r.addr, r.addr + len);
             r.addr
         } else {
@@ -417,12 +437,34 @@ impl Space {
         if addr % PAGE != 0 || len == 0 || len > USER_TOP || addr > USER_TOP - len {
             return Err(EINVAL);
         }
+        let _turn = self.turn.take();
+        self.thin_out(addr, addr + len);
         self.inner.lock().unmap(addr, addr + len);
         Ok(0)
     }
+    /// Before a range goes, or is replaced at one stroke: gives back its pages
+    /// step by step, so that hardly anything is left to do then. Whoever still
+    /// uses it meanwhile finds empty pages.
+    fn thin_out(&self, start: usize, end: usize) {
+        let mut at = start;
+        while at < end {
+            let mut i = self.inner.lock();
+            let to = i.pt.reach(at, end, STEP);
+            i.free_pages(at, to);
+            drop(i);
+            smp::rest();
+            at = to;
+        }
+    }
+    /// The end of the next step in a range.
+    fn step(&self, at: usize, end: usize) -> usize {
+        let i = self.inner.lock();
+        let to = i.pt.reach(at, end, STEP);
+        i.areas.range(at + 1..to).nth(STEP).map_or(to, |(s, _)| *s)
+    }
     /// Runs `f` for the areas in a range, cut to its borders. ENOMEM if the
     /// range has holes; the areas before the hole are changed all the same.
-    fn change(&self, addr: usize, len: usize, mut f: impl FnMut(&mut Inner, usize, usize) -> Res<()>) -> Res {
+    fn change(&self, addr: usize, len: usize, f: impl Fn(&mut Inner, usize, usize) -> Res<()>) -> Res {
         if addr % PAGE != 0 {
             return Err(EINVAL);
         }
@@ -433,7 +475,19 @@ impl Space {
         if len > USER_TOP || addr > USER_TOP - len {
             return Err(ENOMEM);
         }
-        let end = addr + len;
+        let _turn = self.turn.take();
+        let (mut at, end) = (addr, addr + len);
+        let mut whole = true;
+        while at < end {
+            let to = self.step(at, end);
+            whole &= self.change_some(at, to, &f)?;
+            smp::rest();
+            at = to;
+        }
+        if whole { Ok(0) } else { Err(ENOMEM) }
+    }
+    /// One step of that. False: there were holes.
+    fn change_some(&self, addr: usize, end: usize, f: &impl Fn(&mut Inner, usize, usize) -> Res<()>) -> Res<bool> {
         let mut i = self.inner.lock();
         i.split(addr);
         i.split(end);
@@ -452,11 +506,7 @@ impl Space {
                 i.insert(s, a);
             }
         }
-        if hole || at != end {
-            Err(ENOMEM)
-        } else {
-            Ok(0)
-        }
+        Ok(!hole && at == end)
     }
     pub fn protect(&self, addr: usize, len: usize, prot: u8) -> Res {
         self.change(addr, len, |i, s, e| {
@@ -505,7 +555,7 @@ impl Space {
                     let Some((inode, idx, write)) = self.inner.lock().missing.take() else { continue };
                     inode.bring(idx, write).map_err(|e| if e == ENOMEM { Fault::NoMemory } else { Fault::PastEnd })?;
                 }
-                Err(Fault::NoMemory) if may_wait && tries < 3 && crate::fs::make_room() => tries += 1,
+                Err(Fault::NoMemory) if may_wait && tries < 100 && crate::cell::relief() => tries += 1,
                 r => return r,
             }
         }
@@ -515,6 +565,12 @@ impl Space {
         let mut va = page_down(addr);
         let end = addr.checked_add(len).ok_or(EINVAL)?;
         while va < end {
+            if va / PAGE % 64 == 0 {
+                smp::rest();
+                if crate::sched::current().dying.get() {
+                    return Err(EINTR);
+                }
+            }
             let done = self.inner.lock().pt.find(va).is_some_and(|e| pte::present(*e) && (want != W || pte::writable(*e)));
             if !done {
                 self.fault(va, want).map_err(|f| match f {
@@ -531,19 +587,25 @@ impl Space {
         if old % PAGE != 0 || new_len == 0 || new_len > USER_TOP || old_len > USER_TOP || old > USER_TOP - old_len {
             return Err(EINVAL);
         }
-        let mut i = self.inner.lock();
-        let (s, a) = i.area_at(old).ok_or(EFAULT)?;
-        if a.end < old + old_len {
+        let _turn = self.turn.take();
+        if self.inner.lock().area_at(old).ok_or(EFAULT)?.1.end < old + old_len {
             return Err(EFAULT);
         }
-        let _ = s;
+        match fixed {
+            Some(n) if n % PAGE != 0 || n > USER_TOP - new_len || (n < old + old_len && old < n + new_len) => return Err(EINVAL),
+            Some(n) => self.thin_out(n, n + new_len),
+            None if new_len < old_len => self.thin_out(old + new_len, old + old_len),
+            None => {}
+        }
+        let mut i = self.inner.lock();
         if fixed.is_none() {
+            let end = i.area_at(old).ok_or(EFAULT)?.1.end;
             if new_len <= old_len {
                 i.unmap(old + new_len, old + old_len);
                 return Ok(old);
             }
             let (os, oe) = (old + old_len, old + new_len);
-            if a.end == os && oe <= USER_TOP && !i.overlaps(os, oe) {
+            if end == os && oe <= USER_TOP && !i.overlaps(os, oe) {
                 i.split(old);
                 let mut a = i.areas.remove(&old).unwrap();
                 a.end = oe;
@@ -556,9 +618,6 @@ impl Space {
         }
         let new = match fixed {
             Some(n) => {
-                if n % PAGE != 0 || n > USER_TOP - new_len || (n < old + old_len && old < n + new_len) {
-                    return Err(EINVAL);
-                }
                 i.unmap(n, n + new_len);
                 n
             }
@@ -570,30 +629,64 @@ impl Space {
         i.split(old);
         i.split(old + old_len);
         let mut a = i.areas.get(&old).unwrap().clone();
-        let keep = old_len.min(new_len);
+        let end = old + old_len.min(new_len);
         // First all tables, because nothing may go wrong half way.
-        let mut enough = true;
-        i.pt.each(old, old + keep, |va, _| enough = enough && i.pt.entry(va - old + new).is_some());
-        if !enough {
-            return Err(ENOMEM);
+        let mut at = old;
+        while at < end {
+            let to = i.pt.reach(at, end, STEP);
+            let mut enough = true;
+            i.pt.each(at, to, |va, _| enough = enough && i.pt.entry(va - old + new).is_some());
+            if !enough {
+                return Err(ENOMEM);
+            }
+            drop(i);
+            smp::rest();
+            i = self.inner.lock();
+            at = to;
         }
-        // At its new place a page counts as not written yet.
-        let watched = a.watched();
-        i.pt.each(old, old + keep, |va, e| {
-            let was = core::mem::take(e);
-            *i.pt.entry(va - old + new).expect("made just now") = if watched { pte::user(pte::addr(was), a.prot, false) } else { was };
-        });
-        arch::tlb_flush(i.pt.root, old, old + keep);
-        arch::tlb_added();
+        let (watched, prot) = (a.watched(), a.prot);
+        a.end = new + new_len;
+        i.areas.insert(new, a);
+        at = old;
+        while at < end {
+            let to = i.pt.reach(at, end, STEP);
+            // What the program did not touch before may have come up since.
+            let mut enough = true;
+            i.pt.each(at, to, |va, _| enough = enough && i.pt.entry(va - old + new).is_some());
+            if !enough {
+                break; // the rest is lost: the machine has no memory at all
+            }
+            i.free_pages(at - old + new, to - old + new);
+            i.pt.each(at, to, |va, e| {
+                // At its new place a page counts as not written yet.
+                let was = core::mem::take(e);
+                *i.pt.entry(va - old + new).expect("made just now") = if watched { pte::user(pte::addr(was), prot, false) } else { was };
+            });
+            arch::tlb_flush(i.pt.root, at, to);
+            arch::tlb_added();
+            drop(i);
+            smp::rest();
+            i = self.inner.lock();
+            at = to;
+        }
         if old_len > 0 {
             i.unmap(old, old + old_len);
         }
-        a.end = new + new_len;
-        i.insert(new, a);
+        if let Some(a) = i.areas.remove(&new) {
+            i.insert(new, a); // it may join its neighbours now
+        }
         arch::tlb_added();
         Ok(new)
     }
     pub fn set_brk(&self, to: usize) -> usize {
+        let _turn = self.turn.take();
+        let (least, now) = {
+            let i = self.inner.lock();
+            (i.brk_start, i.brk)
+        };
+        if to >= least && page_up(to) < page_up(now) {
+            self.thin_out(page_up(to), page_up(now));
+        }
         let mut i = self.inner.lock();
         if to < i.brk_start || to > i.brk_start + (1 << 36) {
             return i.brk;
@@ -613,6 +706,8 @@ impl Space {
     /// A copy for a new process. Private pages are shared until one side writes.
     pub fn fork(&self) -> Res<Arc<Space>> {
         let new = Space::new()?;
+        let _turn = self.turn.take();
+        let mut at = 0;
         {
             let mut n = new.inner.lock();
             let i = self.inner.lock();
@@ -621,43 +716,59 @@ impl Space {
             n.map_top = i.map_top;
             n.layout = i.layout;
             n.auxv = i.auxv.clone();
-            let zero = *ZERO.get();
-            for (s, a) in i.areas.iter() {
-                if a.no_fork {
-                    continue;
-                }
-                n.areas.insert(*s, a.clone());
-                if a.wipe {
-                    continue;
-                }
-                let mut failed = false;
-                let mut rss = 0;
-                let watched = a.watched();
-                i.pt.each(*s, a.end, |va, e| {
-                    let pa = pte::addr(*e);
-                    if !a.shared && pte::writable(*e) {
-                        *e = pte::user(pa, a.prot, false);
-                    }
-                    match n.pt.entry(va) {
-                        Some(t) => {
-                            *t = if watched { pte::user(pa, a.prot, false) } else { *e };
-                            Frame::share(pa).into_raw();
-                            if pa != zero {
-                                rss += 1;
-                            }
-                        }
-                        None => failed = true,
-                    }
-                });
-                n.rss += rss;
-                if failed {
-                    return Err(ENOMEM);
-                }
+        }
+        while at < USER_TOP {
+            let to = self.step(at, USER_TOP);
+            {
+                let mut n = new.inner.lock();
+                let i = self.inner.lock();
+                self.fork_some(&i, &mut n, at, to)?;
+                n.peak = n.rss;
+                arch::tlb_flush(i.pt.root, at, to);
             }
-            n.peak = n.rss;
-            arch::tlb_flush(i.pt.root, 0, USER_TOP);
+            smp::rest();
+            at = to;
         }
         Ok(new)
+    }
+    fn fork_some(&self, i: &Inner, n: &mut Inner, start: usize, end: usize) -> Res<()> {
+        let zero = *ZERO.get();
+        let before = i.area_at(start).filter(|(s, _)| *s < start);
+        for (s, a) in before.into_iter().chain(i.areas.range(start..end).map(|(s, a)| (*s, a))) {
+            if a.no_fork {
+                continue;
+            }
+            if s >= start {
+                n.areas.insert(s, a.clone());
+            }
+            if a.wipe {
+                continue;
+            }
+            let mut failed = false;
+            let mut rss = 0;
+            let watched = a.watched();
+            i.pt.each(s.max(start), a.end.min(end), |va, e| {
+                let pa = pte::addr(*e);
+                if !a.shared && pte::writable(*e) {
+                    *e = pte::user(pa, a.prot, false);
+                }
+                match n.pt.entry(va) {
+                    Some(t) => {
+                        *t = if watched { pte::user(pa, a.prot, false) } else { *e };
+                        Frame::share(pa).into_raw();
+                        if pa != zero {
+                            rss += 1;
+                        }
+                    }
+                    None => failed = true,
+                }
+            });
+            n.rss += rss;
+            if failed {
+                return Err(ENOMEM);
+            }
+        }
+        Ok(())
     }
     /// Reads another program's memory, for /proc.
     pub fn peek(&self, mut va: usize, buf: &mut [u8]) -> usize {
@@ -683,13 +794,13 @@ impl Space {
 impl Drop for Space {
     fn drop(&mut self) {
         ALL.lock().remove(&self.id);
-        let mut i = self.inner.lock();
-        let areas = core::mem::take(&mut i.areas);
-        for (s, a) in areas.iter() {
-            i.free_pages(*s, a.end);
+        self.thin_out(0, USER_TOP);
+        let areas = core::mem::take(&mut self.inner.lock().areas);
+        for (n, _area) in areas.into_iter().enumerate() {
+            if n % STEP == 0 {
+                smp::rest();
+            }
         }
-        drop(i);
-        drop(areas);
     }
 }
 /// Serves a fault of the running program. Where a lock is held it cannot wait:

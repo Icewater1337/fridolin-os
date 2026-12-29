@@ -67,12 +67,38 @@ pub fn remove(id: TimerId) {
 }
 /// The timer interrupt: does what is due.
 pub fn tick() {
+    let _all = crate::mm::frame::no_charge();
     let c = smp::me();
+    let (was, watch) = (c.armed.get(), WATCH.get());
     c.armed.set(u64::MAX);
     if WATCH.get().1 == c.id.get() {
         WATCH.set(NOBODY);
     }
     let now = now();
+    if smp::STAY.get() != 0 {
+        if let Some((k, _)) = TIMERS.lock().first_key_value() {
+            let late = now.saturating_sub(k.0) / 1000;
+            if late > 10 * smp::STAY.get() {
+                println!("late: {} us, noticed by processor {}, set for {} us ago; watch: {} us ago by {}; waiting {}", late, c.id.get(), now.saturating_sub(was) / 1000, now.saturating_sub(watch.0) / 1000, watch.1, sched::waiting());
+                for o in smp::all() {
+                    let t = o.current.get().as_ref().map_or((0, 0, 0), |t| (t.proc.pid, t.last_call.get(), t.vrun.get() / 1000));
+                    println!("  processor {}: {:?}, set for {} us, waiting {} kicked {} resched {}", o.id.get(), t, o.armed.get() as i64 / 1000 - now as i64 / 1000, o.waiting.get(), o.kicked.get(), o.resched.get());
+                }
+            }
+        }
+    }
+    ring(now);
+}
+/// The interrupt comes only once a processor leaves the kernel. Where threads
+/// take turns without doing that, somebody has to look at the clock.
+pub fn look() {
+    let now = now();
+    if TIMERS.lock().first_key_value().is_some_and(|(k, _)| k.0 <= now) {
+        let _all = crate::mm::frame::no_charge();
+        ring(now);
+    }
+}
+fn ring(now: u64) {
     let mut due = Vec::new();
     {
         let mut t = TIMERS.lock();

@@ -259,6 +259,18 @@ pub struct FdTable {
     slots: Vec<Option<(Arc<File>, bool)>>,
     low: usize,
 }
+impl Drop for FdTable {
+    fn drop(&mut self) {
+        for (n, s) in core::mem::take(&mut self.slots).into_iter().enumerate() {
+            if n % 64 == 0 {
+                crate::smp::rest();
+            }
+            if let Some((f, _)) = s {
+                crate::net::flight::closed(&f);
+            }
+        }
+    }
+}
 impl FdTable {
     pub fn new() -> FdTable {
         FdTable { slots: Vec::new(), low: 0 }

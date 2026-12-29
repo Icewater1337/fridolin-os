@@ -14,6 +14,7 @@ pub mod pipe;
 pub mod procfs;
 pub mod ram;
 pub mod store;
+pub mod view;
 
 use crate::errno::*;
 use crate::mm::frame::Frame;
@@ -209,6 +210,17 @@ impl Dentry {
     pub fn deleted(&self) -> bool {
         self.gone.get()
     }
+    /// Is this `above`, or somewhere below it?
+    fn is_within(self: &Arc<Self>, above: &Arc<Dentry>) -> bool {
+        let mut a = Some(self.clone());
+        while let Some(d) = a {
+            if Arc::ptr_eq(&d, above) {
+                return true;
+            }
+            a = d.place.lock().0.clone();
+        }
+        false
+    }
     fn child(self: &Arc<Self>, name: &[u8]) -> Res<Arc<Dentry>> {
         if name.len() > 255 {
             return Err(ENAMETOOLONG);
@@ -246,20 +258,42 @@ impl Dentry {
     }
     /// Lets go of names below that nobody uses and that were not looked up
     /// lately. Returns how many.
-    fn prune(&self) -> usize {
-        let all: Vec<Arc<Dentry>> = self.children.lock().values().cloned().collect();
+    fn prune(self: &Arc<Self>) -> usize {
+        // Those above come before those below.
+        let mut all = Vec::from([self.clone()]);
+        let mut i = 0;
+        while i < all.len() {
+            let below: Vec<Arc<Dentry>> = all[i].children.lock().values().cloned().collect();
+            all.extend(below);
+            i += 1;
+        }
         let mut n = 0;
-        for d in all {
-            n += d.prune();
-            let used = d.recent.replace(false) || Arc::strong_count(&d) > 2 || !d.children.lock().is_empty();
-            if !used {
-                let name = d.name();
-                let old = self.children.lock().remove(&name);
-                drop(old);
-                n += 1;
+        while let Some(d) = all.pop() {
+            if all.len() % 256 == 0 {
+                crate::smp::rest();
             }
+            if d.recent.replace(false) || Arc::strong_count(&d) > 2 || !d.children.lock().is_empty() {
+                continue;
+            }
+            let (above, name) = d.place.lock().clone();
+            let Some(above) = above else { continue };
+            let old = {
+                let mut c = above.children.lock();
+                if c.get(&name).is_some_and(|x| Arc::ptr_eq(x, &d)) { c.remove(&name) } else { None }
+            };
+            n += old.is_some() as usize;
         }
         n
+    }
+}
+impl Drop for Dentry {
+    /// One name holds the one above it. Without this loop a chain of them would
+    /// go away in calls inside each other, and need more stack than there is.
+    fn drop(&mut self) {
+        let mut above = self.place.lock().0.take();
+        while let Some(d) = above.and_then(Arc::into_inner) {
+            above = d.place.lock().0.take();
+        }
     }
 }
 /// Memory is short: gives back what can be read again. Not with a lock held.
@@ -517,12 +551,8 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     }
     if od.is_dir() {
         // A folder must not move into itself.
-        let mut p = Some(new.parent.d.clone());
-        while let Some(d) = p {
-            if Arc::ptr_eq(&d, &od.d) {
-                return Err(EINVAL);
-            }
-            p = d.place.lock().0.clone();
+        if new.parent.d.is_within(&od.d) {
+            return Err(EINVAL);
         }
     }
     let dir = od.is_dir();
@@ -583,13 +613,6 @@ pub fn init(image: &'static [u8]) {
     mount(&folder("/proc"), Dentry::new(procfs::root(), None, Vec::new()));
     mount(&folder("/sys"), Dentry::new(procfs::sys(), None, Vec::new()));
     mount(&folder("/dev"), Dentry::new(ram::Ram::new_fs(0o755), None, Vec::new()));
-    crate::dev::populate();
+    crate::dev::populate(&folder("/dev"));
     mount(&folder("/tmp"), Dentry::new(ram::Ram::new_fs(0o1777), None, Vec::new()));
-}
-pub fn make_node(path: &str, what: New, mode: u32) {
-    let p = root_place();
-    let f = follow(&p, p.root.clone(), path.as_bytes(), false).expect(path);
-    if f.spot.is_none() {
-        create(&f, what, mode).expect(path);
-    }
 }

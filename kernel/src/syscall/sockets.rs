@@ -1,6 +1,6 @@
 //! Calls about sockets.
 use super::*;
-use crate::net::{self, Message, Received, Socket, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_TRUNC};
+use crate::net::{self, flight, Message, Received, Socket, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_TRUNC};
 use alloc::vec::Vec;
 
 fn sock(f: &File) -> Res<&dyn Socket> {
@@ -70,7 +70,7 @@ pub fn name(fd: usize, at: usize, len: usize, peer: bool) -> Res {
 pub fn sendto(a: [usize; 6]) -> Res {
     let f = file(a[0])?;
     let to = if a[4] != 0 { Some(address(a[4], a[5])?) } else { None };
-    sock(&f)?.send(&f, &mut user::Buf::user(a[1], a[2])?, Message { to, files: Vec::new(), flags: a[3] as u32 })
+    sock(&f)?.send(&f, &mut user::Buf::user(a[1], a[2])?, Message { to, files: Default::default(), flags: a[3] as u32 })
 }
 pub fn recvfrom(a: [usize; 6]) -> Res {
     let f = file(a[0])?;
@@ -82,7 +82,7 @@ pub fn recvfrom(a: [usize; 6]) -> Res {
 pub fn sendmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
     let [name, namelen, iov, iovlen, control, clen, _] = user::get::<[usize; 7]>(at)?;
     let to = if name != 0 && namelen as u32 > 0 { Some(address(name, namelen as u32 as usize)?) } else { None };
-    let mut m = Message { to, files: Vec::new(), flags };
+    let mut files = Vec::new();
     let mut o = 0;
     if clen > 65536 {
         return Err(EINVAL);
@@ -96,11 +96,15 @@ pub fn sendmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
         if level == 1 && kind == 1 {
             for i in 0..(len - 16) / 4 {
                 let fd: i32 = user::get(control.wrapping_add(o + 16 + i * 4))?;
-                m.files.push(file(fd as usize)?);
+                files.push(file(fd as usize)?);
+            }
+            if files.len() > flight::AT_ONCE {
+                return Err(EINVAL);
             }
         }
         o += len.next_multiple_of(8);
     }
+    let m = Message { to, files: flight::Files::new(files)?, flags };
     sock(f)?.send(f, &mut user::Buf::iov(iov, iovlen)?, m)
 }
 pub fn recvmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
@@ -117,7 +121,7 @@ pub fn recvmsg(f: &Arc<File>, at: usize, flags: u32) -> Res {
     if let (Some(p), true) = (r.peer, s.options().flag(1, 16)) {
         if clen >= o + 28 {
             head(o, 28, 1, 2)?;
-            user::put(control.wrapping_add(o + 16), [p.0 as u32, p.1, p.2])?;
+            user::put(control.wrapping_add(o + 16), p.seen())?;
             o += 32;
         } else {
             out_flags |= MSG_CTRUNC;
@@ -209,8 +213,7 @@ pub fn getsockopt(fd: usize, level: i32, name: i32, at: usize, len_at: usize) ->
         (1, 4) => word(s.error()),
         (1, 7 | 8) => word(kept.map_or(212_992, |v| v.first_chunk().map_or(0, |b| i32::from_le_bytes(*b).max(1152).saturating_mul(2)))),
         (1, 17) => {
-            let (p, u, g) = s.peer_cred().ok_or(ENOPROTOOPT)?;
-            [p.to_le_bytes(), u.to_le_bytes(), g.to_le_bytes()].concat()
+            s.peer_cred().ok_or(ENOPROTOOPT)?.seen().map(u32::to_le_bytes).concat()
         }
         (1, 13) => kept.unwrap_or(vec![0; 8]),
         (1, 20 | 21) => kept.unwrap_or(vec![0; 16]),
