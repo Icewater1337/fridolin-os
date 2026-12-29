@@ -49,6 +49,10 @@ pub fn start(boot: Boot) -> ! {
     if let Some(t) = option("trace") {
         syscall::TRACE.set(t.parse().unwrap_or(1));
     }
+    #[cfg(target_arch = "x86_64")]
+    if option("svm") == Some("try") {
+        arch::svm_try::run();
+    }
     fs::init(boot.image);
     if let Some(n) = option("dump").and_then(|n| n.parse::<u64>().ok()) {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Dump(n))));

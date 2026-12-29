@@ -9,6 +9,7 @@
 # @CUTS@ and @CUTTIME@ the same for power cuts.
 boot            40   echo BOOT PASS
 shell           90   /tests/shell.sh
+svm             60   kernel:svm=try true
 calls          120   python3 /tests/calls.py
 many           150   cpus=4 python3 /tests/many.py 3
 many-numbers   150   cpus=4 kernel:numbers=66 python3 /tests/many.py 3

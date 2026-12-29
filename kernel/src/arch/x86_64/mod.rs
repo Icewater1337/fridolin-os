@@ -4,6 +4,8 @@ mod calls;
 mod machine;
 pub mod pte;
 mod sig;
+pub mod svm;
+pub mod svm_try;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
 pub use machine::*;
 pub use sig::{pop_signal, push_signal, RED_ZONE};
