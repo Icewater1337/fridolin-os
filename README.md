@@ -6,10 +6,11 @@ drivers, file system, network and updates. No Linux kernel, no Docker.
 It runs in two places: the GMKtec EVO-X1 Pro (AMD Ryzen AI 9 HX 470) and a
 virtual machine.
 
-Status: 29 December 2026, milestone 2. In a virtual machine, on x86-64 and on
+Status: 29 December 2026, milestone 3. In a virtual machine, on x86-64 and on
 ARM, it runs the unmodified Linux build of Claude Code and the real fridolin with
 its brains, each brain behind walls of its own. It can be a node of a fridolin that
-runs elsewhere. It does not start on the real PC yet, and FrIDE is not on it yet.
+runs elsewhere. On x86-64 it also runs FrIDE with its buckets, each a virtual machine
+of our own. It does not start on the real PC yet.
 What was tested and what comes next is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Try it
@@ -28,7 +29,8 @@ make run
 
 The same with fridolin, from the checkout in `../fridolin`. Its dashboard is then
 at http://127.0.0.1:18765; `fridolin open --print` in the shell shows the link to
-log in. WhatsApp is always off:
+log in. WhatsApp is always off. FrIDE is there too, from a checkout in `../fride`, at
+http://127.0.0.1:17777; its buckets need `ARCH=amd64`, which a Mac emulates slowly:
 
 ```bash
 make fridolin
@@ -66,17 +68,18 @@ Checks with the real fridolin. They need its checkout, so GitHub does not run th
 | `make fridolin-check` | Opens the dashboard by program, changes something, pulls the plug, looks again |
 | `make fridolin-inside` | Runs fridolin's own tests inside our system, then a core with two brains, one of them hostile. `ONLY=brains` for that alone |
 | `make fridolin-node` | Two machines, a core and a node, in a Tailscale network of their own. `MINUTES=60` goes on longer |
+| `make fride-check` | x86-64 only. FrIDE with two buckets at work, one of which crashes; then FrIDE's own tests with real sandboxes. `ONLY=two` for the first alone |
 
 ## What is where
 
 | Folder | What |
 | --- | --- |
 | `kernel/` | The kernel, in Rust, without any outside code. Everything that depends on the processor is in `kernel/src/arch/`, one folder each |
-| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys` and `bwrap` |
+| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys`, `bwrap` and `sbx`, and the service that keeps the buckets |
 | `tools/` | Runs on your computer: builds the program image, starts the virtual machine, runs the checks |
 | `image/` | The list of ordinary programs and a few settings files |
 | `tests/` | The checks. They run on real Linux too, which is how we know what is right |
-| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md) and the [cells](docs/CELLS.md) work, how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
+| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md), the [cells](docs/CELLS.md) and the [buckets](docs/BUCKETS.md) work, how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
 
 ## Looking inside
 
