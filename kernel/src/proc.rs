@@ -285,6 +285,7 @@ impl core::ops::Deref for Short {
     }
 }
 
+pub const RLIMIT_FSIZE: usize = 1;
 pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_NOFILE: usize = 7;
 

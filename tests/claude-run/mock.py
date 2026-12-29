@@ -1,5 +1,5 @@
-# Fake Anthropic API: first turn asks for a Bash and a Write tool call, then answers.
-import json,re,http.server,socketserver,sys
+# Fake Anthropic API: first turn asks for a Bash tool call, then answers.
+import json,re,http.server,socketserver,sys,time
 # What git, ls, Python and Node must have printed. Anything else is told as it came.
 WANT=re.compile(r"^[0-9a-f]{7} x\n-rw-r--r-- .* 3 .* a\.txt\n42\n2\s*$",re.M)
 def verdict(messages):
@@ -9,6 +9,13 @@ def verdict(messages):
                 t=c.get("content"); t=t if isinstance(t,str) else "".join(x.get("text","") for x in t or [])
                 return "done" if not c.get("is_error") and WANT.search(t) else "wrong tool output: "+repr(t)
     return "done"
+# "please run: COMMAND" in the last thing the user said, and what came of it.
+def asked(messages):
+    for m in reversed(messages):
+        for x in reversed(m["content"] if isinstance(m["content"],list) else [{"type":"text","text":m["content"]}]):
+            if x.get("type")=="tool_result": t=x.get("content"); return None,"it said: "+(t if isinstance(t,str) else "".join(y.get("text","") for y in t or []))
+            if x.get("type")=="text" and (r:=re.findall(r"please run: (.*?) :end",x["text"],re.S)): return r[-1],None
+    return None,None
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
     def log_message(self,*a): pass
@@ -22,7 +29,10 @@ class H(http.server.BaseHTTPRequestHandler):
         s=json.dumps(d.get("messages",[]))
         tools=[t.get("name") for t in d.get("tools",[])]
         place=re.search(r"work in (/work/\w+)",s); place=place.group(1) if place else "/work"
-        if "Bash" in tools and "tool_result" not in s:
+        run,said=asked(d.get("messages",[]))
+        if "Bash" in tools and run: blocks=[("tool_use","t%d"%time.time_ns(),"Bash",{"command":run,"description":"try","timeout":100000})]; stop="tool_use"
+        elif said and "please run: " in s: blocks=[("text",said)]; stop="end_turn"
+        elif "Bash" in tools and "tool_result" not in s:
             blocks=[("tool_use","t1","Bash",{"command":"cd "+place+" && git init -q . && echo hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.com commit -qm x && git log --oneline && ls -la | grep a.txt && python3 -c 'print(6*7)' && node -e 'console.log(1+1)'","description":"try"})]; stop="tool_use"
         else: blocks=[("text",verdict(d.get("messages",[])))]; stop="end_turn"
         ev=[("message_start",{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":d.get("model","x"),"content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":1,"output_tokens":1}}})]
@@ -37,4 +47,5 @@ class H(http.server.BaseHTTPRequestHandler):
         if not d.get("stream"): return self.j({"id":"m","type":"message","role":"assistant","model":"x","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}})
         self.send_response(200); self.send_header("content-type","text/event-stream"); self.send_header("content-length",str(len(body))); self.end_headers(); self.wfile.write(body)
 class S(socketserver.ThreadingMixIn,http.server.HTTPServer): daemon_threads=True
-S(("127.0.0.1",9999),H).serve_forever()
+# usage: mock.py [PORT], 0 for any free one, whose number it then says
+server=S(("127.0.0.1",int(sys.argv[1]) if len(sys.argv)>1 else 9999),H); print(server.server_port,flush=True); server.serve_forever()

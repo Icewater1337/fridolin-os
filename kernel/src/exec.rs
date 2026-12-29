@@ -136,7 +136,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
     let t = sched::current();
     let place = into.as_ref().map_or_else(|| t.place(), |e| e.place.clone());
     let cred = proc::cred();
-    let mut shown = name;
+    let mut shown = name.clone();
     let mut depth = 0;
     let elf = loop {
         let st = d.inode.stat();
@@ -243,7 +243,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
         };
         sp -= 8;
         user::put(sp, 0u64)?;
-        let mut line = shown.clone();
+        let mut line = name.clone();
         line.push(0);
         let execfn = push(&mut sp, &line)?;
         let mut strings = |list: &[Vec<u8>]| -> Res<(Vec<usize>, (usize, usize))> {
@@ -344,7 +344,8 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
     t.clear_tid.set(0);
     t.rseq.set(0);
     t.rseq_cpu.set(usize::MAX);
-    let file = shown.rsplit(|&b| b == b'/').next().unwrap_or(&shown);
+    // a script goes by its own name, not by its interpreter's
+    let file = name.rsplit(|&b| b == b'/').next().unwrap_or(&name);
     t.name.set(Short::new(file));
     *t.proc.exe.lock() = Some(d.clone());
     t.proc.did_exec.set(true);

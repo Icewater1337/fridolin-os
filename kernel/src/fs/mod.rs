@@ -532,6 +532,19 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     }
     may_change(&old.parent)?;
     may_change(&new.parent)?;
+    let cred = crate::proc::cred();
+    cred.check_sticky(&old.parent.inode.stat(), &od.inode.stat())?;
+    if let Some(nd) = &nd {
+        cred.check_sticky(&new.parent.inode.stat(), &nd.inode.stat())?;
+    }
+    // A folder that moves gets another "..", which is a change to it.
+    if !same_inode(&old.parent.inode, &new.parent.inode) {
+        for d in [Some(&od), nd.as_ref().filter(|_| how == Rename::Exchange)].into_iter().flatten() {
+            if d.is_dir() {
+                cred.check(&d.inode.stat(), 2)?;
+            }
+        }
+    }
     if let Some(nd) = &nd {
         if same_inode(&nd.inode, &od.inode) {
             return Ok(());

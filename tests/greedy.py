@@ -150,6 +150,23 @@ def attack(name, seconds, *options, most=None):
     assert before - after < 24, (before, after)
     if most: assert peak < most * 1.1 + 4, (peak, most)
     return peak, low, late
+def crowd():
+    "five cells, each of which may take half the machine"
+    before = mem(); life = Life(); time.sleep(0.2); l = [cell(n) for n in ("plain", "shared", "small_files", "sockets", "words")]; low = before; end = time.time() + 15; peak = 0
+    while time.time() < end: time.sleep(0.05); c = cells(); peak = max(peak, sum(x[1] for x in c)); low = min(low, mem())
+    alone = [p.poll() for p in l]; [(p.kill(), p.wait()) for p in l]; late = life.end(); gone(); time.sleep(0.2); after = mem()
+    print(f"crowd        five cells had up to {peak:4.0f} MB together, {low} MB of {before} still free at worst, {before - after:3} less after; outside waited (median, 98 of 100, most, in ms) for its turn {fmt(late[0])}, for memory {fmt(late[1])}, for a process {fmt(late[2])}; ended by themselves: {alone}", flush=True)
+    assert before - after < 24 and peak > before * 0.7, (before, after, peak)
+def crowded():
+    "more cells after each other, and at the same time, than there are numbers for them"
+    nofile(); before = mem(); t = time.time(); args = ["bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--"]; n = 0
+    while time.time() < t + 10: r = subprocess.run([*args, "/bin/true"], capture_output=True, text=True); assert r.returncode == 0, (n, r); n += 1
+    print(f"crowded      {n} cells one after the other, {10000 / n:.1f} ms each", flush=True); l = []; why = ""
+    for i in range(3000):
+        p = subprocess.Popen([*args, "/bin/sleep", "1000"], stderr=subprocess.PIPE, text=True); l.append(p)
+        if i % 50 == 49 and any(q.poll() is not None for q in l): why = next(q for q in l if q.poll() is not None).communicate()[1].strip(); break
+    live = len(cells()); [(p.kill(), p.wait(), p.stderr.close()) for p in l]; gone(); time.sleep(0.2)
+    print(f"             {live} at the same time, then: {why!r}", flush=True); r = subprocess.run([*args, "/bin/true"], capture_output=True, text=True); assert r.returncode == 0 and before - mem() < 24, (r, before, mem())
 def fmt(x): return "/".join(f"{v:.1f}" for v in x)
 if __name__ == "__main__":
     if sys.argv[1] == "inside": globals()[sys.argv[2]]()
@@ -157,4 +174,6 @@ if __name__ == "__main__":
     for f in TAKE + BUSY:
         if f.__name__ in sys.argv[1:] or f in TAKE and "take" in sys.argv[1:] or f in BUSY and "busy" in sys.argv[1:]:
             attack(f.__name__, 6 if f in TAKE else 4, "--memory", str(300 * MB), most=300)
+    if "crowd" in sys.argv[1:]: crowd()
+    if "crowded" in sys.argv[1:]: crowded()
     print("GREEDY PASS")

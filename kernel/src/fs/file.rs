@@ -1,5 +1,6 @@
 //! Open files and the table of file numbers.
 use super::*;
+use crate::signal;
 use crate::wait::{Turn, WaitQueue};
 use alloc::sync::Weak;
 
@@ -209,6 +210,18 @@ impl Ops for PathOnly {
         self
     }
 }
+/// The program's own limit for the size of files is reached.
+fn too_large() -> Errno {
+    let t = crate::sched::current_arc();
+    signal::to_thread(&t, signal::Info::kill(signal::SIGXFSZ, t.proc.pid, 0));
+    EFBIG
+}
+pub fn may_grow(inode: &Arc<dyn super::Inode>, len: u64) -> Res<()> {
+    if len > crate::proc::limit(crate::proc::RLIMIT_FSIZE) && len > inode.stat().size {
+        return Err(too_large());
+    }
+    Ok(())
+}
 /// Ordinary files and folders: everything goes to the inode.
 pub struct Regular {
     dir: bool,
@@ -221,6 +234,14 @@ impl Ops for Regular {
         f.spot.inode.read_at(off, buf)
     }
     fn write(&self, f: &File, buf: &mut Buf, off: u64) -> Res {
+        let limit = crate::proc::limit(crate::proc::RLIMIT_FSIZE);
+        if limit != u64::MAX && buf.left() > 0 {
+            let from = if off == END { f.spot.inode.stat().size } else { off };
+            if from >= limit {
+                return Err(too_large());
+            }
+            buf.shorten((limit - from).min(usize::MAX as u64) as usize);
+        }
         f.spot.inode.write_at(off, buf)
     }
     fn seekable(&self) -> bool {

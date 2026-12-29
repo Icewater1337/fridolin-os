@@ -27,6 +27,10 @@ def new(pages, prot=R | W, flags=PRIVATE | ANON, fd=-1, off=0, at=0):
     return a
 def put(a, b): ctypes.memmove(a, b, len(b))
 def get(a, n): return ctypes.string_at(a, n)
+def refused(e, f, *a):
+    try: f(*a)
+    except OSError as x: need(x.errno == e, x)
+    else: need(False, "allowed")
 def child(f):
     """Runs f in a child; returns its exit status as wait gives it."""
     p = os.fork()
@@ -310,6 +314,29 @@ def moved_while_in_use():
     pid = os.fork()
     if pid == 0: os._exit(0 if all(get(a + i * P, 4) == b"%04d" % i for i in range(n)) else 1)
     need(os.waitpid(pid, 0)[1] == 0)
+@test
+def files_too_large():
+    with tempfile.TemporaryDirectory() as d:
+        def f():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000)); f = os.open(d + "/x", os.O_RDWR | os.O_CREAT)
+            need(os.write(f, b"a" * 600) == 600 and os.writev(f, [b"b" * 300, b"c" * 300]) == 400 and os.pread(f, 9999, 0) == b"a" * 600 + b"b" * 300 + b"c" * 100)
+            for g in (lambda: os.write(f, b"d"), lambda: os.ftruncate(f, 1001), lambda: os.truncate(d + "/x", 1001), lambda: os.posix_fallocate(f, 0, 2000), lambda: os.write(os.open(d + "/x", os.O_WRONLY | os.O_APPEND), b"d")): refused(errno.EFBIG, g)
+            os.ftruncate(f, 10); need(os.fstat(f).st_size == 10); signal.signal(signal.SIGXFSZ, signal.SIG_DFL); os.ftruncate(f, 1001)
+        need(child(f) == signal.SIGXFSZ)
+@test
+def moving_needs_rights():
+    with tempfile.TemporaryDirectory() as d:
+        os.chmod(d, 0o755); os.mkdir(d + "/s"); os.chmod(d + "/s", 0o1777); os.mkdir(d + "/mine"); os.chown(d + "/mine", 1000, 1000); open(d + "/s/theirs", "w"); open(d + "/s/other", "w"); os.mkdir(d + "/mine/fixed", 0o500); os.chown(d + "/mine/fixed", 1000, 1000)
+        def f():
+            os.setgid(1000); os.setuid(1000); open(d + "/s/mine", "w"); os.mkdir(d + "/mine/a")
+            for a, b in (("/s/theirs", "/s/x"), ("/s/theirs", "/mine/x"), ("/s/mine", "/s/theirs")): refused(errno.EPERM, os.rename, d + a, d + b)
+            refused(errno.EACCES, os.rename, d + "/mine/fixed", d + "/mine/a/fixed"); os.rename(d + "/mine/fixed", d + "/mine/still-fixed"); os.rename(d + "/s/mine", d + "/s/mine2"); os.rename(d + "/s/mine2", d + "/mine/m")
+        need(child(f) == 0)
+@test
+def names_of_scripts():
+    with tempfile.TemporaryDirectory() as d:
+        f = d + "/a-script"; open(f, "w").write("#!/bin/sh\ncat /proc/$$/comm; readlink /proc/$$/exe; tr '\\0' ' ' < /proc/$$/cmdline\n"); os.chmod(f, 0o755)
+        r = subprocess.run([f, "x"], capture_output=True, text=True).stdout.split("\n"); need(r[0] == "a-script" and r[1] == os.path.realpath("/bin/sh") and r[2] == f"/bin/sh {f} x ", r)
 @test
 def what_proc_tells():
     s = dict(l.split(":", 1) for l in open("/proc/self/status")); need(int(s["Pid"]) == os.getpid() and int(s["VmRSS"].split()[0]) > 1000)

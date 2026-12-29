@@ -20,6 +20,7 @@ pub const SIGKILL: i32 = 9;
 pub const SIGSEGV: i32 = 11;
 pub const SIGPIPE: i32 = 13;
 pub const SIGALRM: i32 = 14;
+pub const SIGXFSZ: i32 = 25;
 pub const SIGVTALRM: i32 = 26;
 pub const SIGPROF: i32 = 27;
 pub const SIGCHLD: i32 = 17;

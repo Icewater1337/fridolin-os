@@ -39,7 +39,7 @@ def one(s):
         threading.Thread(target=change, daemon=True).start()
     f = open("/dev/shm/last-%d" % (s % 8), "w", buffering=1) if len(sys.argv) > 3 else None
     for _ in range(400):
-        n = r.randrange(TOP)
+        n = r.randrange(TOP) if r.random() > 0.01 else 20307
         if n in SKIP: continue
         a = [arg() for _ in range(6)]
         if f: f.write(f"{n} {[hex(x) for x in a]}\n")

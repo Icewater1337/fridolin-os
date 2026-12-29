@@ -225,6 +225,17 @@ impl Buf {
         }
         Ok(done)
     }
+    /// Only the first `n` bytes from here on.
+    pub fn shorten(&mut self, n: usize) {
+        self.total = self.total.min(n);
+        self.left = self.left.min(n);
+        let mut rest = self.total - self.left;
+        self.more.retain_mut(|(_, l)| {
+            *l = (*l).min(rest);
+            rest -= *l;
+            *l > 0
+        });
+    }
     pub fn skip(&mut self, mut n: usize) {
         while n > 0 && self.left > 0 {
             let k = n.min(self.left);

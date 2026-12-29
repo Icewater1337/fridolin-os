@@ -2,6 +2,7 @@
 # make check    build everything and run all checks in virtual machines
 # make fridolin start the system with fridolin in it, for http://127.0.0.1:18765
 # make check RUNS=100   the same, with 100 runs of Claude Code in a row
+# make fridolin-inside  fridolin's own tests and its brains in cells, inside it
 # ARCH=arm64 builds for ARM instead of x86-64 (needs no emulation on a Mac).
 ARCH ?= amd64
 RUNS ?= 3
@@ -68,6 +69,23 @@ fridolin: system
 fridolin-check: system
 	python3 tests/fridolin.py $(ARCH)
 
+# fridolin's own tests, and its brains in cells. The source is a copy of what
+# the checkout has committed. "archtest" looks at the source only.
+SOURCE = out/fridolin-src
+TESTS = out/fridolin-tests-$(ARCH)
+PACKAGES = ./internal/... ./container/... ./cmd/...
+$(SOURCE)/version: FORCE | out
+	@v=$$(git -C $(FRIDOLIN) rev-parse HEAD); [ "$$(cat $@ 2>/dev/null)" = "$$v" ] || { mkdir -p $(SOURCE) && git -C $(FRIDOLIN) archive HEAD | tar -x -C $(SOURCE) && echo $$v > $@; }
+
+$(TESTS)/list: $(SOURCE)/version
+	mkdir -p $(TESTS)
+	cd $(SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go test -p 4 -c -vet=off -ldflags "-s -w" -o $(CURDIR)/$(TESTS)/ $(PACKAGES) > /dev/null
+	cd $(SOURCE) && go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' $(PACKAGES) | sed 's#.*/fridolin/##' | grep . | grep -v archtest > $(CURDIR)/$(TESTS)/list
+
+fridolin-inside: system $(TESTS)/list
+	out/mkimage -o out/inside-$(ARCH).img -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools $(SOURCE)=/src $(TESTS)=/src/tests-bin tests=/tests
+	python3 tests/inside.py $(ARCH) $(ONLY)
+
 out:
 	mkdir -p out
 
@@ -77,4 +95,4 @@ lint:
 	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
 FORCE:
-.PHONY: all system fridolin fridolin-check run check lint FORCE
+.PHONY: all system fridolin fridolin-check fridolin-inside run check lint FORCE

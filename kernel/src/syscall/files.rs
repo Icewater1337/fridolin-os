@@ -36,6 +36,7 @@ pub fn path_only(addr: usize) -> Res<Spot> {
 }
 fn cut(d: &Spot, len: u64) -> Res<()> {
     let old = d.inode.stat().size;
+    fs::file::may_grow(&d.inode, len)?;
     d.inode.truncate(len)?;
     if len < old {
         space::file_cut(&d.inode, len.div_ceil(PAGE as u64));
@@ -658,6 +659,9 @@ pub fn fallocate(fd: usize, mode: u32, off: i64, len: i64) -> Res {
     let end = off.checked_add(len).ok_or(EFBIG)? as u64;
     if !f.ops.seekable() {
         return Err(ESPIPE);
+    }
+    if matches!(mode, 0 | 16) {
+        fs::file::may_grow(&f.spot.inode, end)?;
     }
     match mode {
         0 | 1 => {
