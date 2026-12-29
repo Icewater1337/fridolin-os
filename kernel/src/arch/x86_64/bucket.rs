@@ -266,17 +266,20 @@ impl Machine {
             None => {}
         }
         v.deliver();
+        let gave = v.block.get::<u64>(at::EVENT);
         if self.enter(v).is_err() {
             proc::out_of_memory();
             return None;
         }
         let b = &v.block;
-        // An event that did not get through has to come again. Those that an
-        // instruction caused come by themselves: it starts anew.
+        // An event that did not get through has to come again. What an instruction
+        // caused does so by itself, as it starts anew. So only what we gave is given
+        // again: nothing else would be right, and where we are a guest ourselves,
+        // Linux's KVM sometimes tells here of a fault that another machine had.
         let event = b.get::<u64>(at::INFO_EVENT);
-        let by_itself = matches!((event >> 8 & 7, event & 0xff), (0 | 4, _) | (3, 3 | 4));
-        b.set(at::EVENT, if event & VALID != 0 && !by_itself { event } else { 0 });
-        v.taken(event & VALID != 0 && event >> 8 & 7 == 0);
+        let ours = event as u32 == gave as u32 && matches!((event >> 8 & 7, event & 0xff), (2, _) | (3, 1));
+        b.set(at::EVENT, if event & VALID != 0 && ours { event } else { 0 });
+        v.taken(event);
         self.leave(v)
     }
     /// Lets the processor run.
@@ -667,10 +670,11 @@ impl Vcpu {
         self.offered.set(n);
         b.set(at::VIRTUAL_INTERRUPT, OURS | n.map_or(0, |n| (n as u64) << 32 | 1 << 20 | 0xf << 16 | OFFER));
     }
-    /// It is out again. `lost`: it was about to take the interrupt, but something
-    /// came in between.
-    fn taken(&self, lost: bool) {
+    /// It is out again. If it was about to take the interrupt, and something came
+    /// in between, that is the event that did not get through.
+    fn taken(&self, event: u64) {
         if let Some(n) = self.offered.replace(None) {
+            let lost = event as u32 as u64 == VALID | n as u64;
             if !lost && self.block.get::<u64>(at::VIRTUAL_INTERRUPT) & OFFER == 0 {
                 self.wanted.set(without(self.wanted.get(), n));
                 self.served.set(with(self.served.get(), n));

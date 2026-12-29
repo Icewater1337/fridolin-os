@@ -5,55 +5,25 @@ use crate::arch::{phys_to_virt, pte, PhysAddr};
 
 pub struct PageTable {
     pub root: PhysAddr,
-    machine: bool, // for a virtual machine
 }
 fn table(pa: PhysAddr) -> &'static mut [u64; 512] {
     unsafe { &mut *(phys_to_virt(pa) as *mut [u64; 512]) }
 }
-fn new_table(machine: bool) -> Option<PhysAddr> {
-    let pa = if machine { kept::take() } else { None }.or_else(|| frame::alloc_block(0))?;
+fn new_table() -> Option<PhysAddr> {
+    let pa = frame::alloc_block(0)?;
     table(pa).fill(0);
     Some(pa)
-}
-/// Tables of machines that are gone, for the next ones. Where we are a guest
-/// ourselves, Linux's KVM goes on guarding such a page against writing, whatever
-/// it is used for by now. It copes with that except where a processor has to put
-/// a fault or an interrupt on a stack there: then it makes a double fault of it.
-/// So a page that was a table of a machine stays one.
-mod kept {
-    use super::*;
-    use crate::sync::Global;
-    use alloc::vec::Vec;
-    static KEPT: Global<Vec<PhysAddr>> = Global::new(Vec::new());
-    pub fn take() -> Option<PhysAddr> {
-        let pa = KEPT.get().pop()?;
-        frame::own(pa);
-        Some(pa)
-    }
-    /// False if it need not or cannot be kept.
-    pub fn keep(pa: PhysAddr) -> bool {
-        let yes = crate::arch::is_guest() && KEPT.get().len() < frame::total_pages() / 128;
-        if yes {
-            let _all = frame::no_charge();
-            frame::disown(pa);
-            KEPT.get().push(pa);
-        }
-        yes
-    }
 }
 #[inline]
 fn index(va: usize, level: usize) -> usize {
     (va >> (12 + 9 * level)) & 511
 }
 pub fn entry_in(root: PhysAddr, va: usize) -> Option<&'static mut u64> {
-    entry_of(root, va, false)
-}
-fn entry_of(root: PhysAddr, va: usize, machine: bool) -> Option<&'static mut u64> {
     let mut t = root;
     for level in (1..4).rev() {
         let e = &mut table(t)[index(va, level)];
         if !pte::is_table(*e) {
-            *e = pte::table(new_table(machine)?);
+            *e = pte::table(new_table()?);
         }
         t = pte::addr(*e);
     }
@@ -62,14 +32,14 @@ fn entry_of(root: PhysAddr, va: usize, machine: bool) -> Option<&'static mut u64
 impl PageTable {
     /// An empty table for a program; the kernel's half is shared.
     pub fn new() -> Option<PageTable> {
-        let root = new_table(false)?;
+        let root = new_table()?;
         crate::arch::share_kernel_half(table(root));
-        Some(PageTable { root, machine: false })
+        Some(PageTable { root })
     }
     /// One without the kernel, for a virtual machine. Its entries own nothing.
     #[cfg(target_arch = "x86_64")]
     pub fn empty() -> Option<PageTable> {
-        new_table(true).map(|root| PageTable { root, machine: true })
+        new_table().map(|root| PageTable { root })
     }
     /// The entry for `va`, if the tables down to it exist.
     pub fn find(&self, va: usize) -> Option<&'static mut u64> {
@@ -85,7 +55,7 @@ impl PageTable {
     }
     /// The entry for `va`; builds missing tables.
     pub fn entry(&self, va: usize) -> Option<&'static mut u64> {
-        entry_of(self.root, va, self.machine)
+        entry_in(self.root, va)
     }
     /// Calls `f` for every used entry in the range, skipping empty tables.
     pub fn each(&self, start: usize, end: usize, mut f: impl FnMut(usize, &mut u64)) {
@@ -137,7 +107,7 @@ impl PageTable {
                 for level in [3, 2] {
                     let e = &mut table(t)[index(va, level)];
                     if !pte::is_table(*e) {
-                        *e = pte::table(new_table(false).expect("memory for page tables"));
+                        *e = pte::table(new_table().expect("memory for page tables"));
                     }
                     t = pte::addr(*e);
                 }
@@ -158,19 +128,17 @@ impl Drop for PageTable {
     /// Frees the tables of the program's half. The pages themselves are gone
     /// already: the address space unmaps them first.
     fn drop(&mut self) {
-        fn free(t: PhysAddr, level: usize, entries: usize, machine: bool) {
+        fn free(t: PhysAddr, level: usize, entries: usize) {
             if level > 0 {
                 for i in 0..entries {
                     let e = table(t)[i];
                     if pte::is_table(e) {
-                        free(pte::addr(e), level - 1, 512, machine);
+                        free(pte::addr(e), level - 1, 512);
                     }
                 }
             }
-            if !(machine && kept::keep(t)) {
-                frame::free_block(t, 0);
-            }
+            frame::free_block(t, 0);
         }
-        free(self.root, 3, crate::arch::USER_ROOT_ENTRIES, self.machine);
+        free(self.root, 3, crate::arch::USER_ROOT_ENTRIES);
     }
 }

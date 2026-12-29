@@ -231,19 +231,13 @@ unsafe fn tables(c: &Cpu) {
 static SMAP: Var<bool> = Var::new(false);
 static XSIZE: Var<usize> = Var::new(0);
 static XMASK: Var<u64> = Var::new(0);
-static GUEST: Var<bool> = Var::new(false);
-/// Is this a virtual machine itself?
-pub fn is_guest() -> bool {
-    GUEST.get()
-}
 static KEYS: Var<bool> = Var::new(false);
 /// Can the processor forget what it has learned about jumps?
 static BARRIER: Var<bool> = Var::new(false);
 
 unsafe fn features() {
     // "TCGTCGTCGTCG": copies in one instruction are slow there.
-    GUEST.set(cpuid(1, 0)[2] >> 31 != 0);
-    let hv = GUEST.get() && cpuid(0x4000_0000, 0)[1..] == [0x5447_4354, 0x4354_4743, 0x4743_5447];
+    let hv = cpuid(1, 0)[2] >> 31 != 0 && cpuid(0x4000_0000, 0)[1..] == [0x5447_4354, 0x4354_4743, 0x4743_5447];
     let l7 = cpuid(7, 0);
     KEYS.set(l7[2] & 1 << 3 != 0);
     let top = cpuid(0x8000_0000, 0)[0];

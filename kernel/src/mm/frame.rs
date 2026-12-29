@@ -148,13 +148,6 @@ pub fn disown(pa: PhysAddr) {
         i.owner = 0;
     }
 }
-/// And this one, which nobody paid for, is now the running thread's.
-pub fn own(pa: PhysAddr) {
-    let i = &mut A.get().info[pa / PAGE];
-    i.owner = payer();
-    USED.get()[0] -= 1;
-    USED.get()[i.owner as usize] += 1;
-}
 /// What cells that are gone left behind belongs to nobody. Slow: looks at all of
 /// the memory.
 pub fn sweep(gone: impl Fn(u16) -> bool) {
