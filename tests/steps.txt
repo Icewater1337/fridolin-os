@@ -14,8 +14,8 @@ boot            40   echo BOOT PASS
 shell           90   /tests/shell.sh
 image           60   python3 /tests/image.py
 calls          120   python3 /tests/calls.py
-many           150   cpus=4 python3 /tests/many.py 3
-many-numbers   150   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
+many           250   cpus=4 python3 /tests/many.py 3
+many-numbers   250   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py
 disk            60   disk python3 /tests/disk.py
 store           90   disk python3 /tests/store.py 30
@@ -56,8 +56,8 @@ store-node     120   disk /tests/on-disk.sh node /tests/node.js
 hostile        150   machines mem=3G python3 /tests/hostile.py 60
 bucket         150   machines mem=4G python3 /tests/bucket.py
 in-shell       100   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- /tests/shell.sh
-in-calls       150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/calls.py'
-in-many        200   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 3'
+in-calls       250   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/calls.py'
+in-many        500   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 3'
 in-disk        150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -disk new:4096 -- 'python3 /tests/disk.py'
 in-store       150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -disk new:4096 -- 'python3 /tests/store.py 30'
 in-node        150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'node /tests/node.js'

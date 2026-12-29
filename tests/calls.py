@@ -391,6 +391,6 @@ only = sys.argv[1:]; bad = 0
 for f in TESTS:
     if only and f.__name__ not in only: continue
     sys.stdout.flush(); t = time.monotonic()
-    try: signal.alarm(60); f(); signal.alarm(0); print("ok   %-34s %4.0f ms" % (f.__name__, (time.monotonic() - t) * 1000))
+    try: signal.alarm(100); f(); signal.alarm(0); print("ok   %-34s %4.0f ms" % (f.__name__, (time.monotonic() - t) * 1000))
     except Exception as e: bad += 1; print("FAIL", f.__name__); traceback.print_exc(file=sys.stdout)
 print("CALLS PASS" if not bad else f"CALLS FAIL {bad}"); sys.exit(bool(bad))

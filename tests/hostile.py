@@ -13,7 +13,8 @@ B = 0x200000  # where the kernel lies
 STEER, GDT, IDT, PML4, PDPT, PD, COUNT, TABLE, STACK, RINGS, CODE = (B + x for x in (0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0xA000, 0xB000, 0x1f000, 0x20000, 0x30000))
 N = 600     # pieces in a kernel, most of them met several times
 LONG = 3000 # pieces until it goes off by itself
-# QEMU's own processor ends itself when a machine writes to cr8.
+# QEMU's own processor ends itself when a machine writes to cr8, and when one loads
+# task register 0 (which a real one refuses) and an exception then finds none.
 QEMU = "TCG" in open("/proc/cpuinfo").read()
 q, d = lambda x: struct.pack("<Q", x & (1 << 64) - 1), lambda x: struct.pack("<I", x & 0xffffffff)
 REG = dict(rax=0, rcx=1, rdx=2, rbx=3, rsp=4, rbp=5, rsi=6, rdi=7)
@@ -33,6 +34,8 @@ ODD = [bytes.fromhex(x) for x in """0f01d8 0f01da 0f01db 0f01dc 0f01dd 0f01de 0f
  f390 cc cd01 cd02 cd03 cd08 cd0e cd12 cd20 cd80 cdff f1 cf 48cf cb 48cb 9d c8000000 c9 0fc7f0 0fc7f8 f30fc7f8 0f00d8 0f00d0 0f0118 0f0110 0f0103 0f010b 0f0138
  0f01f0 660f388233 660f388013 0fae33 0fae3b 0fae2b f30f09 f30faef0 f3480faed3 0fc733 0fc733 660fc733 f30fc733 e4ff ec ed 66ed ee ef 66ef e680 6c 6d 6e 6f f36c f36e f36f
  f30f1efa f30f01e8 f30f01ea f30f01e9 0f0f 0fff 0fb9 62f1 c5f877 9b dbe3 d9f7 0f77 0fc3 8ed0 8ed8 8ee0 8ee8 8ec0 0fa1 0fa9 0fb200""".split()]
+if QEMU:
+    ODD = [x for x in ODD if x != b"\x0f\x00\xd8"]
 
 
 class Kernel:
@@ -120,7 +123,8 @@ class Kernel:
             return self.regs(rsi=self.inside(), rdi=self.inside(), rcx=r.randrange(512)) + r.choice((b"\x48\x8b\x06", b"\x48\x89\x07", b"\xf3\x48\xa5", b"\xf3\xaa", b"\xf0\x48\x0f\xc1\x07", b"\xff\xe0", b"\x48\x0f\xc7\x0e"))
         if x < .9:
             return self.regs() + r.choice(ODD) + (r.choice(ODD) if r.random() < .3 else b"")
-        return self.regs() + r.randbytes(r.randrange(1, 40))
+        noise = r.randbytes(r.randrange(1, 40))
+        return self.regs() + (noise.replace(b"\x0f\x00", b"\x0f\x01") if QEMU else noise)
 
     def build(self):
         r, m = self.r, bytearray(0x30000)
@@ -130,7 +134,7 @@ class Kernel:
         long = STEER + 0x100
         put(B, b"\xfa\xbc" + d(STACK) + b"\x0f\x01\x15" + d(GDT + 0x100) + b"\xb8" + d(PML4) + b"\x0f\x22\xd8\xb8" + d(0x6a0) + b"\x0f\x22\xe0\xb9" + d(0xc0000080) + b"\xb8" + d(0x901)
             + b"\x31\xd2\x0f\x30\xb8" + d(0x80010033) + b"\x0f\x22\xc0\xea" + d(long) + b"\x08\x00")
-        put(long, b"\x66\xb8\x10\x00\x8e\xd8\x8e\xc0\x8e\xd0\x0f\x01\x1c\x25" + d(GDT + 0x110) + mov("rcx", 0x80f) + mov("rax", 0x1ff) + b"\x31\xd2\x0f\x30" + b"\xe9" + d(STEER - (long + 57 - 14 + 0)))
+        put(long, b"\x66\xb8\x10\x00\x8e\xd8\x8e\xc0\x8e\xd0\x0f\x01\x1c\x25" + d(GDT + 0x110) + mov("rax", 18) + mov("rbx", RINGS - 0x80) + mov("rcx", 2) + b"\x0f\x01\xd9" + mov("rcx", 0x80f) + mov("rax", 0x1ff) + b"\x31\xd2\x0f\x30" + b"\xe9" + d(STEER - (long + 57 - 14 + 0)))
         # The jump's own place is easier to look up than to count.
         at = m.index(b"\x31\xd2\x0f\x30\xe9", long - B) + B + 4
         put(at + 1, d(STEER - (at + 5)))
@@ -148,6 +152,7 @@ class Kernel:
         put(PD, b"".join(q(i << 21 | 0x87) for i in range((RAM >> 21) + (2 if r.random() < .8 else 512))))
         # Each says a word each time it is met, to see how far they come.
         put(RINGS - 0x100, b"#\n")
+        put(RINGS - 0x80, b"!\n")
         table, code = [], b""
         for i in range(N):
             table.append(q(CODE + len(code)))
@@ -218,11 +223,14 @@ def main():
                     f.truncate(1 << 20)
                 args += ["-disk", name + ".disk"]
             p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            def stop():
-                p.kill()
-            t = threading.Timer(.3 + s % 100 / 100, stop)
+            # The time counts from its first word: some computers are slow to start one.
+            t = threading.Timer(20, p.kill)
             t.start()
-            out = p.communicate()[0]
+            out = p.stdout.read(1)
+            t.cancel()
+            t = threading.Timer(.3 + s % 100 / 100, p.kill)
+            t.start()
+            out += p.communicate()[0]
             t.cancel()
             text = out.decode("latin1")
             said = [l for l in text.split("\n") if "bucket: processor" in l]
@@ -247,6 +255,7 @@ def main():
                 os.unlink(f"/tmp/hostile{k}{e}")
     for x in bad[:3]:
         print("the keeper broke, seed", *x)
+    assert words[0] >= 20, f"they came nowhere: {words[0]} words"
     assert not bad and "WITNESS" in a and "WITNESS" in b and decent.returncode == 0
     for _ in range(50):
         if free() > before - 24:
