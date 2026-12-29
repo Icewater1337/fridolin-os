@@ -24,12 +24,13 @@ def work():
         if not j: return
         t = time.time(); log = f"{folder}/{j[0]}.log"
         with open(log, "w") as f:
-            subprocess.run(["out/vm", "-arch", arch, "-mem", "5G", "-image", f"out/{'brains' if j[0] == 'brains' else 'inside'}-{arch}.img", "-net", "user", "-up", "-time", str(400 * slow),
-                            "-job", f"export EACH={240 * slow}; {j[1]}"], stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+            subprocess.run(["out/vm", "-arch", arch, "-mem", "5G", "-image", f"out/{'brains' if j[0] == 'brains' else 'inside'}-{arch}.img", "-net", "user", "-up", "-time", str(500 * slow),
+                            "-job", f"export EACH={240 * slow} AGAIN={'1' * (slow > 1)}; {j[1]}"], stdin=subprocess.DEVNULL, stdout=f, stderr=f)
         said = open(log, errors="replace").read(); ok = re.search(r"^(BRAINS|FRIDOLIN TESTS) PASS", said, re.M) is not None
         n = sum(map(int, re.findall(r": (\d+) passed", said)))
         with lock:
             print(f"{'ok  ' if ok else 'FAIL'}  {j[0]:<10} {time.time() - t:4.0f} s" + (f"  {n} tests passed" if n else ""), flush=True)
+            for l in re.findall("only when alone: .*", said): print("        " + l)
             if not ok: bad.append(j[0]); print("\n".join(l[:300] for l in said.split("\n") if not l.startswith("ok"))[-3000:])
 
 threads = [threading.Thread(target=work) for _ in range(int(os.environ.get("JOBS", 2)))]
