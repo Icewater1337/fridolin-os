@@ -103,7 +103,7 @@ func main() {
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	slots := make(chan bool, *jobs)
-	bad := 0
+	bad, not := 0, 0 // that failed, that this computer cannot do
 	begin := time.Now()
 	for _, s := range steps {
 		wait.Add(1)
@@ -167,6 +167,13 @@ func main() {
 				fmt.Printf("ok    %-16s %5.0f s  %s%s\n", s.name, took, summary(name), how)
 				return
 			}
+			var x *exec.ExitError
+			if errors.As(err, &x) && x.ExitCode() == 77 {
+				_, why, _ := strings.Cut(strings.TrimSpace(read(name)), "HERE: ")
+				fmt.Printf("not   %-16s %5s    possible here: %s\n", s.name, "", why)
+				not++
+				return
+			}
 			bad++
 			fmt.Printf("FAIL  %-16s %5.0f s  %v, see %s\n", s.name, took, err, name)
 			// Its end, for where the file is not at hand.
@@ -183,7 +190,16 @@ func main() {
 		fmt.Printf("CHECK FAIL: %d of %d\n", bad, len(steps))
 		os.Exit(1)
 	}
-	fmt.Printf("CHECK PASS: %d of %d in %.0f s\n", len(steps), len(steps), time.Since(begin).Seconds())
+	rest := ""
+	if not > 0 {
+		rest = fmt.Sprintf(", %d NOT POSSIBLE HERE", not)
+	}
+	fmt.Printf("CHECK PASS: %d of %d in %.0f s%s\n", len(steps)-not, len(steps), time.Since(begin).Seconds(), rest)
+}
+
+func read(name string) string {
+	b, _ := os.ReadFile(name)
+	return string(b)
 }
 
 // summary picks the line in which the step itself says how it went.

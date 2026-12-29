@@ -33,6 +33,15 @@ func amd() bool {
 	return slices.Contains(strings.Fields(string(b)), "svm")
 }
 
+// qemuVersion is 902 for 9.2, 0 if it does not say.
+func qemuVersion() int {
+	b, _ := exec.Command("qemu-system-x86_64", "--version").Output()
+	var major, minor int
+	_, after, _ := strings.Cut(string(b), "version ")
+	fmt.Sscanf(after, "%d.%d", &major, &minor)
+	return major*100 + minor
+}
+
 func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	job := flag.String("job", "", "shell command to run instead of a login shell")
@@ -90,6 +99,12 @@ func main() {
 		// ours it loses its own flags now and then when an interrupt ends a
 		// machine: it goes on with half of the machine's state (seen in 11.2).
 		accel, cpu = "tcg,thread=single", "max"
+		if qemuVersion() < 902 {
+			// Until it has page tables of its own, a machine there sees the memory of
+			// ours: no wall, and nothing that a check could tell.
+			fmt.Fprintln(os.Stderr, "vm: NOT POSSIBLE HERE: no processor with AMD-V, and QEMU keeps its emulated machines apart only from version 9.2 on")
+			os.Exit(77)
+		}
 		fmt.Fprintln(os.Stderr, "vm: emulated, for want of a processor that lends its support")
 	}
 	if *image == "" {
