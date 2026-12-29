@@ -1,6 +1,6 @@
 //! The virtual network card.
-use super::pci::{r8, Device, Interrupt};
-use super::virtio::{Queue, Virtio};
+use super::pci::{r8, Interrupt};
+use super::virtio::{Place, Queue, Virtio};
 use crate::mm::frame::Frame;
 use crate::net::wire::{self, Card};
 use crate::sync::Mutex;
@@ -97,7 +97,7 @@ impl Interrupt for Net {
         }
     }
 }
-pub fn start_virtual(d: &Device) {
+pub fn start_virtual(d: &Place) {
     let Some(v) = Virtio::new(d, F_MAC | F_STATUS) else { return println!("a virtual network card does not start") };
     let mut mac = [0; 6];
     if v.has(F_MAC) {

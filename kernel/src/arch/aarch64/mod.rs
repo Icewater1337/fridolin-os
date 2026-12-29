@@ -14,7 +14,7 @@ mod machine;
 pub mod pte;
 mod sig;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
-pub use machine::{clocks_init, console_put, cpuinfo, cycles, enable_line, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
+pub use machine::{clocks_init, console_flush, console_put, cpuinfo, cycles, enable_line, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
 use super::{PhysAddr, USER_TOP};
@@ -781,4 +781,17 @@ pub fn backtrace() {
         fp = next;
     }
     println!();
+}
+/// Buckets need a hypervisor, which this processor does not have yet.
+pub fn inside() -> bool {
+    false
+}
+pub fn give_way() {}
+pub mod bucket {
+    use crate::errno::*;
+    use crate::fs::file::Ops;
+    use alloc::sync::Arc;
+    pub fn open() -> Res<Arc<dyn Ops>> {
+        Err(ENODEV)
+    }
 }

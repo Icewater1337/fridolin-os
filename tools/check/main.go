@@ -58,7 +58,7 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own, disk, options, size, far := *cpus, "", *more, *mem, false
+			own, disk, options, size, far, here := *cpus, "", *more, *mem, false, true
 			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
 				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
 					if own, err = strconv.Atoi(c); err != nil {
@@ -68,6 +68,8 @@ func main() {
 					options += " " + o
 				} else if m, ok := strings.CutPrefix(w[2], "mem="); ok {
 					size = m
+				} else if w[2] == "amd64" || w[2] == "arm64" {
+					here = w[2] == *arch
 				} else if w[2] == "far" {
 					far = true
 				} else if w[2] == "disk" || w[2] == "cutdisk" {
@@ -75,6 +77,9 @@ func main() {
 				} else {
 					break
 				}
+			}
+			if !here {
+				continue
 			}
 			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far})
 		}

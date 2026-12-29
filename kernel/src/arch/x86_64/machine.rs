@@ -20,6 +20,9 @@ unsafe fn inb(p: u16) -> u8 {
 }
 
 pub fn serial_init() {
+    if inside() {
+        return;
+    }
     unsafe {
         outb(COM1 + 1, 0);
         outb(COM1 + 3, 0x80);
@@ -32,6 +35,9 @@ pub fn serial_init() {
     }
 }
 pub fn console_put(b: u8) {
+    if inside() {
+        return inside::put(b);
+    }
     unsafe {
         for _ in 0..1_000_000 {
             if inb(COM1 + 5) & 0x20 != 0 {
@@ -39,6 +45,12 @@ pub fn console_put(b: u8) {
             }
         }
         outb(COM1, b);
+    }
+}
+/// That was all for now.
+pub fn console_flush() {
+    if inside() {
+        inside::flush();
     }
 }
 pub fn serial_interrupt() {
@@ -49,11 +61,28 @@ pub fn serial_interrupt() {
     }
 }
 
-fn lapic(reg: usize) -> *mut u32 {
-    phys_to_virt(LAPIC + reg) as *mut u32
+/// The registers of this processor's interrupt controller. In a bucket they are
+/// registers of the processor, which the same manual calls "x2APIC".
+fn lapic(reg: usize) -> u32 {
+    unsafe {
+        if inside() {
+            rdmsr(0x800 + reg as u32 / 16) as u32
+        } else {
+            (phys_to_virt(LAPIC + reg) as *const u32).read_volatile()
+        }
+    }
+}
+fn set_lapic(reg: usize, v: u32) {
+    unsafe {
+        if inside() {
+            wrmsr(0x800 + reg as u32 / 16, v as u64)
+        } else {
+            (phys_to_virt(LAPIC + reg) as *mut u32).write_volatile(v)
+        }
+    }
 }
 pub fn eoi() {
-    unsafe { lapic(0xb0).write_volatile(0) };
+    set_lapic(0xb0, 0);
 }
 static TSC_BASE: Var<u64> = Var::new(0);
 static TSC_MULT: Var<u64> = Var::new(0); // nanoseconds per tick, 32 fraction bits
@@ -72,24 +101,27 @@ pub fn now() -> u64 {
 }
 /// This processor's own interrupt controller and timer.
 pub unsafe fn own_clock() {
-    wrmsr(0x1b, 0xfee0_0800 | if smp::me().id.get() == 0 { 0x100 } else { 0 });
-    lapic(0xf0).write_volatile(0x1ff);
-    lapic(0x80).write_volatile(0);
-    lapic(0x3e0).write_volatile(0xb); // count undivided
-    lapic(0x320).write_volatile(TIMER_VECTOR as u32); // once per setting
+    if !inside() {
+        wrmsr(0x1b, 0xfee0_0800 | if smp::me().id.get() == 0 { 0x100 } else { 0 });
+    }
+    set_lapic(0xf0, 0x1ff);
+    set_lapic(0x80, 0);
+    set_lapic(0x3e0, 0xb); // count undivided
+    set_lapic(0x320, TIMER_VECTOR as u32); // once per setting
 }
 /// The number other processors reach this one by.
 pub fn number() -> u32 {
-    unsafe { lapic(0x20).read_volatile() >> 24 }
+    if inside() { lapic(0x20) } else { lapic(0x20) >> 24 }
 }
 fn command(to: u32, what: u32) {
-    unsafe {
-        while lapic(0x300).read_volatile() & 1 << 12 != 0 {
-            core::hint::spin_loop();
-        }
-        lapic(0x310).write_volatile(to << 24);
-        lapic(0x300).write_volatile(what);
+    if inside() {
+        return unsafe { wrmsr(0x830, (to as u64) << 32 | what as u64) };
     }
+    while lapic(0x300) & 1 << 12 != 0 {
+        core::hint::spin_loop();
+    }
+    set_lapic(0x310, to << 24);
+    set_lapic(0x300, what);
 }
 pub fn send(to: u32, vector: u32) {
     command(to, 0x4000 | vector);
@@ -127,18 +159,24 @@ pub fn stop_others() {
 pub fn clocks_init() {
     unsafe {
         own_clock();
-        lapic(0x320).write_volatile(1 << 16);
+        if inside() {
+            TSC_HZ.set(inside::facts().0);
+            TSC_MULT.set(((1_000_000_000u128 << 32) / TSC_HZ.get() as u128) as u64);
+            LAPIC_MULT.set(1 << 32); // it counts nanoseconds
+            return TSC_BASE.set(tsc());
+        }
+        set_lapic(0x320, 1 << 16);
         let mut best = (u64::MAX, 0u64);
         const COUNT: u32 = 11932; // 10 ms
         for _ in 0..3 {
             outb(0x61, inb(0x61) & 0xfc | 1);
             outb(0x43, 0xb0);
             outb(0x42, COUNT as u8);
-            lapic(0x380).write_volatile(u32::MAX);
+            set_lapic(0x380, u32::MAX);
             outb(0x42, (COUNT >> 8) as u8);
-            let (t0, l0) = (tsc(), lapic(0x390).read_volatile());
+            let (t0, l0) = (tsc(), lapic(0x390));
             while inb(0x61) & 0x20 == 0 {}
-            let (t1, l1) = (tsc(), lapic(0x390).read_volatile());
+            let (t1, l1) = (tsc(), lapic(0x390));
             if t1 - t0 < best.0 {
                 best = (t1 - t0, (l0 - l1) as u64);
             }
@@ -148,8 +186,8 @@ pub fn clocks_init() {
         TSC_MULT.set(((ns << 32) / best.0 as u128) as u64);
         LAPIC_MULT.set((((best.1 as u128) << 32) / ns) as u64);
         TSC_BASE.set(tsc());
-        lapic(0x380).write_volatile(0);
-        lapic(0x320).write_volatile(TIMER_VECTOR as u32); // once per setting
+        set_lapic(0x380, 0);
+        set_lapic(0x320, TIMER_VECTOR as u32); // once per setting
         // Both old interrupt controllers off, serial port through the new one.
         outb(0x21, 0xff);
         outb(0xa1, 0xff);
@@ -165,11 +203,11 @@ pub fn clocks_init() {
 pub fn set_timer(at: u64) {
     let delta = at.saturating_sub(now()).clamp(1000, 1_000_000_000);
     let ticks = (delta as u128 * LAPIC_MULT.get() as u128 >> 32).clamp(1, u32::MAX as u128) as u32;
-    unsafe { lapic(0x380).write_volatile(ticks) };
+    set_lapic(0x380, ticks);
 }
 /// Has the processor's interrupt controller this one in hand?
 pub fn waiting(v: usize) -> bool {
-    let bit = |r: usize| unsafe { lapic(r + v / 32 * 16).read_volatile() >> (v % 32) & 1 != 0 };
+    let bit = |r: usize| lapic(r + v / 32 * 16) >> (v % 32) & 1 != 0;
     bit(0x100) || bit(0x200)
 }
 pub fn idle() {
@@ -180,6 +218,9 @@ pub fn irq_off() {
 }
 /// Seconds since 1970 from the battery clock.
 pub fn wall_clock() -> i64 {
+    if inside() {
+        return (inside::call(inside::TIME, 0, 0, 0) / 1_000_000_000) as i64;
+    }
     unsafe {
         let get = |r: u8| {
             outb(0x70, r);
@@ -214,6 +255,9 @@ pub fn days(y: i64, m: i64, d: i64) -> i64 {
 /// Ends the virtual machine. A test sees the code as QEMU's exit status.
 pub fn power_off(code: u8) -> ! {
     println!("power off ({})", code);
+    if inside() {
+        inside::call(inside::OFF, code as u64, 0, 0);
+    }
     unsafe {
         if code != 0 {
             outb(0xf4, code);
@@ -226,6 +270,9 @@ pub fn power_off(code: u8) -> ! {
     }
 }
 pub fn restart() -> ! {
+    if inside() {
+        inside::call(inside::OFF, 0x100, 0, 0);
+    }
     unsafe {
         outb(0xcf9, 6);
         loop {

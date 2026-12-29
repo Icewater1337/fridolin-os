@@ -129,6 +129,9 @@ fn enter_slowly() {
         answer();
         core::hint::spin_loop();
         n = n.wrapping_add(1);
+        if n % 1024 == 0 {
+            arch::give_way();
+        }
         if n % 64 == 0 && urgent == 0 && arch::now().saturating_sub(t0) > TOO_LONG {
             let _ = URGENT.compare_exchange(0, mark, Relaxed, Relaxed);
         }
@@ -180,8 +183,13 @@ pub fn ask(who: impl Fn(&Cpu) -> bool) {
         }
     }
     for c in others() {
+        let mut n = 0u32;
         while mask >> c.id.get() & 1 != 0 && c.asked.load(Acquire) {
             core::hint::spin_loop();
+            n = n.wrapping_add(1);
+            if n % 1024 == 0 {
+                arch::give_way();
+            }
         }
     }
 }

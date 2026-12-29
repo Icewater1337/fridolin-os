@@ -1,10 +1,11 @@
 //! Virtual devices as the OASIS standard "Virtual I/O Device (VIRTIO)
 //! version 1.2" describes them, over PCI. Requests travel through rings in
 //! memory that both sides can see.
-use super::pci::{r16, r32, r8, w16, w32, w8, Device};
+use super::pci::{self, r16, r32, r8, w16, w32, w8, Device, Interrupt};
 use crate::arch;
 use crate::mm::frame::Frame;
 use crate::sync::Var;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering::SeqCst};
 
@@ -15,12 +16,60 @@ const OWN: usize = 4;
 pub const VERSION_1: u64 = 1 << 32;
 const INDIRECT: u64 = 1 << 28;
 
-/// The kind of virtual device, if it is one: 1 network, 2 disk, 4 chance.
-pub fn kind(d: &Device) -> Option<u16> {
-    match d.kind {
-        (0x1af4, p @ 0x1040..=0x107f) => Some(p - 0x1040),
-        (0x1af4, 0x1000..=0x103f) => Some(d.sub),
-        _ => None,
+/// Where a virtual device is.
+pub struct Place {
+    /// 1 network, 2 disk, 3 a line to somebody, 4 chance.
+    pub kind: u16,
+    parts: [usize; 5],
+    step: usize, // between the places where rings are announced
+    bus: Bus,
+}
+enum Bus {
+    Pci(Device),
+    Bucket(usize),
+}
+pub fn find() -> Vec<Place> {
+    if arch::inside() {
+        return (0..16).filter_map(in_bucket).collect();
+    }
+    pci::find().into_iter().filter_map(on_pci).collect()
+}
+fn on_pci(d: Device) -> Option<Place> {
+    let kind = match d.kind {
+        (0x1af4, p @ 0x1040..=0x107f) => p - 0x1040,
+        (0x1af4, 0x1000..=0x103f) => d.sub,
+        _ => return None,
+    };
+    let (mut parts, mut step) = ([0; 5], 0);
+    for c in d.caps(9) {
+        let (kind, bar, off) = (r8(c + 3) as usize, r8(c + 4) as usize, r32(c + 8) as usize);
+        if kind < 5 && bar < 6 && d.bars[bar].0 != 0 && parts[kind] == 0 {
+            parts[kind] = d.bars[bar].0 + off;
+            if kind == NOTIFY {
+                step = r32(c + 16) as usize;
+            }
+        }
+    }
+    Some(Place { kind, parts, step, bus: Bus::Pci(d) })
+}
+/// The bus of a bucket: every 4 KB a device, its parts in fixed places, the last
+/// two registers our own: its kind, and which interrupt it is to use.
+fn in_bucket(n: usize) -> Option<Place> {
+    let at = (n + 1) << 12;
+    let kind = r32(at + 0x400) as u16;
+    (kind != 0).then_some(Place { kind, parts: [0, at, at + 0x100, at + 0x200, at + 0x300], step: 0, bus: Bus::Bucket(at) })
+}
+impl Place {
+    /// Lets the device interrupt us.
+    pub fn start(&self, who: Arc<dyn Interrupt>) {
+        match &self.bus {
+            Bus::Pci(d) => d.start(who),
+            Bus::Bucket(at) => {
+                let line = arch::message_line().expect("lines for the few devices of a bucket");
+                w32(at + 0x404, arch::message(line).1);
+                pci::listen(line, who);
+            }
+        }
     }
 }
 pub struct Virtio {
@@ -30,17 +79,8 @@ pub struct Virtio {
 }
 impl Virtio {
     /// Wakes the device up and agrees on `want`, as far as it can do that.
-    pub fn new(d: &Device, want: u64) -> Option<Virtio> {
-        let mut v = Virtio { parts: [0; 5], step: 0, features: 0 };
-        for c in d.caps(9) {
-            let (kind, bar, off) = (r8(c + 3) as usize, r8(c + 4) as usize, r32(c + 8) as usize);
-            if kind < 5 && bar < 6 && d.bars[bar].0 != 0 && v.parts[kind] == 0 {
-                v.parts[kind] = d.bars[bar].0 + off;
-                if kind == NOTIFY {
-                    v.step = r32(c + 16) as usize;
-                }
-            }
-        }
+    pub fn new(d: &Place, want: u64) -> Option<Virtio> {
+        let mut v = Virtio { parts: d.parts, step: d.step, features: 0 };
         let c = v.parts[COMMON];
         if c == 0 || v.parts[NOTIFY] == 0 || v.parts[ISR] == 0 {
             return None;
@@ -77,7 +117,7 @@ impl Virtio {
     }
     /// Reads and clears the reason of an interrupt on a shared line.
     pub fn reason(&self) -> u8 {
-        r8(self.parts[ISR])
+        if arch::inside() { 1 } else { r8(self.parts[ISR]) } // nobody shares there
     }
     /// Ring number `i`, for up to `most` requests at a time.
     pub fn queue(&self, i: u16, most: u16) -> Option<Queue> {
@@ -252,7 +292,7 @@ impl Queue {
 }
 
 /// A virtual source of chance: fills the memory once.
-pub fn ask_for_chance(d: &Device) {
+pub fn ask_for_chance(d: &Place) {
     let Some(v) = Virtio::new(d, 0) else { return };
     let (Some(q), Some(f)) = (v.queue(0, 8), Frame::zeroed()) else { return };
     v.ready();

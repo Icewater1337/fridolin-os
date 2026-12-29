@@ -35,6 +35,13 @@ out/kernel-arm64: FORCE out/mkimage | out
 	@cd kernel && cargo build --quiet --release --target $(TARGET)
 	@out/mkimage -flat kernel/target/$(TARGET)/release/kernel -o $@
 
+# The same kernel once more, for the machines in the machine: what is inside of
+# a bucket (docs/BUCKETS.md).
+out/lean-$(ARCH): out/kernel-$(ARCH) out/mkimage
+	@out/mkimage -lean out/kernel-$(ARCH) -o $@
+INSIDE_amd64 = out/lean-amd64=/lib/fridolin-os/kernel
+INSIDE = $(INSIDE_$(ARCH))
+
 out/vm: tools/vm/cut.go tools/vm/cable.go
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
@@ -47,10 +54,10 @@ out/root-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target tests --output type=tar,dest=$@ image
 
 DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
-WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools
+WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools
 comma := ,
-$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(shell find tests image/files -type f -not -name '*.pyc')
-	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init tests=/tests
+$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find tests image/files -type f -not -name '*.pyc')
+	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) tests=/tests
 
 # The system with fridolin, built from the checkout next to this one. That
 # one is only read. FRIDOLIN names another place.
@@ -62,7 +69,7 @@ out/system-$(ARCH).tar: image/Dockerfile | out
 out/fridolin-$(ARCH): FORCE | out
 	cd $(FRIDOLIN) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X $$(go list -m)/internal/version.version=$$(git describe --tags --always)" -o $(CURDIR)/$@ ./cmd/fridolin
 
-$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/mkimage $(shell find image/files image/system -type f)
+$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find image/files image/system -type f)
 	out/mkimage -o $@ $(WHOLE)
 
 system: out/kernel-$(ARCH) $(SYSTEM) out/vm

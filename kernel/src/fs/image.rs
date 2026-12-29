@@ -4,14 +4,21 @@
 //!   mtime i64 (seconds), size u64, offset u64, device u64, path bytes, and
 //!   for links their target (size bytes); padded to 8 bytes.
 //! File contents start on page borders and are padded with zeros.
+use super::file::{File, Ops};
 use super::ram::Ram;
 use super::*;
 use crate::arch::virt_to_phys;
+use crate::mm::{frame::Frame, PAGE};
+use crate::sync::Var;
+
+/// Where it is: address and length.
+static AT: Var<(usize, usize)> = Var::new((0, 0));
 
 pub fn load(root: &Arc<Ram>, img: &'static [u8]) -> Result<(), alloc::string::String> {
     if img.len() < 16 || &img[..8] != b"FOSIMG1\0" {
         return Err(format!("not found ({} bytes)", img.len()));
     }
+    AT.set((virt_to_phys(img.as_ptr() as usize), img.len()));
     let u16at = |o: usize| u16::from_le_bytes(img[o..o + 2].try_into().unwrap());
     let u32at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
     let u64at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
@@ -63,4 +70,35 @@ pub fn load(root: &Arc<Ram>, img: &'static [u8]) -> Result<(), alloc::string::St
     }
     println!("program image: {} entries", count);
     Ok(())
+}
+
+/// /dev/image: all of it as one file, to be mapped. Buckets see it that way.
+pub struct Whole;
+impl Ops for Whole {
+    fn size(&self) -> Option<u64> {
+        Some(AT.get().1 as u64)
+    }
+    fn seekable(&self) -> bool {
+        true
+    }
+    fn map(&self, _: &File) -> Res<Option<Spot>> {
+        static SPOT: crate::sync::Global<Option<Spot>> = crate::sync::Global::new(None);
+        Ok(Some(SPOT.get().get_or_insert_with(|| label(Arc::new(Pages), alloc::string::String::from("/dev/image"))).clone()))
+    }
+    fn any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+struct Pages;
+impl Inode for Pages {
+    fn stat(&self) -> Stat {
+        Stat { mode: S_IFREG | 0o444, nlink: 1, size: AT.get().1 as u64, ..Default::default() }
+    }
+    fn page(&self, idx: u64, _write: bool) -> Res<Frame> {
+        self.cached_page(idx).ok_or(EINVAL)
+    }
+    fn cached_page(&self, idx: u64) -> Option<Frame> {
+        let (at, len) = AT.get();
+        (idx < len.div_ceil(PAGE) as u64).then(|| Frame::share(at + idx as usize * PAGE))
+    }
 }

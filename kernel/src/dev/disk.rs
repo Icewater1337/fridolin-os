@@ -3,8 +3,8 @@
 //! A disk is a row of blocks of 4 KB. Requests are answered in any order, and
 //! what was written is safe only after a flush that was asked for after the
 //! write was answered.
-use super::pci::{r32, Device, Interrupt};
-use super::virtio::{Piece, Queue, Virtio};
+use super::pci::{r32, Interrupt};
+use super::virtio::{Piece, Place, Queue, Virtio};
 use crate::errno::*;
 use crate::fs::file::{File, Ops};
 use crate::mm::frame::Frame;
@@ -187,7 +187,7 @@ impl Interrupt for Virtual {
         self.push();
     }
 }
-pub fn start_virtual(d: &Device) {
+pub fn start_virtual(d: &Place) {
     let Some(v) = Virtio::new(d, F_FLUSH | F_RO) else { return println!("a virtual disk does not start") };
     let own = v.own();
     let sectors = r32(own) as u64 | (r32(own + 4) as u64) << 32;

@@ -1,7 +1,7 @@
 //! AMD's support for virtual machines, as volume 2 of the AMD64 Architecture
 //! Programmer's Manual describes it, chapter 15. This file knows the
 //! processor's side: the control block of a virtual processor, and the way in
-//! and out. What the machine is made of is in `crate::bucket`.
+//! and out. What the machine is made of is in `bucket.rs`.
 use super::*;
 use core::arch::global_asm;
 
@@ -12,15 +12,12 @@ pub const EFER_SVME: u64 = 1 << 12;
 
 /// Offsets in the control block.
 pub mod at {
-    pub const INTERCEPT_CR: usize = 0x00;
     pub const INTERCEPT_DR: usize = 0x04;
     pub const INTERCEPT_EXCEPTIONS: usize = 0x08;
     pub const INTERCEPT_1: usize = 0x0c;
     pub const INTERCEPT_2: usize = 0x10;
-    pub const INTERCEPT_3: usize = 0x14;
     pub const IO_MAP: usize = 0x40;
     pub const MSR_MAP: usize = 0x48;
-    pub const TSC_OFFSET: usize = 0x50;
     pub const ASID: usize = 0x58;
     pub const FLUSH: usize = 0x5c;
     pub const VIRTUAL_INTERRUPT: usize = 0x60;
@@ -59,14 +56,25 @@ pub mod at {
 }
 /// Why the machine stopped.
 pub mod exit {
-    pub const INTERRUPT: u64 = 0x60;
+    pub const DEBUG: u64 = 0x41;
+    pub const ALIGNMENT: u64 = 0x51;
+    pub const BROKEN: u64 = 0x52;
+    pub const INTERRUPT: u64 = 0x60; // or an NMI, or one for the firmware ...
+    pub const INIT: u64 = 0x63;
+    pub const WINDOW: u64 = 0x64; // it takes interrupts now
+    pub const RDPMC: u64 = 0x6f;
     pub const CPUID: u64 = 0x72;
+    pub const INVD: u64 = 0x76;
     pub const HLT: u64 = 0x78;
     pub const IO: u64 = 0x7b;
     pub const MSR: u64 = 0x7c;
+    pub const TASK_SWITCH: u64 = 0x7d;
     pub const SHUTDOWN: u64 = 0x7f;
     pub const CALL: u64 = 0x81;
+    pub const WBINVD: u64 = 0x89;
+    pub const XSETBV: u64 = 0x8d;
     pub const PAGE: u64 = 0x400;
+    pub const REFUSED: u64 = u64::MAX;
 }
 
 /// What this processor can do: how many machines it can keep apart, and its
