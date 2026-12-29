@@ -6,9 +6,11 @@ import codecs, fcntl, os, pty, re, select, struct, sys, termios, time
 top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 code = open(top + "/tests/claude-run/interactive.py").read()
 exec(code[code.index("class Screen:"):code.index("screen = Screen()")])
+disk = f"{top}/out/check-{sys.argv[1]}/console.disk"
+with open(disk, "wb") as f: f.truncate(1 << 30)
 pid, fd = pty.fork()
 if pid == 0:
-    os.chdir(top); time.sleep(0.3); os.execv("out/vm", ["out/vm", "-arch", sys.argv[1], "-mem", "2G"])
+    os.chdir(top); time.sleep(0.3); os.execv("out/vm", ["out/vm", "-arch", sys.argv[1], "-mem", "2G", "-disk", disk])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 110, 0, 0))
 screen = Screen(); screen.resize(36, 110); decode = codecs.getincrementaldecoder("utf-8")("replace")
 def pump(t):
@@ -38,4 +40,5 @@ keys("/exit"); keys("\r"); pump(1)
 keys("clear; git log --oneline\r"); expect(r"(?m)^[0-9a-f]{7} .*x$")
 # The system goes on without anybody at the console; "sys off" ends it.
 keys("exit\r", 1.5); keys("clear; sys | head -1\r"); expect("(?m)^services:"); keys("sys off\r", 3); expect(r"power off \(0\)")
+if re.search("in use|not closed", screen.text()): print("FAIL the disk was not closed\n" + screen.text().strip()); sys.exit(1)
 print("CONSOLE PASS")

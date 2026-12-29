@@ -8,5 +8,5 @@ fi
 # Its home, with the logins of Claude Code, is not in its own folder: that one is
 # hidden from the sessions it runs.
 export HOME=/data/home TZ=UTC LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin
-cd "$HOME"
+cd "$HOME" 2>/dev/null || cd / # it is there once the machine has joined
 exec /opt/fridolin/fridolin node "$@" --state-dir /data/node

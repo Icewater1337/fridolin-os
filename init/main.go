@@ -118,6 +118,7 @@ var children = struct {
 	sync.Mutex
 	ends map[int]chan int
 	new  *sync.Cond
+	over bool // the system switches off: nothing starts any more
 }{ends: map[int]chan int{}}
 
 func init() { children.new = sync.NewCond(&children) }
@@ -127,6 +128,9 @@ func init() { children.new = sync.NewCond(&children) }
 func start(args []string, a *os.ProcAttr) (chan int, int, error) {
 	children.Lock()
 	defer children.Unlock()
+	for children.over {
+		children.new.Wait() // for ever
+	}
 	p, err := os.StartProcess(args[0], args, a)
 	if err != nil {
 		return nil, 0, err
@@ -174,15 +178,19 @@ var ending sync.Mutex // taken once and never given back
 func shutDown(code int, again bool) {
 	ending.Lock()
 	stopServices()
-	syscall.Kill(-1, syscall.SIGTERM)
-	for range 20 {
-		if syscall.Kill(-1, 0) != nil {
-			break
+	// Not another shell at the console, for one: it would keep the disk busy.
+	children.Lock()
+	children.over = true
+	children.Unlock()
+	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		syscall.Kill(-1, s)
+		for range 20 {
+			if syscall.Kill(-1, 0) != nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	syscall.Kill(-1, syscall.SIGKILL)
-	time.Sleep(20 * time.Millisecond)
 	closeData()
 	off(code, again)
 }
