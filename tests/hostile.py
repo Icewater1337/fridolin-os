@@ -14,7 +14,8 @@ STEER, GDT, IDT, PML4, PDPT, PD, COUNT, TABLE, STACK, RINGS, CODE = (B + x for x
 N = 600     # pieces in a kernel, most of them met several times
 LONG = 3000 # pieces until it goes off by itself
 # QEMU's own processor ends itself when a machine writes to cr8, and when one loads
-# task register 0 (which a real one refuses) and an exception then finds none.
+# task register 0 (which a real one refuses) and an exception then finds none, and at an
+# instruction on the last address of all.
 QEMU = "TCG" in open("/proc/cpuinfo").read()
 # On these, GitHub's computers have a layer below ours that keeps the fault with which
 # a machine ended and gives it to the next one on that processor, with its first
@@ -108,6 +109,9 @@ class Kernel:
             return self.msr(0x830, r.randrange(3) << 32 | r.choice((0, 4, 5, 6, 6, r.randrange(8))) << 8 | r.choice((8, r.randrange(256))))
         if x < .31:  # the clock
             return self.msr(0x832, r.randrange(32, 256) | r.choice((0, 1 << 17))) + self.msr(0x83e, r.randrange(16)) + self.msr(0x838, r.choice((1, 100, 10000, self.number()))) + r.choice((b"", b"\xfb\x90\x90", b"\xfb\xf4"))
+        if x < .312 and not QEMU:  # an instruction that we do in its place, as the last of all addresses
+            what = r.choice((b"\xf4", b"\x0f\x01\xd9", b"\x0f\xa2", b"\x0f\x32", b"\x0f\x30", b"\x0f\x08", b"\x0f\x01\xd1"))
+            return b"".join(mov("rdi", i - len(what)) + b"\xc6\x07" + bytes([c]) for i, c in enumerate(what)) + self.regs(rax=r.choice((0, 1, 2, 18)), rcx=r.choice((0, 0x10, 0x800, 0x830)), rdi=-len(what)) + b"\xff\xe7"
         if x < .325:  # the registers that say how the processor works
             n = r.choice((0, 0, 2, 3, 4, 4, 0 if QEMU else 8))
             s = b"\x44\x0f\x20\xc0" if n == 8 else bytes([0x0F, 0x20, 0xC0 | n << 3])
@@ -151,9 +155,10 @@ class Kernel:
         put(GDT + 0x110, struct.pack("<HQ", 4095, IDT))
         put(IDT, b"".join(struct.pack("<HHBBHII", STEER & 0xffff, 8, 0, 0x8e if r.random() < .98 else r.getrandbits(8), STEER >> 16, 0, 0) for _ in range(256)))
         put(PML4, q(PDPT | 7) + bytes(8 * 510) + q(PDPT | 7))
-        put(PDPT, b"".join(q(PD + 0x1000 * i | 7) for i in range(4)))
+        put(PDPT, b"".join(q(PD + 0x1000 * i | 7) for i in range(4)) + bytes(8 * 507) + q(PD | 7))
         # Its memory, the image above it, and now and then what lies beyond.
         put(PD, b"".join(q(i << 21 | 0x87) for i in range((RAM >> 21) + (2 if r.random() < .8 else 512))))
+        put(PD + 8 * 511, q(RAM - (2 << 20) | 0x87)) # the last addresses of all, by way of the last entry in each table
         # Each says a word each time it is met, to see how far they come.
         put(RINGS - 0x100, b"#\n")
         put(RINGS - 0x80, b"!\n")

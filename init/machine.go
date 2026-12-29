@@ -630,7 +630,7 @@ func intoCell(args []string, ram uint64, kernel, disk string) error {
 	}
 	// For the machine's memory, the tables for it, and this program.
 	most := ram + ram/128 + 256<<20
-	return enterCell(append([]string{"--clearenv", "--unshare-net", "--ro-bind", me, "/machine", "--chdir", "/",
+	return enterCell(append([]string{"--clearenv", "--unshare-net", "--die-with-parent", "--ro-bind", me, "/machine", "--chdir", "/",
 		"--tasks", "100", "--memory", strconv.FormatUint(most, 10), "/machine", inCell, strings.Trim(strings.ReplaceAll(fmt.Sprint(n), " ", ","), "[]")}, args...))
 }
 func runMachine(ram uint64, cpus int, line string, files [4]int, wire int) (int, error) {

@@ -22,6 +22,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +42,10 @@ import (
 // its certificate, which it made up when the bucket was switched on.
 
 const (
-	longestHead = 1 << 20 // of a request
+	longestHead = 64 << 10 // of a request, all its lines
+	mostLines   = 1 << 8   // of them, but for what comes with the last ones
+	headWithin  = time.Minute
+	headPart    = 1 << 9 // is read at once
 )
 
 type proxy struct {
@@ -92,12 +97,20 @@ func newProxy(p bucketPlan) (*proxy, error) {
 	}
 	x := &proxy{name: p.Name, ca: ca, key: key, leafs: map[string]*tls.Certificate{}, open: map[*link]bool{}, refused: map[string]bool{}}
 	x.out = &http.Transport{
-		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			host, port, err := hostPort(addr, 0)
 			if err != nil {
 				return nil, err
 			}
-			return dial(host, port)
+			// Asked once more, in case somebody spells a name in a way that the
+			// library understands differently.
+			x.mu.Lock()
+			ok := x.allowed(host, port)
+			x.mu.Unlock()
+			if !ok {
+				return nil, errors.New(no(host, port))
+			}
+			return x.dial(ctx, host, port)
 		},
 		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1 only
 		TLSHandshakeTimeout: 20 * time.Second,
@@ -138,7 +151,7 @@ func (x *proxy) follow(p bucketPlan) {
 	}
 	x.mu.Unlock()
 	for _, f := range end {
-		f()
+		go f() // it says so to the bucket, which may be deaf
 	}
 	x.out.CloseIdleConnections()
 }
@@ -157,6 +170,9 @@ func goodRule(s string) (string, error) {
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
+
+var oneName = regexp.MustCompile(`^[a-z0-9_*.:-]+$`)
+
 func hostPort(s string, usual int) (string, int, error) {
 	host, p := s, ""
 	if h, q, err := net.SplitHostPort(s); err == nil {
@@ -172,8 +188,12 @@ func hostPort(s string, usual int) (string, int, error) {
 		}
 		port = n
 	}
-	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
-	if host == "" || len(host) > 253 {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	// One name has one spelling, also for whoever reads it after us.
+	if !oneName.MatchString(host) || strings.Contains(host, "..") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || len(host) > 253 {
 		return "", 0, fmt.Errorf("%q has no name", s)
 	}
 	if host == theHost {
@@ -208,6 +228,13 @@ func (x *proxy) allowed(host string, port int) bool {
 	return false
 }
 
+// named: does a rule name it exactly, not only with a star?
+func (x *proxy) named(host string, port int) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return slices.ContainsFunc(x.rules, func(r rule) bool { return r.Host == net.JoinHostPort(host, strconv.Itoa(port)) })
+}
+
 // may asks for a connection. The link is to be given back with drop.
 func (x *proxy) may(host string, port int, end func()) *link {
 	x.mu.Lock()
@@ -230,31 +257,42 @@ func (x *proxy) drop(l *link) {
 }
 
 // dial connects to a machine by its name. A name can point anywhere, also at
-// this computer, which a bucket reaches only where a rule says "localhost".
-func dial(host string, port int) (net.Conn, error) {
+// this computer, which a bucket reaches only where a rule says "localhost", and at
+// the local network, which it reaches only where a rule has the whole name.
+func (x *proxy) dial(ctx context.Context, host string, port int) (net.Conn, error) {
 	d := net.Dialer{Timeout: 15 * time.Second}
 	p := strconv.Itoa(port)
 	if host == "localhost" {
-		return d.Dial("tcp", net.JoinHostPort("127.0.0.1", p))
+		return d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", p))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	short, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	l, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	l, err := net.DefaultResolver.LookupNetIP(short, "ip", host)
 	if err != nil {
 		return nil, err
 	}
-	err = fmt.Errorf("%s is this computer", host)
+	near := x.named(host, port)
+	err = fmt.Errorf("%s is nowhere", host)
 	for _, a := range l {
 		if thisComputer(a.Unmap()) {
+			err = fmt.Errorf("%s is this computer", host)
+			continue
+		}
+		if !near && localNetwork(a.Unmap()) {
+			err = fmt.Errorf("%s is in the local network, for which a rule has to have the whole name", host)
 			continue
 		}
 		var c net.Conn
-		if c, err = d.Dial("tcp", net.JoinHostPort(a.Unmap().String(), p)); err == nil {
+		if c, err = d.DialContext(ctx, "tcp", net.JoinHostPort(a.Unmap().String(), p)); err == nil {
 			return c, nil
 		}
 	}
 	return nil, err
 }
+
+var sharedNet = netip.MustParsePrefix("100.64.0.0/10") // Tailscale's, too
+
+func localNetwork(a netip.Addr) bool { return a.IsPrivate() || sharedNet.Contains(a) }
 func thisComputer(a netip.Addr) bool {
 	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsInterfaceLocalMulticast() {
 		return true
@@ -278,33 +316,42 @@ func thisComputer(a netip.Addr) bool {
 // bounded is a connection whose requests cannot have an endless head.
 type bounded struct {
 	net.Conn
-	left int64
+	left, lines int64
 }
 
 func (b *bounded) Read(p []byte) (int, error) {
-	if b.left <= 0 {
+	if b.left <= 0 || b.lines <= 0 {
 		return 0, errors.New("the head of the request is too long")
 	}
 	n, err := b.Conn.Read(p[:min(int64(len(p)), b.left)])
 	b.left -= int64(n)
+	if b.lines != math.MaxInt64 {
+		b.lines -= int64(bytes.Count(p[:n], []byte("\n")))
+	}
 	return n, err
 }
 
 // client is somebody who sends requests, in the clear or not.
 type client struct {
-	b *bounded
-	r *bufio.Reader
+	b   *bounded
+	r   *bufio.Reader
+	cut func() // ends the connection to the bucket
 }
 
-func newClient(c net.Conn) *client {
+func newClient(c net.Conn, cut func()) *client {
 	b := &bounded{Conn: c}
-	return &client{b, bufio.NewReader(b)}
+	return &client{b, bufio.NewReaderSize(b, headPart), cut}
 }
 func (c *client) next() (*http.Request, error) {
-	c.b.left = longestHead
-	q, err := http.ReadRequest(c.r)
-	c.b.left = math.MaxInt64
-	return q, err
+	// What comes with the head's last lines may already be data, with lines too.
+	c.b.left, c.b.lines = longestHead, mostLines+headPart
+	defer func() { c.b.left, c.b.lines = math.MaxInt64, math.MaxInt64 }()
+	if _, err := c.r.Peek(1); err != nil { // may take as long as it likes
+		return nil, err
+	}
+	late := time.AfterFunc(headWithin, c.cut)
+	defer late.Stop()
+	return http.ReadRequest(c.r)
 }
 func (c *client) say(code int, text string) {
 	fmt.Fprintf(c.b, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s\n", code, http.StatusText(code), len(text)+1, text)
@@ -341,14 +388,19 @@ func (w watched) Read(p []byte) (int, error) {
 
 func (x *proxy) serve(c net.Conn) {
 	defer c.Close()
-	in := newClient(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if s, ok := c.(*stream); ok {
+		s.whenOver(cancel) // nobody waits any more
+	}
+	in := newClient(c, func() { c.Close() })
 	for {
 		q, err := in.next()
 		if err != nil {
 			return
 		}
 		if q.Method == http.MethodConnect {
-			x.tunnel(in, q)
+			x.tunnel(ctx, in, q)
 			return
 		}
 		host, port, err := hostPort(q.URL.Host, 80)
@@ -361,7 +413,7 @@ func (x *proxy) serve(c net.Conn) {
 			in.say(http.StatusForbidden, no(host, port))
 			return
 		}
-		again := x.pass(in, q, "http", host, port)
+		again := x.pass(ctx, in, q, "http", host, port)
 		x.drop(l)
 		if !again {
 			return
@@ -372,7 +424,7 @@ func no(host string, port int) string {
 	return fmt.Sprintf("this bucket may not reach %s:%d", host, port)
 }
 
-func (x *proxy) tunnel(in *client, q *http.Request) {
+func (x *proxy) tunnel(ctx context.Context, in *client, q *http.Request) {
 	host, port, err := hostPort(q.Host, 443)
 	if err != nil {
 		in.say(http.StatusBadRequest, err.Error())
@@ -386,7 +438,7 @@ func (x *proxy) tunnel(in *client, q *http.Request) {
 	defer x.drop(l)
 	const yes = "HTTP/1.1 200 Connection established\r\n\r\n"
 	if !x.guarded(host) {
-		up, err := dial(host, port)
+		up, err := x.dial(ctx, host, port)
 		if err != nil {
 			in.say(http.StatusBadGateway, err.Error())
 			return
@@ -414,7 +466,7 @@ func (x *proxy) tunnel(in *client, q *http.Request) {
 		case <-time.After(time.Second):
 		}
 		if !secret {
-			if up, err := dial(host, port); err == nil {
+			if up, err := x.dial(ctx, host, port); err == nil {
 				splice(watched{rest{in}, looked}, up)
 			}
 			return
@@ -428,7 +480,7 @@ func (x *proxy) tunnel(in *client, q *http.Request) {
 		return
 	}
 	defer t.Close()
-	for inner := newClient(t); ; {
+	for inner := newClient(t, in.cut); ; {
 		q, err := inner.next()
 		if err != nil {
 			return
@@ -439,7 +491,7 @@ func (x *proxy) tunnel(in *client, q *http.Request) {
 			inner.say(http.StatusMisdirectedRequest, "this connection is to "+host)
 			return
 		}
-		if !x.pass(inner, q, "https", host, port) {
+		if !x.pass(ctx, inner, q, "https", host, port) {
 			return
 		}
 	}
@@ -473,14 +525,18 @@ func (f flushing) Read(p []byte) (int, error) {
 }
 
 // pass sends one request on and its answer back. True if another may follow.
-func (x *proxy) pass(in *client, q *http.Request, scheme, host string, port int) bool {
+func (x *proxy) pass(ctx context.Context, in *client, q *http.Request, scheme, host string, port int) bool {
 	at := host
 	if scheme == "http" && port != 80 || scheme == "https" && port != 443 {
 		at = net.JoinHostPort(host, strconv.Itoa(port))
 	} else if strings.Contains(host, ":") {
 		at = "[" + host + "]"
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if q.Method == http.MethodTrace {
+		in.say(http.StatusMethodNotAllowed, "no TRACE: it would show the login that was filled in")
+		return false
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	out := q.Clone(ctx)
 	out.RequestURI = ""
@@ -488,8 +544,10 @@ func (x *proxy) pass(in *client, q *http.Request, scheme, host string, port int)
 	out.Header.Del("Proxy-Connection")
 	out.Header.Del("Proxy-Authorization")
 	// A login never crosses a network in the clear. To this computer it crosses none.
+	var filled [][]byte
 	if scheme == "https" || host == "localhost" {
-		if err := x.fill(out.Header, host); err != nil {
+		var err error
+		if filled, err = x.fill(out.Header, host); err != nil {
 			note("%s: a login for %s could not be fetched: %v", x.name, host, err)
 			in.say(http.StatusBadGateway, "the login for "+host+" could not be fetched")
 			return false
@@ -512,6 +570,9 @@ func (x *proxy) pass(in *client, q *http.Request, scheme, host string, port int)
 		return false
 	}
 	defer a.Body.Close()
+	if len(filled) > 0 {
+		hide(a, filled)
+	}
 	if a.StatusCode == http.StatusSwitchingProtocols {
 		up, ok := a.Body.(io.ReadWriteCloser)
 		if !ok {
@@ -562,17 +623,32 @@ func (x *proxy) forHost(host string) (l []*known) {
 }
 func (x *proxy) guarded(host string) bool { return len(x.forHost(host)) > 0 }
 
-// fill puts the real logins of a host in place of their stand-ins.
-func (x *proxy) fill(h http.Header, host string) error {
+// carriesLogin: is this a header for logins? Others a host may quote in its answer,
+// say in "unknown value x", and so tell the bucket what it is not to know.
+func carriesLogin(name string) bool {
+	name = strings.ToLower(name)
+	if name == "idempotency-key" || strings.HasPrefix(name, "sec-") || strings.HasPrefix(name, "access-control-") {
+		return false
+	}
+	return slices.ContainsFunc([]string{"auth", "token", "key", "secret", "password", "cookie"}, func(s string) bool { return strings.Contains(name, s) })
+}
+
+// fill puts the real logins of a host in place of their stand-ins, and says what
+// it put in.
+func (x *proxy) fill(h http.Header, host string) (filled [][]byte, err error) {
 	for _, k := range x.forHost(host) {
 		for name, l := range h {
+			if !carriesLogin(name) {
+				continue
+			}
 			for i, v := range l {
 				if strings.Contains(v, k.Placeholder) {
 					real, err := k.get()
 					if err != nil {
-						return err
+						return nil, err
 					}
 					l[i] = strings.ReplaceAll(v, k.Placeholder, real)
+					filled = append(filled, []byte(real))
 				}
 				if name != "Authorization" {
 					continue
@@ -585,13 +661,73 @@ func (x *proxy) fill(h http.Header, host string) error {
 				}
 				real, err := k.get()
 				if err != nil {
-					return err
+					return nil, err
 				}
-				l[i] = kind + " " + base64.StdEncoding.EncodeToString(bytes.ReplaceAll(b, []byte(k.Placeholder), []byte(real)))
+				word = base64.StdEncoding.EncodeToString(bytes.ReplaceAll(b, []byte(k.Placeholder), []byte(real)))
+				l[i] = kind + " " + word
+				filled = append(filled, []byte(real), []byte(word))
 			}
 		}
 	}
-	return nil
+	if filled != nil {
+		h.Set("Accept-Encoding", "identity") // so that hide can read the answer
+	}
+	return filled, nil
+}
+
+// hide makes stars of a login that a host sends back. The second line only: a host
+// could spell it in another way. The first is carriesLogin.
+func hide(a *http.Response, logins [][]byte) {
+	for _, l := range a.Header {
+		for i := range l {
+			for _, s := range logins {
+				l[i] = strings.ReplaceAll(l[i], string(s), strings.Repeat("*", len(s)))
+			}
+		}
+	}
+	if a.StatusCode != http.StatusSwitchingProtocols {
+		a.Body = &hiding{ReadCloser: a.Body, logins: logins}
+	}
+}
+
+type hiding struct {
+	io.ReadCloser
+	logins [][]byte
+	had    []byte
+	ready  int // so much of it can go
+	err    error
+}
+
+func (h *hiding) Read(p []byte) (int, error) {
+	for h.ready == 0 && h.err == nil {
+		b := make([]byte, 32<<10)
+		n, err := h.ReadCloser.Read(b)
+		h.had, h.err = append(h.had, b[:n]...), err
+		h.ready = len(h.had)
+		for _, s := range h.logins {
+			for from := 0; ; {
+				i := bytes.Index(h.had[from:], s)
+				if i < 0 {
+					break
+				}
+				from += i + len(s)
+				copy(h.had[from-len(s):from], bytes.Repeat([]byte("*"), len(s)))
+			}
+			// Its beginning may be the end of what is there: that waits for more.
+			for n := min(len(s)-1, len(h.had)); n > 0 && h.err == nil; n-- {
+				if bytes.HasSuffix(h.had, s[:n]) {
+					h.ready = min(h.ready, len(h.had)-n)
+					break
+				}
+			}
+		}
+	}
+	if h.ready == 0 {
+		return 0, h.err
+	}
+	n := copy(p, h.had[:h.ready])
+	h.had, h.ready = h.had[n:], h.ready-n
+	return n, nil
 }
 
 // get asks the command. It is asked again and again, so a login that was renewed

@@ -190,6 +190,10 @@ func main() {
 		fmt.Printf("CHECK FAIL: %d of %d\n", bad, len(steps))
 		os.Exit(1)
 	}
+	if not == len(steps) {
+		fmt.Println("CHECK FAIL: nothing of this is possible here")
+		os.Exit(1)
+	}
 	rest := ""
 	if not > 0 {
 		rest = fmt.Sprintf(", %d NOT POSSIBLE HERE", not)

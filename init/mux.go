@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -27,15 +28,18 @@ const (
 
 	muxPart = 32 << 10
 	muxRoom = 256 << 10 // so much may be under way in each direction of a stream
+
+	muxWithin = 30 * time.Second // a part has to get into the line, or it is dead
 )
 
 var errLine = errors.New("the line is gone")
+var errDeaf = errors.New("nobody takes anything from the line")
 var errReset = errors.New("the other end has closed the stream")
 
 type mux struct {
 	line   io.ReadWriteCloser
 	opened func(s *stream, request []byte)
-	most   int // streams the other side may have open
+	most   int // streams that the other side may have open, or that still keep us busy
 
 	out sync.Mutex
 
@@ -62,9 +66,14 @@ func (m *mux) send(id uint32, kind byte, data []byte) error {
 	binary.LittleEndian.PutUint32(b, id)
 	binary.LittleEndian.PutUint32(b[4:], uint32(kind)|uint32(len(data))<<8)
 	m.out.Lock()
+	if l, ok := m.line.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		l.SetWriteDeadline(time.Now().Add(muxWithin)) // a device inside of a bucket has none
+	}
 	_, err := m.line.Write(append(b, data...))
 	m.out.Unlock()
-	if err != nil {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		m.end(errDeaf)
+	} else if err != nil {
 		m.end(errLine)
 	}
 	return err
@@ -157,7 +166,13 @@ func (m *mux) take(id uint32, kind byte, data []byte) error {
 		m.streams[id] = s
 		m.theirs++
 		m.mu.Unlock()
-		go m.opened(s, data)
+		go func() {
+			m.opened(s, data)
+			// Only now: who opens and resets would keep us busy without end.
+			m.mu.Lock()
+			m.theirs--
+			m.mu.Unlock()
+		}()
 		return nil
 	}
 	m.mu.Unlock()
@@ -208,6 +223,7 @@ type stream struct {
 	closed bool // nobody here wants it any more
 	left   bool // out of the list
 	err    error
+	over   func() // called when it is reset or closed
 
 	turn sync.Mutex // of those who write
 }
@@ -218,8 +234,21 @@ func newStream(m *mux, id uint32) *stream {
 	return s
 }
 
+// whenOver has f called when the other side resets the stream or the line ends.
+func (s *stream) whenOver(f func()) {
+	s.mu.Lock()
+	s.over = f
+	if s.err != nil {
+		f()
+	}
+	s.mu.Unlock()
+}
+
 // gone takes it off the list. With s.mu held.
 func (s *stream) gone() {
+	if s.over != nil && s.err != nil {
+		s.over()
+	}
 	if s.left {
 		return
 	}
@@ -229,9 +258,6 @@ func (s *stream) gone() {
 		defer s.m.mu.Unlock()
 		if s.m.streams[s.id] == s {
 			delete(s.m.streams, s.id)
-			if s.id%2 != s.m.next%2 {
-				s.m.theirs--
-			}
 		}
 	}()
 }
@@ -244,6 +270,9 @@ func (s *stream) fail(err error) {
 	s.mu.Lock()
 	if s.err == nil {
 		s.err = err
+	}
+	if s.over != nil {
+		s.over()
 	}
 	s.news.Broadcast()
 	s.mu.Unlock()

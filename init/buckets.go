@@ -182,8 +182,11 @@ func (k *keeper) serve() error {
 	}()
 	for {
 		c, err := s.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return err
+		} else if err != nil { // too many open files, for a moment
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
 		go k.answer(c)
 	}
@@ -1020,7 +1023,7 @@ func (b *bucket) off() error {
 		return nil
 	}
 	text, _ := json.Marshal(wish{Do: "off"})
-	r.line.open(text)
+	go r.line.open(text) // it may be deaf
 	select {
 	case <-r.ended:
 	case <-time.After(endWithin):

@@ -114,6 +114,7 @@ struct Host {
     _save: Frame,
     round: u64,
     next: u32,
+    last: usize, // the processor of a machine that ran here last
 }
 static HOSTS: [Global<Option<Host>>; smp::MAX] = [const { Global::new(None) }; smp::MAX];
 /// How many numbers there are, and what the processors can do.
@@ -146,7 +147,7 @@ fn host() -> Res<&'static mut Host> {
         let _all = frame::no_charge();
         let (own, save) = (Block::new().ok_or(ENOMEM)?, Frame::zeroed().ok_or(ENOMEM)?);
         unsafe { svm::enable(save.pa()) };
-        *h = Some(Host { own, _save: save, round: 1, next: 1 });
+        *h = Some(Host { own, _save: save, round: 1, next: 1, last: 0 });
     }
     Ok(h.as_mut().unwrap())
 }
@@ -300,6 +301,10 @@ impl Machine {
             h.next += 1;
         }
         machine_runs(sched::current().proc.cell_id());
+        if h.last != v.block.pa() {
+            h.last = v.block.pa();
+            no_keys(); // the one before may have left something there
+        }
         v.on.set(Some(here));
         sched::arm();
         smp::leave();
@@ -633,7 +638,7 @@ impl Vcpu {
     fn skip(&self, length: u64) {
         let b = &self.block;
         let next = if ABLE.get().is_some_and(|(_, f)| f & 8 != 0) { b.get::<u64>(at::NEXT_RIP) } else { 0 };
-        self.jump(if next != 0 { next } else { b.get::<u64>(at::RIP) + length });
+        self.jump(if next != 0 { next } else { b.get::<u64>(at::RIP).wrapping_add(length) }); // it may lie at the very end
     }
     fn jump(&self, to: u64) {
         self.block.set(at::RIP, to);

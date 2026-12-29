@@ -13,8 +13,8 @@ All workspaces of a bucket share one machine: the bucket is the wall, never the 
 | A program inside, even as root and with a kernel of its own | |
 | --- | --- |
 | **Files** | sees the system's programs, which it cannot change, and the bucket's own disk. Nothing of the computer, of FrIDE or of other buckets |
-| **Network** | has none, not even a network card. It can ask for a connection to a name and a port; the service outside makes it if a rule of this bucket allows it. The computer itself, fridolin, FrIDE and other buckets are refused unless a rule names them |
-| **Logins** | holds stand-ins. The service puts the real one into requests to the host it belongs to, and only encrypted, or to this computer itself. Secrets that FrIDE gives as plain variables are inside, as FrIDE says |
+| **Network** | has none, not even a network card. It can ask for a connection to a name and a port; the service outside makes it if a rule of this bucket allows it. The computer itself, fridolin, FrIDE and other buckets are refused unless a rule says `localhost`, other machines of the local network and the tailnet unless a rule has their whole name, without a star |
+| **Logins** | holds stand-ins. The service puts the real one into requests to the host it belongs to, only encrypted (or to this computer itself), and only in headers that are for logins. If the host sends it back, the bucket gets stars. Secrets that FrIDE gives as plain variables are inside, as FrIDE says |
 | **Ports** | can be reached from this computer only, at a port the service picks, if FrIDE asked for it |
 | **Crash** | ends itself. FrIDE sees it and starts the bucket again when it is needed, with its files |
 
@@ -83,8 +83,9 @@ We do not make a cell look like a bucket: it would be a weaker wall under the sa
 | `bucket` | Our kernel in a machine: start, memory given and taken back, limits, disk, crash, sudden end |
 | `in-calls`, `in-many` | Our checks of calls, and Python, Node, git and Claude Code, once more inside a bucket |
 | `hostile` | Kernels made up at random, each with 600 pieces chosen to hurt: registers, interrupts, broken page tables, lying devices, noise. Beside them a decent machine and a program outside have to calculate correctly |
-| `buckets` | The service and `sbx`: every promise above, tried from inside |
+| `buckets` | The service and `sbx`: every promise above, tried from inside; machines that lie on the line or take nothing from it |
 | `make fride-check` | FrIDE itself, x86-64: Claude Code in two buckets at once, each looks for the other's files, secrets and ports, one crashes in three ways while fridolin is asked all the time. Then FrIDE's own three tests with real sandboxes, unchanged |
+| By reading | Somebody who had not written it read the whole wall like an attacker, on 29 December 2026, and found ten things. Two were bad: one instruction at the very last address ended the whole computer, and a host that quotes a request gave a login away. All are corrected but one, which FrIDE wants so (see below), and each has its check |
 
 ## Known gaps
 
@@ -97,4 +98,6 @@ We do not make a cell look like a bucket: it would be a weaker wall under the sa
 | No Docker and no compilers inside. What root installs is gone after a restart | A project that needs them. FrIDE's stacks need Docker and do not run in a bucket |
 | `sbx exec -t` (a terminal) does not exist. FrIDE does not use it: it has terminals of its own inside | Somebody wants a shell by hand: `sbx exec -i NAME bash` |
 | A bucket's disk file grows and does not shrink when files in it are deleted | A bucket that wrote a lot once. Removing the bucket frees it |
-| A hostile kernel can make the service hold up to 128 MB for data nobody fetches | Many hostile buckets at once |
+| A hostile kernel can make the service hold about 250 MB: data that nobody fetches, requests that never end | Many hostile buckets at once |
+| A login belongs to a name, not to a port, as FrIDE has it. One for `localhost` goes to every port of this computer that a rule allows | A bucket has a login for `localhost`, and a rule for another bucket's port |
+| What a host sends back in another spelling, or over a websocket, is not looked through for logins | A host that repeats logins at all |
