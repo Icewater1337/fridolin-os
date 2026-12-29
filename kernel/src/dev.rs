@@ -3,6 +3,7 @@ pub mod disk;
 pub mod net;
 pub mod pci;
 pub mod virtio;
+pub mod wire;
 
 use crate::errno::*;
 use crate::fs::file::*;
@@ -13,7 +14,7 @@ use crate::tty;
 use alloc::sync::Arc;
 
 /// The small devices, those that are nobody's first: a cell gets only them.
-const SMALL: [(&str, u64, u64); 11] = [
+const SMALL: [(&str, u64, u64); 14] = [
     ("null", 1, 3),
     ("zero", 1, 5),
     ("full", 1, 7),
@@ -25,6 +26,9 @@ const SMALL: [(&str, u64, u64); 11] = [
     ("console", 5, 1),
     ("store", 10, 200),
     ("net", 10, 201),
+    ("bucket", 10, 202),
+    ("image", 10, 203),
+    ("wire", 10, 204),
 ];
 const NOBODYS: usize = 7;
 /// Makes the names in a /dev.
@@ -50,11 +54,12 @@ pub fn populate(dev: &Spot) {
 /// Finds the machine's devices. Before the other processors start: they get to
 /// know the devices' memory by then.
 pub fn start() {
-    for d in pci::find() {
-        match virtio::kind(&d) {
-            Some(1) => net::start_virtual(&d),
-            Some(2) => disk::start_virtual(&d),
-            Some(4) => virtio::ask_for_chance(&d),
+    for d in virtio::find() {
+        match d.kind {
+            1 => net::start_virtual(&d),
+            2 => disk::start_virtual(&d),
+            3 if crate::arch::inside() => wire::start(&d),
+            4 => virtio::ask_for_chance(&d),
             _ => {}
         }
     }
@@ -71,6 +76,9 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         (5, 2) => return tty::open_ptmx(),
         (10, 200) => Arc::new(fs::store::control::Control),
         (10, 201) => Arc::new(crate::net::wire::Control),
+        (10, 202) => return crate::arch::bucket::open(),
+        (10, 203) => Arc::new(fs::image::Whole),
+        (10, 204) => return wire::open(),
         _ => return Err(ENXIO),
     })
 }

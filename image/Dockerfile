@@ -6,13 +6,15 @@ ARG CLAUDE_VERSION=2.1.351
 ARG TARGETARCH
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
-      git python3 ripgrep procps busybox-static ca-certificates less strace >/dev/null \
+      git gh curl jq make unzip python3 ripgrep procps busybox-static ca-certificates less strace >/dev/null \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man /usr/share/locale
 RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
     mkdir /tmp/c && cd /tmp/c \
  && npm pack --silent @anthropic-ai/claude-code-linux-$a@$CLAUDE_VERSION \
  && tar xzf *.tgz && install -m755 package/claude /usr/local/bin/claude \
  && cd / && rm -rf /tmp/c /root/.npm
+# The user in a bucket.
+RUN groupmod -n agent node && usermod -l agent -d /home/agent -c agent node && rm -rf /home/node && install -d -o agent -g agent /home/agent
 
 # ---- the system: what fridolin runs besides, and its user ----
 FROM programs AS system
@@ -34,6 +36,7 @@ RUN set -eu; cd /tmp; get() { curl -fsSL --retry 5 --retry-all-errors -o "$1" "$
     install -m755 restic rclone-*/rclone litestream /usr/local/bin/; rm -rf /tmp/*
 RUN groupadd --gid 10001 fridolin && useradd --uid 10001 --gid 10001 --home-dir /data/fridolin/home --shell /bin/bash fridolin \
  && git config --system --add safe.directory '*'
+RUN groupadd --gid 10002 fride && useradd --uid 10002 --gid 10002 --home-dir /data/fride/home --shell /bin/bash fride
 
 # ---- the checks: a real MCP server and Python's tests ----
 FROM programs AS tests

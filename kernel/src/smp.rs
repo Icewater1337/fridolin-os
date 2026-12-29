@@ -119,7 +119,7 @@ fn enter_slowly() {
     let me = me();
     let mark = me.id.get() + 1;
     let t0 = arch::now();
-    let mut n = 0u32;
+    let (mut n, mut since) = (0u32, 0);
     loop {
         let urgent = URGENT.load(Relaxed);
         if (urgent == 0 || urgent == mark) && !TAKEN.load(Relaxed) && !TAKEN.swap(true, Acquire) {
@@ -129,6 +129,9 @@ fn enter_slowly() {
         answer();
         core::hint::spin_loop();
         n = n.wrapping_add(1);
+        if n % 128 == 0 {
+            arch::give_way(&mut since);
+        }
         if n % 64 == 0 && urgent == 0 && arch::now().saturating_sub(t0) > TOO_LONG {
             let _ = URGENT.compare_exchange(0, mark, Relaxed, Relaxed);
         }
@@ -180,8 +183,13 @@ pub fn ask(who: impl Fn(&Cpu) -> bool) {
         }
     }
     for c in others() {
+        let (mut n, mut since) = (0u32, 0);
         while mask >> c.id.get() & 1 != 0 && c.asked.load(Acquire) {
             core::hint::spin_loop();
+            n = n.wrapping_add(1);
+            if n % 128 == 0 {
+                arch::give_way(&mut since);
+            }
         }
     }
 }

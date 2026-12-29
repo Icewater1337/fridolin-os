@@ -1,0 +1,6 @@
+# FrIDE, for http://127.0.0.1:17777. What its buckets need is in "buckets".
+run    /opt/fride/start serve
+user   fride
+folder /data/fride
+needs  data network time
+grace  30

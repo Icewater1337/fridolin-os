@@ -169,9 +169,12 @@ impl Device {
             _ => arch::pci_line(self.slot, r8(self.regs + 0x3d) as usize),
         };
         w16(self.regs + 4, command);
-        LINES.get().push((line, who));
+        listen(line, who);
         arch::enable_line(line);
     }
+}
+pub fn listen(line: usize, who: Arc<dyn Interrupt>) {
+    LINES.get().push((line, who));
 }
 static LINES: Global<Vec<(usize, Arc<dyn Interrupt>)>> = Global::new(Vec::new());
 pub fn interrupt(line: usize) {

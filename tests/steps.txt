@@ -5,13 +5,17 @@
 # "far" adds a second machine at the other end of a bad network cable.
 # "kernel:X" starts the kernel with option X; "mem=X" is for its memory.
 # "host:" marks one that starts the system itself, from outside.
+# "amd64" and "arm64" mark one that only works there.
+# "machines" is one that starts virtual machines of its own: only with AMD's
+# support so far, which is emulated where the processor does not lend it.
 # @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take;
 # @CUTS@ and @CUTTIME@ the same for power cuts.
 boot            40   echo BOOT PASS
 shell           90   /tests/shell.sh
+image           60   python3 /tests/image.py
 calls          120   python3 /tests/calls.py
-many           150   cpus=4 python3 /tests/many.py 3
-many-numbers   150   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
+many           250   cpus=4 python3 /tests/many.py 3
+many-numbers   250   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py
 disk            60   disk python3 /tests/disk.py
 store           90   disk python3 /tests/store.py 30
@@ -49,6 +53,16 @@ memory         120   /tests/memory.sh
 holes          120   python3 /tests/holes.py
 store-git      150   disk /tests/on-disk.sh /tests/git.sh
 store-node     120   disk /tests/on-disk.sh node /tests/node.js
+hostile        150   machines mem=3G python3 /tests/hostile.py 60
+bucket         150   machines mem=4G python3 /tests/bucket.py
+buckets        250   machines mem=4G python3 /tests/sbx.py
+in-shell       100   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- /tests/shell.sh
+in-calls       250   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/calls.py'
+in-many        500   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 3'
+in-disk        150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -disk new:4096 -- 'python3 /tests/disk.py'
+in-store       150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -disk new:4096 -- 'python3 /tests/store.py 30'
+in-node        150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'node /tests/node.js'
+in-claude      200   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- '/tests/claude-run/scripted.sh 3'
 fuzz           120   python3 /tests/fuzz.py 45
 fuzz-many      120   cpus=4 python3 /tests/fuzz.py 45
 claude         @TIME@ /tests/claude-run/scripted.sh @RUNS@

@@ -10,7 +10,7 @@ const BIG: u64 = 0x80;
 const UNCACHED: u64 = 0x18;
 const G: u64 = 0x100;
 const HIDDEN: u64 = 0x200; // in use, but the program may not touch it
-const NX: u64 = 1 << 63;
+pub const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
 #[derive(Clone, Copy, PartialEq)]

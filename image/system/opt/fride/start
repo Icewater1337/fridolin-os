@@ -1,0 +1,15 @@
+#!/bin/sh
+# Runs FrIDE with this system's folders. Its data is /data/fride. Also called
+# "fride", for use at the console: fride bucket new
+set -eu
+if [ "$(id -u)" = 0 ]; then
+	exec setpriv --reuid=10002 --regid=10002 --clear-groups "$0" "$@"
+fi
+export HOME=/data/fride/home FRIDE_HOME=/data/fride/state TZ=UTC LANG=C.UTF-8 FRIDE_PORT=17777
+export PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash
+mkdir -p "$HOME" /data/fride/work
+if [ ! -e "$FRIDE_HOME/config.json" ]; then
+	/opt/fride/fride config init --base /data/fride/work >/dev/null
+fi
+case $PWD in /data/fride/*) ;; *) cd "$HOME" ;; esac # some commands go by the folder
+exec /opt/fride/fride "$@"

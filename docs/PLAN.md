@@ -1,10 +1,10 @@
 # Plan: a native OS for fridolin
 
-29 December 2026. Status: **milestone 0 passed**, on x86-64 and on ARM. M1 is
-built and tested; one of its three conditions is still open, a login with a real
-account (see "Milestone 1: the result"). Started on 28 December 2026, for one PC
-model (GMKtec EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its
-own (FRIDE-BUCKETS.md).
+29 December 2026. Status: **milestones 0 and 3 passed**. M1 and M2 are built and
+tested; in each, one condition is still open (a login with a real account, and a week
+as a node, see their results). Started on 28 December 2026, for one PC model (GMKtec
+EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its own
+(FRIDE-BUCKETS.md).
 
 ## The short version
 
@@ -117,7 +117,7 @@ own.
 | Size and speed | Target | Now |
 | --- | --- | --- |
 | Kernel and our services | under 20 MB | 4 MB |
-| Whole image with Claude Code and tools | under 1.5 GB | 1.34 GB ARM, 1.37 GB x86-64. **FrIDE is not in it yet** |
+| Whole image with Claude Code and tools | under 1.5 GB | 1.34 GB ARM, 1.37 GB x86-64. With FrIDE (M3): 1.41 and 1.45 GB, so little is left |
 | From starting the virtual machine to the open dashboard | under 5 s | 0.5 to 1.4 s on ARM; 1.0 to 3.1 s for x86-64, emulated |
 | Memory in use with fridolin running, beside the image | | about 25 MB |
 
@@ -196,7 +196,6 @@ memory, and goes away when the system starts from its own disk (M4).
 
 | Gap | Matters when |
 | --- | --- |
-| FrIDE is not installed | Its bucket work is a plan of its own; needed by M3 |
 | The system comes from memory, not from the disk | M4: loader and two system slots |
 | The data disk is not encrypted. A login made in the machine lies readable in its disk file | Before real data is on it: M4 at the latest |
 | One lock around the kernel | When a measurement says so |
@@ -260,12 +259,68 @@ be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
 | No update from the core: "Update" on the page Nodes does nothing on this system | M4, with our own updates |
 | Limits a program sets for itself: only open files, stack and size of a file count. Processor time and address space do not | Cells have limits of their own |
 
-**What M3 needs**
+## Milestone 3: the result
 
-1. A small test that QEMU's emulated AMD virtualization is good enough to develop on.
-2. The hypervisor, and a boot of our own kernel in it: memory, processors, disk, network.
-3. The network of a bucket behind the host's allowlist.
-4. FrIDE in the image, and its bucket work, which is a plan of its own.
+FrIDE is in the system and has buckets: virtual machines of our own that run our own
+kernel once more. What they promise and how they are built: [BUCKETS.md](BUCKETS.md).
+
+| Condition | Result |
+| --- | --- |
+| FrIDE runs a real task in two buckets at once | **Yes.** Claude Code, in a tab of FrIDE, uses git, Python and Node in both at the same time |
+| Neither can see the other's files, secrets or network | **Yes.** Our own test looks from inside as root. FrIDE's three tests with real sandboxes, written for Docker's, pass unchanged |
+| A deliberately crashed bucket leaves fridolin untouched | **Yes**, in three ways: its kernel stops, its plug is pulled, it wants more memory than there is. fridolin stays the same process and answers, the other bucket goes on, and the crashed one works again 2 to 4 s later |
+
+| Check | Result |
+| --- | --- |
+| The three conditions together (`make fride-check`, x86-64, emulated) | Six times in a row: both tasks done, 7 to 10 s of them at the same time; a crashed bucket at work again after 2.2 to 2.8 s; the other one never stood still for more than 0.3 s; fridolin answered about 1,000 times a run, at worst in 0.3 s |
+| All checks, x86-64 on real AMD processors | 71 of 71 in 955 s (EPYC 7763) and in 900 s (9V74), each with Claude Code 100 of 100 in a row |
+| All checks, ARM | 61 of 61 in 442 s, without buckets |
+| The checks for machines alone, on real AMD processors of three kinds | `in-calls` and `in-many` 8 of 8, `bucket` 4 of 4, `buckets` and `hostile` 8 of 8. Before that `buckets` failed 3 of 8 times, for a mistake in the check itself |
+| Hostile kernels | Between 100 and 300 machines a minute with 4,000 to 15,000 attacks; none came out or stopped ours |
+| fridolin's own tests inside our system | 2,663 on x86-64. On ARM the same number, one of them only at the second try: it waits 10 s for a message |
+| Size | 4,500 lines: 1,100 in the kernel, 3,400 in the programs around it |
+
+**What turned out different**
+
+- **FrIDE needed no change**, as fridolin did not in M2. It drives its buckets through the
+  command of Docker's sandboxes, `sbx`. Our system brings an `sbx` of its own.
+- **A bucket has no network card.** The plan had one behind an allowlist. Now there is one
+  line to a service outside, and a program inside asks for a name and a port. So no packet
+  of a bucket ever reaches our network code, and what is not asked for by name cannot be
+  reached.
+- **The machine has page tables of its own.** At first it used those of the program that
+  keeps it, which is less code. On real AMD processors that went wrong at random; the
+  emulator had shown nothing.
+- **Another machine's fault.** On GitHub's older AMD computers (EPYC 7763 and 9V74) a
+  machine next to hostile ones gets a fault that nobody made. We recorded it: the one
+  before it on that processor ended with that fault, we gave nothing in, and the fault came
+  with the first instruction. So it is the layers below ours there. On the newer 9V45, of the
+  PC's generation (Zen 5), it never happened. The check is strict everywhere else.
+- **A mistake as old as the x86-64 kernel** came to light: one call for locks between
+  programs wrote old values to a random place in the kernel's memory. Another one lost
+  bytes between a pipe and a file when the other end was slow. Both are corrected.
+- **Somebody else read the wall**, like an attacker, before it was finished, and found ten
+  things that our checks had not. Two were bad: with one instruction at the very last
+  address a machine stopped the whole computer, and a host that quotes a request in its
+  answer gave a real login to the bucket. Nine are corrected and have checks; the tenth
+  is how FrIDE wants it. So M4 gets such a reading as well.
+- **Machines in machines in machines are slow.** On GitHub ours are the fourth layer.
+  Leaving one costs 200 microseconds there instead of 1 or 2. Who waited for the kernel's
+  lock left so often that it never got it; a test of 4 s took more than 300. Now a
+  processor learns what leaving costs. How fast buckets are on the PC only the PC can say.
+- **QEMU's emulation is good enough to develop on**, but only with one thread for all
+  processors, and only from version 9.2 on: before, a machine that has just started sees the
+  memory of ours. GitHub's Linux has 8.2, and about half of its computers have Intel
+  processors. There the checks that need machines say "not possible here"; on the others
+  they run on real AMD-V.
+
+**What M4 needs**
+
+1. The PC. A normal Linux stick started once, to list every chip.
+2. The checks `bucket`, `buckets`, `hostile`, `in-calls` and `in-many` on it: it is the first
+   computer where no other hypervisor is below ours.
+3. The processor's own leaks (Spectre and relatives) between cells, buckets and fridolin.
+4. Loader, NVMe, network chip, USB keyboard, screen, installer, updates.
 
 ## What we take from Capybara
 
@@ -350,9 +405,10 @@ rules, memory and processor limits and a list of granted secrets. Everything
 is denied unless granted. A cell cannot create a less restricted cell.
 fridolin's bubblewrap rules (`internal/sandbox/bwrap.go`) work as they are.
 
-**Bucket.** A virtual machine with one volume and one network card behind
-the host's allowlist. It takes memory as it needs it and gives it back. It
-sees nothing of the host and nothing of other buckets.
+**Bucket.** A virtual machine with one disk of its own and one line to a service
+outside, which makes the connections that the bucket's allowlist has. It takes memory
+as it needs it and gives it back. It sees nothing of the host and nothing of other
+buckets ([how it works](BUCKETS.md)).
 
 **Secrets.** One store on the host, encrypted. A cell or bucket receives only
 its own, in memory, at start. For git and API tokens a second mode keeps the
@@ -373,7 +429,8 @@ Small, and each a normal pull request to `main` once milestone 2 needs it:
 2. The host secrets store of the new system (`internal/hostsecrets`).
 3. Running as a core without a container: service handling, `core`
    commands and the move (`internal/cli/core.go`, `internal/nodeagent/coremove_native.go`).
-4. FrIDE buckets instead of FrIDE instances: see the FrIDE plan.
+4. FrIDE buckets instead of FrIDE instances: see the FrIDE plan. FrIDE itself needs
+   nothing for our buckets.
 
 Tailscale needs no driver: fridolin already carries its own copy inside
 (`internal/tailnet`), as nodes in a box use it today.
@@ -406,7 +463,8 @@ programs cannot read, signal, reach or exhaust anything outside its cell, and
 the machine has run as a node of a fridolin in use for a week in a virtual
 machine.
 
-**M3: buckets.** The hypervisor (AMD-V first) and the bucket service for FrIDE.
+**M3: buckets. Passed on 29 December 2026, see the result above.** The hypervisor
+(AMD-V only) and the bucket service for FrIDE.
 All workspaces of a bucket run in the same virtual machine; the bucket is the
 wall, never the workspace.
 *Done when* FrIDE runs a real task in two buckets at once, neither can see
@@ -434,12 +492,13 @@ image with Claude Code, FrIDE and tools under 1.5 GB (today's core image is
 
 - Everything is developed in virtual machines (QEMU) on the Mac: x86-64 in
   emulation, which is slow but behaves like a PC, and ARM at nearly full speed.
-- GitHub's Linux machines run x86-64 virtual machines at full speed, also for
-  this private repository, on AMD processors (EPYC, relatives of the PC's). Every
-  push runs all checks there, with 100 runs of Claude Code in a row.
-- QEMU also emulates AMD's virtualization with its nested page tables. So
-  buckets for the PC can be developed on a Mac, without the PC. To be
-  confirmed with a small test before M3. The final check is on the PC.
+- GitHub's Linux machines run x86-64 virtual machines at full speed. Every push runs
+  all checks there, with 100 runs of Claude Code in a row. About half of them have AMD
+  processors (EPYC, relatives of the PC's): only those can check buckets. `gh workflow run
+  check.yml -f only=hostile` tries again on another one.
+- QEMU also emulates AMD's virtualization with its nested page tables, well enough to
+  develop buckets on the Mac (`make fride-check`). It forgives more than a real
+  processor. The final check is on the PC.
 - QEMU emulates NVMe and USB, but not the PC's network chip (I226-V), only an
   older relative (`igb`). That one driver needs the PC to be tested.
 - On every change: start in a virtual machine and run the checks of the
@@ -493,8 +552,11 @@ and stays the way to use such a PC until M5.
 
 - Restart without a person: either the disk key sits in the PC's security
   chip (TPM), or somebody types a password after each start. Decision in M4.
+
+Decided since:
+
 - Buckets when the system itself runs in a virtual machine: they need a virtual
-  machine inside a virtual machine, which not every host allows. Where it does
-  not, either there are no buckets, or they run as cells, a weaker wall that
-  FrIDE must then show as such. Decision in M3.
-- Whether the repository becomes public. It starts private.
+  machine inside a virtual machine, which not every host allows. Where it does not, and
+  on ARM, there are **no buckets**, and FrIDE says why. They do not run as cells
+  instead: that would be a weaker wall under the same name.
+- The repository is public since 29 December 2026.

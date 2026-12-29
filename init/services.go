@@ -373,8 +373,9 @@ func logPlace(name string) string {
 	}
 	return filepath.Join(d, name+".log")
 }
-func openLog(service string) (*logFile, error) {
-	l := &logFile{name: logPlace(service)}
+func openLog(service string) (*logFile, error) { return openLogAt(logPlace(service)) }
+func openLogAt(name string) (*logFile, error) {
+	l := &logFile{name: name}
 	if err := os.MkdirAll(filepath.Dir(l.name), 0o755); err != nil {
 		return nil, err
 	}

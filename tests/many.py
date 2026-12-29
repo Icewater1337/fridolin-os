@@ -91,7 +91,7 @@ def protection_holds_everywhere():
             if x != y: os._exit(1)
             C.mprotect(a, n * P, 3); k += 1
         stop(); os._exit(0 if k > 20 else 2)
-    need(os.waitpid(r, 0)[1] == 0, "written to while read-only")
+    n = os.waitpid(r, 0)[1] >> 8; need(n != 1, "written to while read-only"); need(n == 0, "too few rounds")
 @test
 def wake_ups_are_not_lost():
     # Two processes hand a byte back and forth, on every pair of processors.
@@ -169,6 +169,6 @@ def everything_at_once():
 bad = 0
 for f in TESTS:
     sys.stdout.flush(); t = clock()
-    try: signal.alarm(90); f(); signal.alarm(0); print("ok   %-40s %5.0f ms" % (f.__name__, (clock() - t) * 1000))
+    try: signal.alarm(300); f(); signal.alarm(0); print("ok   %-40s %5.0f ms" % (f.__name__, (clock() - t) * 1000), flush=True)
     except Exception as e: bad += 1; print("FAIL", f.__name__, repr(e))
 print(f"MANY PASS on {len(CPUS)} processors" if not bad else f"MANY FAIL {bad}"); sys.stdout.flush(); os._exit(bool(bad))

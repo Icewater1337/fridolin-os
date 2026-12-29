@@ -5,14 +5,17 @@
 //	init=/sbin/init args=up,job,ZWNobyBoaQo=     the whole system, then a shell command in base64; off with its result
 //	init=/sbin/init args=job,ZWNobyBoaQo=        only that command: what most checks use
 //	init=/sbin/init args=shell                   only a shell
+//	init=/sbin/init args=bucket                  the inside of a bucket
 //
 // Called by another name it is something else: sys tells the running one what to
-// do, bwrap starts a program in a cell.
+// do, bwrap starts a program in a cell, machine is one bucket, buckets the
+// service that keeps them, sbx the command for that, sudo only works in one.
 package main
 
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,8 +26,17 @@ import (
 )
 
 func main() {
-	if filepath.Base(os.Args[0]) == "bwrap" {
+	switch filepath.Base(os.Args[0]) {
+	case "bwrap":
 		os.Exit(cellMain(os.Args[1:]))
+	case "machine":
+		os.Exit(machineMain(os.Args[1:]))
+	case "buckets":
+		os.Exit(bucketsMain(os.Args[1:]))
+	case "sbx":
+		os.Exit(sbxMain(os.Args[1:]))
+	case "sudo":
+		os.Exit(sudoMain(os.Args[1:]))
 	}
 	if os.Getpid() != 1 || filepath.Base(os.Args[0]) == "sys" {
 		os.Exit(ask(os.Args[1:]))
@@ -39,6 +51,9 @@ func main() {
 	}
 	home := "/root"
 	go reap()
+	if len(args) > 0 && args[0] == "bucket" {
+		bucketInside()
+	}
 	if whole {
 		syscall.Sethostname([]byte("fridolin"))
 		openData()
@@ -48,6 +63,7 @@ func main() {
 			}
 		}
 		go network()
+		go windows()
 		go keepTime()
 		startServices()
 		go listen()
@@ -90,6 +106,41 @@ func main() {
 	}
 }
 
+// windows: with the kernel's option window=17778:17777 what arrives at port 17778
+// goes to 17777, a service that listens to nobody but this computer. For a virtual
+// machine whose host lets in only itself (make fridolin), never for a real network.
+func windows() {
+	line, _ := os.ReadFile("/proc/cmdline")
+	for _, w := range strings.Fields(string(line)) {
+		from, to, ok := strings.Cut(strings.TrimPrefix(w, "window="), ":")
+		if !ok || !strings.HasPrefix(w, "window=") {
+			continue
+		}
+		l, err := net.Listen("tcp", ":"+from)
+		if err != nil {
+			say("%s: %v", w, err)
+			continue
+		}
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				go func() {
+					in, err := net.Dial("tcp", "127.0.0.1:"+to)
+					if err != nil {
+						c.Close()
+						return
+					}
+					splice(c, in)
+				}()
+			}
+		}()
+	}
+}
+
 const path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // onConsole runs a program with the console as its terminal, to its end.
@@ -125,13 +176,14 @@ func init() { children.new = sync.NewCond(&children) }
 
 // start begins a program. Its exit status comes over the channel; killed by a
 // signal counts as 128 and its number.
-func start(args []string, a *os.ProcAttr) (chan int, int, error) {
+func start(args []string, a *os.ProcAttr) (chan int, int, error) { return startAs(args[0], args, a) }
+func startAs(name string, args []string, a *os.ProcAttr) (chan int, int, error) {
 	children.Lock()
 	defer children.Unlock()
 	for children.over {
 		children.new.Wait() // for ever
 	}
-	p, err := os.StartProcess(args[0], args, a)
+	p, err := os.StartProcess(name, args, a)
 	if err != nil {
 		return nil, 0, err
 	}

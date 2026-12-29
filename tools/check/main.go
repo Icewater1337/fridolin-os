@@ -4,12 +4,15 @@ package main
 
 import (
 	"bufio"
+	"cmp"
+	"debug/elf"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,6 +28,7 @@ type step struct {
 	options       string // for the kernel
 	mem           string
 	far           bool // a second machine at the other end of a cable
+	machines      bool // it starts virtual machines of its own
 }
 
 func main() {
@@ -58,7 +62,7 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own, disk, options, size, far := *cpus, "", *more, *mem, false
+			own, disk, options, size, far, here, machines := *cpus, "", *more, *mem, false, true, false
 			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
 				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
 					if own, err = strconv.Atoi(c); err != nil {
@@ -68,6 +72,10 @@ func main() {
 					options += " " + o
 				} else if m, ok := strings.CutPrefix(w[2], "mem="); ok {
 					size = m
+				} else if w[2] == "amd64" || w[2] == "arm64" {
+					here = w[2] == *arch
+				} else if w[2] == "machines" {
+					machines, here = true, here && *arch == "amd64"
 				} else if w[2] == "far" {
 					far = true
 				} else if w[2] == "disk" || w[2] == "cutdisk" {
@@ -76,7 +84,12 @@ func main() {
 					break
 				}
 			}
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far})
+			if !here {
+				continue
+			}
+			// Shortly before its time is up, it says what everybody is doing.
+			options += " dump=" + strconv.Itoa(max(n-8, 5))
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far, machines})
 		}
 	}
 	if len(steps) == 0 {
@@ -90,7 +103,7 @@ func main() {
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	slots := make(chan bool, *jobs)
-	bad := 0
+	bad, not := 0, 0 // that failed, that this computer cannot do
 	begin := time.Now()
 	for _, s := range steps {
 		wait.Add(1)
@@ -126,6 +139,9 @@ func main() {
 				}
 				args = append(args, "-disk", d)
 			}
+			if s.machines {
+				args = append(args, "-machines")
+			}
 			if s.far {
 				args = append(args, "-cable", "perfect", "-peer", "python3 /tests/net.py far")
 			}
@@ -144,7 +160,18 @@ func main() {
 				err = errors.New("no word of success")
 			}
 			if err == nil {
-				fmt.Printf("ok    %-16s %5.0f s  %s\n", s.name, took, summary(name))
+				how := ""
+				if b, _ := os.ReadFile(name); strings.Contains(string(b), "vm: emulated") {
+					how = " (emulated)"
+				}
+				fmt.Printf("ok    %-16s %5.0f s  %s%s\n", s.name, took, summary(name), how)
+				return
+			}
+			var x *exec.ExitError
+			if errors.As(err, &x) && x.ExitCode() == 77 {
+				_, why, _ := strings.Cut(strings.TrimSpace(read(name)), "HERE: ")
+				fmt.Printf("not   %-16s %5s    possible here: %s\n", s.name, "", why)
+				not++
 				return
 			}
 			bad++
@@ -152,9 +179,16 @@ func main() {
 			// Its end, for where the file is not at hand.
 			b, _ := os.ReadFile(name)
 			l := strings.Split(strings.TrimSpace(string(b)), "\n")
-			for _, x := range l[max(0, len(l)-120):] {
+			from := max(0, len(l)-120)
+			for _, x := range l[:from] { // and before that, how far it came
+				if regexp.MustCompile(`^(ok|FAIL|round|---) `).MatchString(x) {
+					fmt.Printf("      | %.150s\n", x)
+				}
+			}
+			for _, x := range l[from:] {
 				fmt.Printf("      | %.300s\n", x)
 			}
+			names(string(b), *arch)
 		}()
 	}
 	wait.Wait()
@@ -162,7 +196,20 @@ func main() {
 		fmt.Printf("CHECK FAIL: %d of %d\n", bad, len(steps))
 		os.Exit(1)
 	}
-	fmt.Printf("CHECK PASS: %d of %d in %.0f s\n", len(steps), len(steps), time.Since(begin).Seconds())
+	if not == len(steps) {
+		fmt.Println("CHECK FAIL: nothing of this is possible here")
+		os.Exit(1)
+	}
+	rest := ""
+	if not > 0 {
+		rest = fmt.Sprintf(", %d NOT POSSIBLE HERE", not)
+	}
+	fmt.Printf("CHECK PASS: %d of %d in %.0f s%s\n", len(steps)-not, len(steps), time.Since(begin).Seconds(), rest)
+}
+
+func read(name string) string {
+	b, _ := os.ReadFile(name)
+	return string(b)
 }
 
 // summary picks the line in which the step itself says how it went.
@@ -175,6 +222,30 @@ func summary(name string) string {
 		}
 	}
 	return last
+}
+
+// names says where in the kernel the addresses are that a break has left.
+func names(log, arch string) {
+	f, err := elf.Open(cmp.Or(os.Getenv("FOS_OUT"), "out") + "/kernel-" + arch)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	all, _ := f.Symbols()
+	seen := map[uint64]bool{}
+	for _, m := range regexp.MustCompile("0xffff[0-9a-f]{12}").FindAllString(log, -1) {
+		a, _ := strconv.ParseUint(m, 0, 64)
+		if seen[a] || len(seen) == 60 {
+			continue
+		}
+		seen[a] = true
+		for _, s := range all {
+			if a >= s.Value && a < s.Value+s.Size {
+				fmt.Printf("      > %s  %s + %#x\n", m, s.Name, a-s.Value)
+				break
+			}
+		}
+	}
 }
 
 func fail(err error) {

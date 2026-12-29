@@ -1,5 +1,6 @@
 //! The file system in memory. Files from the program image use the image's
-//! own pages, so loading a program copies nothing.
+//! own pages, so loading a program copies nothing. The image itself never
+//! changes: buckets see the same pages. Who writes to one gets a copy.
 use super::*;
 use crate::mm::PAGE;
 use crate::time;
@@ -19,7 +20,7 @@ struct Meta {
 pub struct Data {
     len: u64,
     base: (usize, u64), // pages in a row from the image: address, count
-    pages: BTreeMap<u64, Frame>,
+    pages: BTreeMap<u64, Frame>, // all others, and those that took the place of one
     named: bool, // else it is a program's memory, only by another way
 }
 enum Kind {
@@ -43,41 +44,32 @@ pub fn new_dev() -> u64 {
     *NEXT_DEV.get()
 }
 impl Data {
-    fn page(&mut self, idx: u64, make: bool) -> Res<Option<Frame>> {
-        if idx < self.base.1 {
-            return Ok(Some(Frame::share(self.base.0 + idx as usize * PAGE)));
-        }
-        if let Some(f) = self.pages.get(&idx) {
-            return Ok(Some(f.clone()));
-        }
-        if !make {
-            return Ok(None);
+    /// The page of the image that still counts here.
+    fn original(&self, idx: u64) -> Option<usize> {
+        (idx < self.base.1 && !self.pages.contains_key(&idx)).then(|| self.base.0 + idx as usize * PAGE)
+    }
+    /// A page to look at, if there is one.
+    fn look(&self, idx: u64) -> Option<Frame> {
+        self.pages.get(&idx).cloned().or_else(|| self.original(idx).map(Frame::share))
+    }
+    /// The same, or a new one.
+    fn make(&mut self, idx: u64) -> Res<Frame> {
+        if let Some(f) = self.look(idx) {
+            return Ok(f);
         }
         if self.named && crate::cell::here() != 0 && crate::mm::frame::for_files().1 == 0 {
             return Err(ENOSPC);
         }
         let f = Frame::zeroed().ok_or(ENOMEM)?;
         self.pages.insert(idx, f.clone());
-        Ok(Some(f))
+        Ok(f)
     }
     fn cut(&mut self, len: u64) {
         let keep = len.div_ceil(PAGE as u64);
-        while self.base.1 > keep {
-            self.base.1 -= 1;
-            if self.base.1 % 1024 == 0 {
-                crate::smp::rest();
-            }
-            drop(unsafe { Frame::from_raw(self.base.0 + self.base.1 as usize * PAGE) });
-        }
+        self.base.1 = self.base.1.min(keep);
         for (n, _page) in self.pages.split_off(&keep) {
             if n % 1024 == 0 {
                 crate::smp::rest();
-            }
-        }
-        let tail = (len % PAGE as u64) as usize;
-        if tail != 0 {
-            if let Ok(Some(f)) = self.page(keep - 1, false) {
-                unsafe { core::ptr::write_bytes(f.ptr().add(tail), 0, PAGE - tail) };
             }
         }
     }
@@ -152,6 +144,23 @@ impl Ram {
             _ => Err(EINVAL),
         }
     }
+    /// A page to write to. One of the image is copied before, and whoever sees
+    /// the old one sees the copy from then on.
+    fn own(&self, idx: u64) -> Res<Frame> {
+        let data = self.data()?;
+        let Some(old) = data.lock().original(idx) else { return data.lock().make(idx) };
+        let f = Frame::copy_of(old).ok_or(ENOMEM)?;
+        data.lock().pages.insert(idx, f.clone());
+        crate::mm::space::let_go(self, &[(idx, old)]);
+        Ok(f)
+    }
+    /// Zeros in a page, if it is there.
+    fn clear(&self, idx: u64, from: usize, to: usize) -> Res<()> {
+        if self.data()?.lock().look(idx).is_some() {
+            unsafe { core::ptr::write_bytes(self.own(idx)?.ptr().add(from), 0, to - from) };
+        }
+        Ok(())
+    }
     fn changed(&self) {
         let now = time::real();
         let mut m = self.meta.lock();
@@ -170,7 +179,8 @@ impl Inode for Ram {
         let (size, blocks, rdev) = match &self.kind {
             Kind::File(d) => {
                 let d = d.lock();
-                (d.len, (d.base.1 + d.pages.len() as u64) * 8, 0)
+                let more = if d.base.1 == 0 { d.pages.len() } else { d.pages.range(d.base.1..).count() };
+                (d.len, (d.base.1 + more as u64) * 8, 0)
             }
             Kind::Dir(e) => (e.lock().len() as u64 * 20 + 40, 0, 0),
             Kind::Link(t) => (t.len() as u64, 0, 0),
@@ -303,13 +313,13 @@ impl Inode for Ram {
             // Take the page, then copy with the lock released: the copy may
             // fault and need this very file.
             let (page, n) = {
-                let mut d = data.lock();
+                let d = data.lock();
                 if at >= d.len {
                     break;
                 }
                 let skip = (at % PAGE as u64) as usize;
                 let n = (PAGE - skip).min(buf.left()).min((d.len - at) as usize);
-                (d.page(at / PAGE as u64, false)?, n)
+                (d.look(at / PAGE as u64), n)
             };
             let skip = (at % PAGE as u64) as usize;
             let k = match &page {
@@ -341,8 +351,8 @@ impl Inode for Ram {
         while buf.left() > 0 {
             let skip = (at % PAGE as u64) as usize;
             let n = (PAGE - skip).min(buf.left());
-            let page = match data.lock().page(at / PAGE as u64, true) {
-                Ok(p) => p.unwrap(),
+            let page = match self.own(at / PAGE as u64) {
+                Ok(p) => p,
                 Err(_) => {
                     err = Some(ENOSPC);
                     break;
@@ -376,6 +386,10 @@ impl Inode for Ram {
         }
         let old = data.lock().len;
         if len < old {
+            let tail = (len % PAGE as u64) as usize;
+            if tail != 0 {
+                self.clear(len / PAGE as u64, tail, PAGE)?;
+            }
             data.lock().cut(len);
         }
         data.lock().len = len;
@@ -384,19 +398,18 @@ impl Inode for Ram {
     }
     fn punch(&self, off: u64, len: u64) -> Res<()> {
         const P: u64 = PAGE as u64;
-        let mut d = self.data()?.lock();
+        let d = self.data()?.lock();
         let end = off.saturating_add(len).min(d.len);
         if off >= end {
             return Ok(());
         }
         // Only pages that are there: a file may be far longer than its contents.
         let mut all: Vec<u64> = (off / P..end.div_ceil(P).min(d.base.1)).collect();
-        all.extend(d.pages.range(off / P..end.div_ceil(P)).map(|(n, _)| *n));
+        all.extend(d.pages.range(off / P..end.div_ceil(P)).map(|(n, _)| *n).filter(|n| *n >= d.base.1));
+        drop(d);
         for n in all {
             let (a, b) = (off.max(n * P), end.min((n + 1) * P));
-            if let Some(f) = d.page(n, false)? {
-                unsafe { core::ptr::write_bytes(f.ptr().add((a - n * P) as usize), 0, (b - a) as usize) };
-            }
+            self.clear(n, (a - n * P) as usize, (b - n * P) as usize)?;
         }
         Ok(())
     }
@@ -405,14 +418,26 @@ impl Inode for Ram {
         if idx >= d.len.div_ceil(PAGE as u64) {
             return Err(EINVAL);
         }
-        Ok(d.page(idx, true)?.unwrap())
+        d.make(idx)
+    }
+    /// Written to in a way nobody sees: all pages of the image get copies now.
+    fn written_soon(&self) -> Res<()> {
+        let Kind::File(d) = &self.kind else { return Ok(()) };
+        let count = d.lock().base.1;
+        for idx in 0..count {
+            crate::smp::rest();
+            if d.lock().original(idx).is_some() {
+                self.own(idx)?;
+            }
+        }
+        Ok(())
     }
     fn cached_page(&self, idx: u64) -> Option<Frame> {
-        let mut d = self.data().ok()?.lock();
+        let d = self.data().ok()?.lock();
         if idx >= d.len.div_ceil(PAGE as u64) {
             return None;
         }
-        d.page(idx, false).ok()?
+        d.look(idx)
     }
     fn set_attr(&self, a: Attr) -> Res<()> {
         let mut m = self.meta.lock();

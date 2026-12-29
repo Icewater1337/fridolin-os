@@ -57,7 +57,8 @@ offers. `!revoke` on the core sends it away.
 - **No update from the core.** The button "Update" changes nothing here. A newer
   fridolin comes with a newer image: update `~/fridolin`, switch the machine off with `sys off`
   and do step 1 again.
-- **No FrIDE on it**, that is milestone 3.
+- **FrIDE runs on it, but nobody can reach it from outside**: it listens only to the machine
+  itself. In a fridolin-os on ARM it has no buckets ([BUCKETS.md](BUCKETS.md)).
 - fridolin takes it for one of its nodes in a box, because it reaches the core the
   same way. So its page speaks of `docker compose`; there is none here.
 

@@ -172,12 +172,12 @@ def absurd_numbers():
             for w in (0, 1, 2): C.setitimer(w, struct.pack("qqqq", x & (2**63 - 1), 999999, x & (2**63 - 1), 999999), None); C.setitimer(w, h, None)
         need(child(times) == 0)
     need(C.munmap(a, 2 * P) == 0)
-    # A timer that is always due must leave time for others.
+    # A timer that is always due must leave time for others: a machine in a machine in a machine still makes some 180 rounds.
     def storm():
         signal.signal(signal.SIGALRM, signal.SIG_IGN); t = C.timerfd_create(1, 0); need(C.timerfd_settime(t, 0, struct.pack("qqqq", 0, 1, 0, 1), None) == 0)
         e = time.monotonic() + 0.1; n = 0
         while time.monotonic() < e: n += 1
-        need(n > 2000, f"only {n} rounds"); need(struct.unpack("Q", os.read(t, 8))[0] > 50_000_000)
+        need(n > 20, f"only {n} rounds"); need(struct.unpack("Q", os.read(t, 8))[0] > 50_000_000)
     need(child(storm) == 0)
 @test
 def futexes():
@@ -195,6 +195,18 @@ def futexes():
         ctypes.c_long.from_address(node).value = ctypes.addressof(head); head[0] = node; head[1] = 8; head[2] = 0
         ctypes.c_uint.from_address(node + 8).value = os.getpid(); need(syscall("set_robust_list", ctypes.addressof(head), 24) == 0); os.kill(os.getpid(), 9)
     pid_was = child(f); need(os.WTERMSIG(pid_was) == 9 and ctypes.c_uint.from_address(a + 72).value & 0x40000000, "owner died")
+    # And whoever waits for it is told at once. A number is changed exactly once, too, before others are woken.
+    r, w = os.pipe(); p = os.fork()
+    if p == 0:
+        lock = ctypes.c_uint.from_address(a + 72)
+        while not (v := lock.value) or v & 0x40000000: time.sleep(.001)
+        lock.value = v | 0x80000000; os.write(w, b"x"); os._exit(0 if syscall("futex", a + 72, 0, v | 0x80000000, struct.pack("qq", 20, 0), None, 0) == 0 else 1)
+    def g():
+        head = (ctypes.c_long * 3)(); node = a + 64; ctypes.c_long.from_address(node).value = ctypes.addressof(head); head[0] = node; head[1] = 8; head[2] = 0
+        syscall("set_robust_list", ctypes.addressof(head), 24); ctypes.c_uint.from_address(node + 8).value = os.getpid(); os.read(r, 1); time.sleep(.05); os.kill(os.getpid(), 9)
+    s = time.monotonic(); child(g); need(os.waitpid(p, 0)[1] == 0 and time.monotonic() - s < 10, "the one who waited was not told")
+    n = ctypes.c_uint.from_address(a + 128); n.value = 7
+    for op, arg, now in ((0, 40, 40), (1, 2, 42), (2, 5, 47), (3, 8, 39), (4, 1, 38)): need(syscall("futex", a, 5, 1, ctypes.c_long(1), a + 128, op << 28 | arg << 12) == 0 and n.value == now, (op, n.value))
 @test
 def files_renamed_and_kept():
     d = tempfile.mkdtemp().encode(); a, b = d + b"/a", d + b"/b"; open(a, "w").write("A"); open(b, "w").write("B")
@@ -208,6 +220,37 @@ def files_passed_between_processes():
     def f(): socket.send_fds(b, [b"take"], [w]); 
     need(child(f) == 0); os.close(w); m, fds, _, _ = socket.recv_fds(a, 10, 4); need(m == b"take" and len(fds) == 1)
     os.write(fds[0], b"through"); need(os.read(r, 10) == b"through"); os.close(fds[0]); need(os.read(r, 1) == b"")
+@test
+def nothing_lost_on_the_way():
+    "what a pipe gives and the other end does not take, stays in the pipe"
+    def splice(a, b, n, flags=0, x=None, y=None):
+        r = C.splice(a, None if x is None else ctypes.byref(x), b, None if y is None else ctypes.byref(y), ctypes.c_size_t(n), flags)
+        if r < 0: raise OSError(ctypes.get_errno(), "splice")
+        return r
+    data = os.urandom(3 << 20); r, w = os.pipe(); a, b = socket.socketpair(); a.setblocking(False); got = []
+    refused(errno.EINVAL, os.sendfile, a.fileno(), r, None, 100); refused(errno.EINVAL, splice, a.fileno(), b.fileno(), 5); refused(errno.EINVAL, splice, r, w, 5)
+    refused(errno.EAGAIN, splice, r, a.fileno(), 5, 2); refused(errno.EBADF, splice, w, a.fileno(), 5); refused(errno.ESPIPE, splice, r, a.fileno(), 5, 0, ctypes.c_long(1))
+    # From a pipe into a socket that is often full, and back out into a small pipe.
+    def feed(): [os.write(w, data[i:i + 50000]) for i in range(0, len(data), 50000)]; os.close(w)
+    def pass_on():
+        n = full = 0
+        while True:
+            try: k = splice(r, a.fileno(), 1 << 20)
+            except BlockingIOError: full += 1; select.select([], [a], [], 20); continue
+            if k == 0: break
+            n += k
+        a.shutdown(socket.SHUT_WR); got.append((n, full))
+    x, y = os.pipe(); fcntl.fcntl(y, 1031, 8192)
+    def small():
+        while splice(b.fileno(), y, 1 << 20): time.sleep(.0002)
+        os.close(y)
+    t = [threading.Thread(target=f) for f in (feed, pass_on, small)]; [i.start() for i in t]; back = b""
+    while p := os.read(x, 100000): back += p
+    [i.join() for i in t]; need(got[0][0] == len(data) and got[0][1] > 0, got); need(back == data, (len(back), len(data)))
+    # Files, at their own place and at another.
+    f = os.memfd_create("f"); os.write(f, data[:200000]); r, w = os.pipe(); at, to = ctypes.c_long(1000), ctypes.c_long(150000)
+    need(splice(f, w, 5000, 0, at) == 5000 and at.value == 6000); need(splice(r, f, 9000, 0, None, to) == 5000 and to.value == 155000); need(os.pread(f, 5000, 150000) == data[1000:6000])
+    os.close(r); signal.signal(signal.SIGPIPE, signal.SIG_IGN); refused(errno.EPIPE, splice, f, w, 5, 0, at); signal.signal(signal.SIGPIPE, signal.SIG_DFL); [os.close(i) for i in (f, w, x)]
 @test
 def files_closed_in_a_range():
     def f():
@@ -348,6 +391,6 @@ only = sys.argv[1:]; bad = 0
 for f in TESTS:
     if only and f.__name__ not in only: continue
     sys.stdout.flush(); t = time.monotonic()
-    try: signal.alarm(60); f(); signal.alarm(0); print("ok   %-34s %4.0f ms" % (f.__name__, (time.monotonic() - t) * 1000))
+    try: signal.alarm(100); f(); signal.alarm(0); print("ok   %-34s %4.0f ms" % (f.__name__, (time.monotonic() - t) * 1000))
     except Exception as e: bad += 1; print("FAIL", f.__name__); traceback.print_exc(file=sys.stdout)
 print("CALLS PASS" if not bad else f"CALLS FAIL {bad}"); sys.exit(bool(bad))

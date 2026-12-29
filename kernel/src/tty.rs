@@ -173,6 +173,7 @@ impl Tty {
         let mut put = |x: &[u8]| {
             if self.number < 0 {
                 x.iter().for_each(|c| crate::arch::console_put(*c));
+                crate::arch::console_flush();
             } else if s.master {
                 s.out.push(x);
             }

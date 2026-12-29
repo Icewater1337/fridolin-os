@@ -1,6 +1,6 @@
 //! Calls that wait for files, and that move data between them.
 use super::*;
-use crate::fs::epoll;
+use crate::fs::{epoll, pipe};
 use crate::signal;
 use crate::wait::{self, WaitQueue};
 use alloc::vec::Vec;
@@ -182,8 +182,9 @@ pub fn timerfd_settime(a: [usize; 6]) -> Res {
     Ok(0)
 }
 
-/// Copies through a buffer in the kernel. The offsets are None for "at the
-/// file's own position".
+/// Copies from a file through a buffer in the kernel. The offsets are None for
+/// "at the file's own position". Of what cannot go back, like a pipe, nothing may
+/// be read here: it would be lost where the other end does not take it.
 fn transfer(from: &File, to: &File, mut foff: Option<u64>, mut toff: Option<u64>, len: usize) -> Res {
     let mut done = 0;
     let mut b = vec![0u8; len.min(65536)];
@@ -205,8 +206,8 @@ fn transfer(from: &File, to: &File, mut foff: Option<u64>, mut toff: Option<u64>
                     }
                 }
                 Err(e) => {
-                    // What was read but not written goes back, if it can.
-                    if foff.is_none() && from.ops.seekable() {
+                    // What was read but not written goes back.
+                    if foff.is_none() {
                         from.pos.set(from.pos.get().saturating_sub((n - put) as u64));
                     }
                     return if done + put > 0 { Ok(done + put) } else { Err(e) };
@@ -225,6 +226,9 @@ fn transfer(from: &File, to: &File, mut foff: Option<u64>, mut toff: Option<u64>
 }
 pub fn sendfile(out: usize, inp: usize, off: usize, len: usize) -> Res {
     let (o, i) = (file(out)?, file(inp)?);
+    if !i.ops.seekable() {
+        return Err(EINVAL);
+    }
     let len = len.min(0x7fff_f000);
     let at = if off != 0 { Some(offset(user::get::<usize>(off)?)?) } else { None };
     let n = transfer(&i, &o, at, None, len)?;
@@ -249,12 +253,49 @@ pub fn copy_range(a: [usize; 6]) -> Res {
     }
     Ok(n)
 }
+/// Moves bytes into a pipe or out of one, one round at a time. None get lost:
+/// into a pipe go no more than there is room for, and what the other end does not
+/// take from one goes back to its front.
 pub fn splice(a: [usize; 6]) -> Res {
     let (i, o) = (file(a[0])?, file(a[2])?);
     let get = |p: usize| -> Res<Option<u64>> { Ok(if p != 0 { Some(user::get(p)?) } else { None }) };
     let (x, y) = (get(a[1])?, get(a[3])?);
-    // One round: a pipe may hold less than asked for.
-    let n = transfer(&i, &o, x, y, a[4].min(65536))?;
+    let (from, to) = (pipe::of(&i), pipe::of(&o));
+    if from.is_some() && x.is_some() || to.is_some() && y.is_some() {
+        return Err(ESPIPE);
+    }
+    if from.is_some_and(|f| to.is_some_and(|t| f.same(t))) {
+        return Err(EINVAL);
+    }
+    i.can_read()?;
+    o.can_write()?;
+    let nonblock = a[5] & 2 != 0; // about the pipes only
+    let mut b = vec![0u8; a[4].min(65536)];
+    if b.is_empty() {
+        return Ok(0);
+    }
+    let read = |b: &mut [u8]| {
+        let mut buf = user::Buf::kernel(b.as_mut_ptr(), b.len());
+        match from {
+            Some(p) => p.take(nonblock || i.nonblock(), &mut buf),
+            None => i.read(&mut buf, x),
+        }
+    };
+    let n = if let Some(to) = to {
+        let room = to.room(nonblock || o.nonblock())?.min(b.len());
+        let n = read(&mut b[..room])?;
+        to.put(&b[..n]);
+        n
+    } else {
+        let from = from.ok_or(EINVAL)?;
+        let n = read(&mut b)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let r = o.write(&mut user::Buf::kernel(b.as_mut_ptr(), n), y);
+        from.unread(&b[r.unwrap_or(0)..n]);
+        r?
+    };
     if let Some(x) = x {
         user::put(a[1], x + n as u64)?;
     }

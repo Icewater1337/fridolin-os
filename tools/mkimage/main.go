@@ -3,6 +3,7 @@
 //
 //	mkimage -o out/root.img tree.tar tests=/tests
 //	mkimage -flat kernel -o out/kernel    turns a kernel into a flat file
+//	mkimage -lean kernel -o out/lean      leaves out what is only for debugging
 //
 // The layout is described in kernel/src/fs/image.rs, which reads it.
 package main
@@ -44,6 +45,24 @@ func flat(from, to string) {
 	}
 	if old, err := os.ReadFile(to); err != nil || !bytes.Equal(old, out) {
 		check(os.WriteFile(to, out, 0o644))
+	}
+}
+
+// lean keeps a program file as it is, without all that never gets into memory.
+func lean(from, to string) {
+	b, err := os.ReadFile(from)
+	check(err)
+	f, err := elf.NewFile(bytes.NewReader(b))
+	check(err)
+	end := uint64(64 + 56*len(f.Progs))
+	for _, p := range f.Progs {
+		end = max(end, p.Off+p.Filesz)
+	}
+	b = b[:end]
+	clear(b[40:48]) // the table of sections: where, and how many
+	clear(b[58:64])
+	if old, err := os.ReadFile(to); err != nil || !bytes.Equal(old, b) {
+		check(os.WriteFile(to, b, 0o755))
 	}
 }
 
@@ -191,7 +210,12 @@ func main() {
 	out := flag.String("o", "", "image to write")
 	drop := flag.String("drop", "", "paths to leave out, separated by commas")
 	kernel := flag.String("flat", "", "kernel to turn into a flat file, instead of an image")
+	whole := flag.String("lean", "", "kernel to make smaller, instead of an image")
 	flag.Parse()
+	if *whole != "" {
+		lean(*whole, *out)
+		return
+	}
 	if *kernel != "" {
 		flat(*kernel, *out)
 		return

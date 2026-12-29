@@ -27,8 +27,8 @@ until_ok 40 right_time || fail "the clock says $(date)"
 setpriv --reuid=1000 --regid=1000 --clear-groups sys >/dev/null 2>&1 && fail "anybody may use sys"
 [ "$HOME" = /data/root ] || fail "home is $HOME"
 if [ "$2" = 1 ]; then
-	mkdir -p $S; id node >/dev/null || fail "no user"
-	printf 'run /usr/bin/python3 -u -m http.server 8080\nfolder /data/web\nuser node\nset A=b c\nneeds data network time\n' >$S/web
+	mkdir -p $S; id agent >/dev/null || fail "no user"
+	printf 'run /usr/bin/python3 -u -m http.server 8080\nfolder /data/web\nuser agent\nset A=b c\nneeds data network time\n' >$S/web
 	printf '# ends at once, each time\nrun /bin/sh -c "echo I am here; exit 3"\n' >$S/short
 	printf 'run /bin/sh -c "trap : TERM; while :; do sleep 1; done"\ngrace 2\n' >$S/stubborn
 	printf 'what is this\n' >$S/wrong
@@ -37,7 +37,7 @@ if [ "$2" = 1 ]; then
 	until_ok 20 has "^web .*runs" || fail "web does not run"
 	echo first >/data/web/index.html
 	until_ok 10 page first || fail "no page"
-	p=$(pid); [ "$(stat -c %U /proc/$p)" = node ] || fail "not as its user"
+	p=$(pid); [ "$(stat -c %U /proc/$p)" = agent ] || fail "not as its user"
 	tr '\0' '\n' </proc/$p/environ | grep -qx "A=b c" || fail "not what was set"
 	kill -9 "$p"; until_ok 10 page first || fail "it did not come back"
 	[ "$(pid)" != "$p" ] || fail "the same process"

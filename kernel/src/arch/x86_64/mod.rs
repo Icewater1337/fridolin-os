@@ -1,10 +1,14 @@
 //! x86-64: start, memory, traps, clocks, the serial port.
 mod acpi;
+pub mod bucket;
 mod calls;
+pub mod inside;
 mod machine;
 pub mod pte;
 mod sig;
+pub mod svm;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
+pub use inside::{be_thrifty, give_way, inside};
 pub use machine::*;
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
@@ -148,6 +152,7 @@ pub struct PerCpu {
     this: Var<usize>,      // %gs:16, the address of all this
     number: Var<u32>,      // of its interrupt controller
     fault_stack: Var<usize>,
+    machine: Var<u32>, // the cell whose bucket ran here last, plus one
     tss: Global<Tss>,
     gdt: Global<[u64; 10]>,
 }
@@ -159,6 +164,7 @@ impl PerCpu {
             this: Var::new(0),
             number: Var::new(0),
             fault_stack: Var::new(0),
+            machine: Var::new(0),
             tss: Global::new(Tss { r0: 0, rsp0: 0, rsp12: [0; 2], r1: 0, ist: [0; 7], r2: [0; 5], iomap: 104 }),
             gdt: Global::new(GDT),
         }
@@ -225,12 +231,21 @@ unsafe fn tables(c: &Cpu) {
 static SMAP: Var<bool> = Var::new(false);
 static XSIZE: Var<usize> = Var::new(0);
 static XMASK: Var<u64> = Var::new(0);
-pub static EMULATED: Var<bool> = Var::new(false);
+static KEYS: Var<bool> = Var::new(false);
+/// Can the processor forget what it has learned about jumps?
+static BARRIER: Var<bool> = Var::new(false);
 
 unsafe fn features() {
+    // "TCGTCGTCGTCG": copies in one instruction are slow there.
     let hv = cpuid(1, 0)[2] >> 31 != 0 && cpuid(0x4000_0000, 0)[1..] == [0x5447_4354, 0x4354_4743, 0x4743_5447];
-    EMULATED.set(hv); // "TCGTCGTCGTCG"
     let l7 = cpuid(7, 0);
+    KEYS.set(l7[2] & 1 << 3 != 0);
+    let top = cpuid(0x8000_0000, 0)[0];
+    BARRIER.set(top >= 0x8000_0008 && cpuid(0x8000_0008, 0)[1] & 1 << 12 != 0);
+    if top >= 0x8000_0021 && cpuid(0x8000_0021, 0)[0] & 1 << 8 != 0 {
+        // What programs and machines taught it does not count in the kernel.
+        wrmsr(0xc000_0080, rdmsr(0xc000_0080) | 1 << 21);
+    }
     x86_fast_rep = (!hv && l7[1] & 1 << 9 != 0) as u8;
     let mut cr4: usize;
     asm!("mov {}, cr4", out(reg) cr4);
@@ -272,6 +287,19 @@ fn xsave(p: *mut u8) {
 }
 fn xrstor(p: *const u8) {
     unsafe { asm!("xrstor64 [{}]", in(reg) p, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)) }
+}
+unsafe fn xsetbv(v: u64) {
+    asm!("xsetbv", in("ecx") 0, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack));
+}
+/// Memory keys are used by nobody here. A machine could still leave something
+/// in their register for the next one.
+fn no_keys() {
+    if KEYS.get() {
+        unsafe {
+            asm!("mov {t}, cr4", "bts {t}, 22", "mov cr4, {t}", "wrpkru", "btr {t}, 22", "mov cr4, {t}",
+                 t = out(reg) _, in("eax") 0, in("ecx") 0, in("edx") 0, options(nostack));
+        }
+    }
 }
 /// The registers of the running thread, for its new child.
 pub fn fpu_copy(p: *mut u8) {
@@ -362,12 +390,30 @@ unsafe fn load(t: &Thread) {
     if t.is_idle() {
         return;
     }
+    let ran = &c.arch.machine;
+    if ran.get() != 0 && ran.get() != t.proc.cell_id() as u32 + 1 {
+        ran.set(0);
+        forget_jumps();
+    }
     t.tls.load();
     // After a short sleep the registers are often still there.
     let me = t as *const Thread as usize;
     if c.fpu.replace(me) != me || t.fpu_cpu.get() != c.id.get() {
         xrstor(t.fpu.ptr());
         t.fpu_cpu.set(c.id.get());
+    }
+}
+/// A machine of this cell runs here from now on. Who comes after it, or came
+/// before, must not be led astray by what the processor has learned from it.
+fn machine_runs(cell: u16) {
+    let ran = &smp::me().arch.machine;
+    if ran.replace(cell as u32 + 1) != cell as u32 + 1 {
+        forget_jumps();
+    }
+}
+fn forget_jumps() {
+    if BARRIER.get() {
+        unsafe { wrmsr(0x49, 1) };
     }
 }
 pub unsafe fn switch(old: &Thread, new: &Thread) {
@@ -558,6 +604,7 @@ pub fn answer() {
 /// Makes all processors forget what they know about a range. A processor that
 /// does not use these tables has nothing of them cached.
 pub fn tlb_flush(root: usize, start: usize, end: usize) {
+    bucket::forget(root, start, end);
     flush_here(root, start, end);
     if smp::others_use(root) {
         FORGET.set((root, start, end));
@@ -652,6 +699,7 @@ pub fn cmpxchg_user(p: usize, old: u32, new: u32) -> Res<u32> {
 #[no_mangle]
 extern "C" fn x86_start(info: usize) -> ! {
     unsafe {
+        inside::find();
         machine::serial_init();
         let c = smp::cpu(0);
         c.arch.fault_stack.set(FAULT_STACK.get() as *const _ as usize);
@@ -704,10 +752,17 @@ extern "C" fn x86_start(info: usize) -> ! {
                 n += 1;
             }
         }
-        frame::init(low.get(), top);
+        // In a bucket the program image lies above all other memory.
+        frame::init(low.get(), top.max(crate::mm::page_up(image.0 + image.1)));
         // Final tables: the kernel's code is read-only, its data not executable.
         let pt = PageTable::new().expect("memory");
-        pt.map_kernel(DIRECT, 0, top.max(FOUR).next_multiple_of(2 << 20), pte::Kernel::Data);
+        // The program image is for reading only, so that no mistake changes it
+        // for everybody who sees it.
+        let (i0, i1) = (crate::mm::page_down(image.0), crate::mm::page_up(image.0 + image.1));
+        let end = top.max(FOUR).max(i1).next_multiple_of(2 << 20);
+        for (s, e, how) in [(0, i0, pte::Kernel::Data), (i0, i1, pte::Kernel::Const), (i1, end, pte::Kernel::Data)] {
+            pt.map_kernel(DIRECT + s, s, e - s, how);
+        }
         let (t, r, d) = (&raw const __text_start as usize, &raw const __rodata_start as usize, &raw const __data_start as usize);
         let e = &raw const __kernel_end as usize;
         pt.map_kernel(t, t - KERNEL_BASE, r - t, pte::Kernel::Code);
@@ -738,6 +793,9 @@ pub fn map_device(pa: usize, len: usize) -> usize {
 }
 #[inline]
 pub unsafe fn device_read(a: usize, size: usize) -> u32 {
+    if inside() {
+        return inside::call(inside::READ, a as u64, size as u64, 0) as u32;
+    }
     let v: u32;
     match size {
         1 => asm!("movzx {:e}, byte ptr [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
@@ -748,6 +806,10 @@ pub unsafe fn device_read(a: usize, size: usize) -> u32 {
 }
 #[inline]
 pub unsafe fn device_write(a: usize, size: usize, v: u32) {
+    if inside() {
+        inside::call(inside::WRITE, a as u64, size as u64, v as u64);
+        return;
+    }
     match size {
         1 => asm!("mov [{}], {}", in(reg) a, in(reg_byte) v as u8, options(nostack, preserves_flags)),
         2 => asm!("mov [{}], {:x}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
@@ -755,6 +817,9 @@ pub unsafe fn device_write(a: usize, size: usize, v: u32) {
     }
 }
 pub fn pci_host() -> Option<crate::dev::pci::Host> {
+    if inside() {
+        return None;
+    }
     acpi::find();
     let (t, len) = acpi::table(b"MCFG")?;
     if len < 60 {
@@ -797,13 +862,18 @@ pub fn cpu_count() -> usize {
     let first = machine::number();
     smp::cpu(0).arch.number.set(first);
     let mut n = 1;
-    acpi::find();
-    acpi::processors(|a| {
+    let mut found = |a| {
         if a != first && a < 255 && n < smp::MAX {
             smp::cpu(n).arch.number.set(a);
             n += 1;
         }
-    });
+    };
+    if inside() {
+        (0..inside::facts().1).for_each(found);
+    } else {
+        acpi::find();
+        acpi::processors(&mut found);
+    }
     n
 }
 // What a starting processor finds before it can find anything else.

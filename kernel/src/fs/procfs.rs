@@ -547,6 +547,7 @@ impl Inode for P {
         match &self.node {
             Node::Root => match name {
                 b"self" => Ok(node(Node::Link(format!("{}", sched::current().proc.pid)), 3)),
+                b"sysrq-trigger" if cell::here() == 0 => Ok(Arc::new(Trigger)),
                 b"thread-self" => {
                     let t = sched::current();
                     Ok(node(Node::Link(format!("{}/task/{}", t.proc.pid, t.tid.get())), 4))
@@ -768,6 +769,38 @@ impl Inode for Ns {
     }
     fn fs_type(&self) -> u32 {
         0x9fa0
+    }
+}
+/// Root writes "c" here, and the kernel stops as if it had found a fault of its
+/// own. So a test can crash a bucket, or see what a crash leaves on the disk.
+struct Trigger;
+impl Inode for Trigger {
+    fn stat(&self) -> Stat {
+        Stat { dev: DEVICE, ino: 9, mode: S_IFREG | 0o200, nlink: 1, ..now() }
+    }
+    fn open(&self, _: u32) -> Res<Option<Arc<dyn Ops>>> {
+        Ok(Some(Arc::new(Trigger)))
+    }
+    fn truncate(&self, _: u64) -> Res<()> {
+        Ok(())
+    }
+    fn fs_type(&self) -> u32 {
+        0x9fa0
+    }
+}
+impl Ops for Trigger {
+    fn write(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
+        if !crate::proc::cred().has(crate::proc::cap::SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        let b = buf.take_all()?;
+        if b.first() == Some(&b'c') {
+            panic!("somebody asked for it");
+        }
+        Ok(b.len())
+    }
+    fn any(&self) -> &dyn core::any::Any {
+        self
     }
 }
 /// The text of a generated file, taken when it was opened.

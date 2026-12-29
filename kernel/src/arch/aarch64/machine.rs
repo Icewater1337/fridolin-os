@@ -41,6 +41,7 @@ pub fn console_put(b: u8) {
     }
     wr(UART, b as u32);
 }
+pub fn console_flush() {}
 fn serial_interrupt() {
     // Clear first: a byte that comes after the loop must interrupt again.
     wr(UART + 0x44, 0x50);
