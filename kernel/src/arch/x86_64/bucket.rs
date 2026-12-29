@@ -117,6 +117,7 @@ struct Host {
 }
 static HOSTS: [Global<Option<Host>>; smp::MAX] = [const { Global::new(None) }; smp::MAX];
 /// How many numbers there are, and what the processors can do.
+static PAST: [Global<([[u64; 6]; 24], usize)>; smp::MAX] = [const { Global::new(([[0; 6]; 24], 0)) }; smp::MAX];
 static ABLE: Var<Option<(u32, u32)>> = Var::new(None);
 /// What stops a machine: all ports, and all registers of the model but a few.
 static MAPS: Var<usize> = Var::new(0);
@@ -267,6 +268,7 @@ impl Machine {
         }
         v.deliver();
         let gave = v.block.get::<u64>(at::EVENT);
+        let from = v.block.get::<u64>(at::RIP);
         if self.enter(v).is_err() {
             proc::out_of_memory();
             return None;
@@ -277,6 +279,17 @@ impl Machine {
         // again: nothing else would be right, and where we are a guest ourselves,
         // Linux's KVM sometimes tells here of a fault that another machine had.
         let event = b.get::<u64>(at::INFO_EVENT);
+        {
+            let (l, n) = PAST[smp::me().id.get()].get();
+            l[*n % 24] = [self.space as u64, b.get(at::EXIT), event, gave, from, b.get(at::RIP)];
+            *n += 1;
+            if b.get::<u64>(at::EXIT) == exit::CALL && v.regs.get()[0] == 0xdf00df {
+                println!("LOOK a double fault of machine {} on {}", self.space, smp::me().id.get());
+                for i in 0..24 {
+                    println!("LOOK {:x?}", l[(*n + i) % 24]);
+                }
+            }
+        }
         let ours = event as u32 == gave as u32 && matches!((event >> 8 & 7, event & 0xff), (2, _) | (3, 1));
         b.set(at::EVENT, if event & VALID != 0 && ours { event } else { 0 });
         v.taken(event);
