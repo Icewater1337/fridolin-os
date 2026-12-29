@@ -44,6 +44,10 @@ impl Shelf {
 pub fn shelf(page: u32) -> &'static mut Shelf {
     unsafe { &mut *(&raw mut A.get().info[page as usize] as *mut Shelf) }
 }
+/// How many pages the table knows, of whatever kind.
+pub fn pages() -> usize {
+    A.get().info.len()
+}
 #[repr(C)]
 struct Link {
     next: usize,
@@ -146,15 +150,16 @@ pub fn sweep(gone: impl Fn(u16) -> bool) {
         if i.owner == 0 || !gone(i.owner) {
             continue;
         }
-        let mark = || A.get().info[page].owner = 0;
         if i.class != 0 {
-            super::heap::disown(page as u32, mark);
+            disown_shelf(page as u32);
         } else {
-            mark();
+            disown(page * PAGE);
         }
-        USED.get()[i.owner as usize] -= 1;
-        USED.get()[0] += 1;
     }
+}
+/// The same for a page the heap hands out in pieces.
+pub fn disown_shelf(page: u32) {
+    super::heap::disown(page, || disown(page as usize * PAGE));
 }
 
 fn link(pa: usize) -> &'static mut Link {

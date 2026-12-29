@@ -302,7 +302,20 @@ pub fn make_room() -> bool {
     if n == 0 && store::sync_all().is_ok() {
         n = store::shrink(1024);
     }
-    n + prune() > 0 && n > 0
+    n += prune();
+    // Names and blocks of the trees are small pieces: many have to go before a
+    // whole page is free. And the first time they are only marked as not used
+    // lately.
+    let mut idle = 0;
+    for _ in 0..64 {
+        if idle == 2 || crate::mm::frame::enough(crate::mm::frame::payer()) {
+            break;
+        }
+        let m = store::shrink_trees() + prune();
+        idle = if m == 0 { idle + 1 } else { 0 };
+        n += m;
+    }
+    n > 0
 }
 /// Forgets names of files on disks that are not in use.
 pub fn prune() -> usize {

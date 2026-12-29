@@ -652,8 +652,18 @@ impl Trees {
             self.space.counts.full.set(false);
             return;
         }
+        self.let_go(self.nodes.len() - most * 3 / 4);
+        self.space.counts.full.set(self.too_many());
+    }
+    /// When memory is short: half of them, or all that can go if they are few.
+    /// Returns how many went.
+    pub fn shrink(&mut self) -> usize {
+        let n = self.nodes.len();
+        self.let_go(n.div_ceil(2).max(256));
+        n - self.nodes.len()
+    }
+    fn let_go(&mut self, mut spare: usize) {
         let safe = self.safe;
-        let mut spare = self.nodes.len() - most * 3 / 4;
         self.nodes.retain(|_, n| {
             if spare == 0 || n.made > safe || core::mem::replace(&mut n.recent, false) {
                 return true;
@@ -661,6 +671,5 @@ impl Trees {
             spare -= 1;
             false
         });
-        self.space.counts.full.set(self.too_many());
     }
 }

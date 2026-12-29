@@ -917,6 +917,11 @@ pub fn shrink(want: usize) -> usize {
     }
     n
 }
+/// And blocks of the trees, unless somebody works with them just now.
+pub fn shrink_trees() -> usize {
+    let all = STORES.lock().clone();
+    all.iter().filter_map(|s| s.core.try_lock()).map(|mut c| c.trees.shrink()).sum()
+}
 pub fn sync_all() -> Res<()> {
     let all = STORES.lock().clone();
     all.iter().try_for_each(|s| s.sync())

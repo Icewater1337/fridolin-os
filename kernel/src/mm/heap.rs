@@ -9,12 +9,14 @@ use super::{frame, patch, PAGE};
 use crate::arch::{phys_to_virt, virt_to_phys};
 use crate::cell::MOST;
 use crate::sync::Global;
+use alloc::{format, string::String};
 use core::alloc::{GlobalAlloc, Layout};
 
 const CLASSES: [usize; 11] = [16, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048];
 struct Heap;
 /// The first page with a free piece, by its frame's number; 0 is none.
 static FIRST: Global<[[u32; CLASSES.len()]; MOST]> = Global::new([[0; CLASSES.len()]; MOST]);
+/// Bytes of all pages the heap has, also of what is free in them.
 pub static USED: Global<usize> = Global::new(0);
 
 #[global_allocator]
@@ -81,21 +83,55 @@ fn unlink(page: u32) {
 fn give_back(page: u32) {
     let s = frame::shelf(page);
     (s.class, s.pieces) = (0, 0);
+    *USED.get() -= PAGE;
     frame::free_block(page as usize * PAGE, 0);
 }
-/// Gives back the pages of a cell in which nothing is kept any more.
-pub fn drain(cell: u16) {
+/// A cell is over. Things it made may outlive it, such as names of files: the
+/// pages with room next to them go to those outside, who fill them again, or
+/// they would stay for a few pieces each. Not more than some at a time, the rest
+/// follow with `dealloc`. True if none is left.
+pub fn pass_on(cell: u16) -> bool {
+    let mut n = 0;
     for c in 0..CLASSES.len() {
-        let mut page = FIRST.get()[cell as usize][c];
-        while page != 0 {
-            let next = top(page).next;
+        loop {
+            let page = FIRST.get()[cell as usize][c];
+            if page == 0 {
+                break;
+            }
+            if n == 4096 {
+                return false;
+            }
+            n += 1;
             if frame::shelf(page).used() == 0 {
                 unlink(page);
                 give_back(page);
+            } else {
+                frame::disown_shelf(page);
             }
-            page = next;
         }
     }
+    true
+}
+/// /proc/slabinfo, for those outside: what the heap holds, by size of the pieces.
+/// Slow: looks at all of the memory.
+pub fn table() -> String {
+    let mut all = [[0usize; 3]; CLASSES.len()];
+    for page in 1..frame::pages() as u32 {
+        let s = frame::shelf(page);
+        if s.class != 0 {
+            let a = &mut all[s.class as usize - 1];
+            a[0] += s.used() as usize;
+            a[1] += 1;
+            a[2] += (s.owner != 0) as usize;
+        }
+    }
+    let mut s = String::from("size   in use    pages  of cells\n");
+    let mut small = 0;
+    for (c, [used, pages, cells]) in all.iter().enumerate() {
+        s += &format!("{:>4} {:>8} {:>8} {:>9}\n", CLASSES[c], used, pages, cells);
+        small += pages;
+    }
+    s + &format!("larger pieces: {} pages\n", (*USED.get() / PAGE).saturating_sub(small))
 }
 /// From now on a page of pieces belongs to nobody. The table of frames is told
 /// by the caller, with `mark`, between the two lists.
@@ -123,6 +159,7 @@ unsafe impl GlobalAlloc for Heap {
         if page == 0 {
             let Some(pa) = frame::alloc_block(0) else { return core::ptr::null_mut() };
             page = (pa / PAGE) as u32;
+            *USED.get() += PAGE;
             let n = (PAGE / CLASSES[c]) as u16;
             for i in 1..=n {
                 *piece(page, c, i) = Free { piece: if i < n { i + 1 } else { 0 }, next: 0, prev: 0 };
@@ -142,7 +179,6 @@ unsafe impl GlobalAlloc for Heap {
             (t.next, t.prev) = (p.next, p.prev);
         }
         s.set(s.used() + 1, p.piece);
-        *USED.get() += CLASSES[c];
         p as *mut Free as *mut u8
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -151,10 +187,12 @@ unsafe impl GlobalAlloc for Heap {
             *USED.get() -= PAGE << o;
             return free_block(p as usize, o);
         };
-        *USED.get() -= CLASSES[c];
         let page = (virt_to_phys(p as usize & !(PAGE - 1)) / PAGE) as u32;
         let s = frame::shelf(page);
         assert!(s.class as usize == c + 1 && s.used() > 0, "a piece at {:p} given back wrongly", p);
+        if s.owner != 0 && !crate::cell::exists(s.owner) {
+            frame::disown_shelf(page);
+        }
         let n = ((p as usize % PAGE) / CLASSES[c]) as u16 + 1;
         let first = s.first();
         let (next, prev) = if first == 0 { (0, 0) } else { (top(page).next, top(page).prev) };

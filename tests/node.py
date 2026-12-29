@@ -8,6 +8,7 @@
 import base64, http.client, json, os, random, re, signal, socket, subprocess, sys, threading, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/.."); arch = sys.argv[1]; minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 0
 folder = os.environ.get("FOLDER", f"out/node-{arch}"); image = os.environ.get("IMAGE", f"out/system-{arch}.img"); os.makedirs(folder, exist_ok=True); slow = 1 if arch == "arm64" else 6 # emulated on the Mac
+PACE = float(os.environ.get("PACE", 1)) # 0: one round right after the other
 helpers = []; machines = {}; token = ""; PORT = 0
 
 def helper(*command):
@@ -102,7 +103,7 @@ def expect(ok, what):
     if not ok: end(what)
 
 LOGIN = json.dumps({"env": {"ANTHROPIC_API_KEY": "dummy-not-a-key", **dict(x.split("=", 1) for x in SETTINGS[1:])}}) # the node's own, as somebody would set it up there
-NODE = ALONE + "; tail -n 0 -F /data/system/log/node.log 2>/dev/null & while sleep 5; do set -- $(ps -eo rss,args | grep '[f]ridolin node run' | sort -n | tail -1); echo \"state agent ${1:-0} KB, $(awk '/^(MemFree|Cached|Slab)/{printf \"%s %d MB, \", $1, $2 / 1024}' /proc/meminfo) cells $(tail -n +2 /proc/cells | wc -l)\"; done"
+NODE = ALONE + "; tail -n 0 -F /data/system/log/node.log 2>/dev/null & while sleep 5; do set -- $(ps -eo rss,args | awk '/[f]ridolin node run/{if ($1 > a) a = $1} {s += $1} END{print a, s}'); echo \"state agent $1 KB, all programs $2 KB, files in memory $(du -skxc /tmp /run /var /root /home /etc 2>/dev/null | tail -1 | cut -f1) KB, $(awk '/^(MemFree|Cached|Slab)/{printf \"%s %d MB, \", $1, $2 / 1024}' /proc/meminfo) cells $(tail -n +2 /proc/cells | wc -l)\"; done"
 c = core(new=True); print(f"ok    the core runs after {time.time() - c.began:.1f} s", flush=True)
 c.wait_for(r"(?i)tailnet.*(test\.ts\.net|100\.64\.)")
 s, b = ask("POST", "/api/nodes/join-code"); j = json.loads(b); expect(s == 200 and j["code"].startswith("fj-"), f"a code to join: the core is {j.get('core')}")
@@ -178,7 +179,7 @@ while time.time() < began + 60 * minutes:
     rounds += 1
     if rounds % 20 == 0: backup()
     if time.time() > next_pull: what = random.choice(("node", "core", "sleep")); sleep(random.uniform(10, 200)) if what == "sleep" else pull(what); pulled += 1; next_pull = time.time() + random.uniform(300, 900); print(f"      {(time.time() - began) / 60:.0f} minutes, {rounds} rounds, {pulled} times plug pulled or asleep", flush=True)
-    time.sleep(random.uniform(0, 20))
+    time.sleep(random.uniform(0, 20) * PACE)
 if minutes: print(f"      {rounds} rounds in {minutes:.0f} minutes, {pulled} times plug pulled or asleep, slowest command {slowest:.2f} s"); print("\n".join("      " + l for l in [l for l in n.said if l.startswith("state")][::60][-20:]))
 s, b = ask("POST", f"/api/nodes/{ident}/revoke"); expect(s == 200, "the core sends it away"); time.sleep(1); expect(call("exec", may_fail=True, argv=["uptime"]) is None, "it serves no more")
 bad = [l for m in machines.values() for l in m.said if "panic" in l.lower()]; expect(not bad, f"no panic {bad[:3]}")

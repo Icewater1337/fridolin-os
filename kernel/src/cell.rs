@@ -293,9 +293,12 @@ struct Id(u16);
 static TAKEN: Global<[bool; MOST]> = Global::new([false; MOST]);
 impl Drop for Id {
     fn drop(&mut self) {
-        heap::drain(self.0);
+        heap::pass_on(self.0);
         TAKEN.get()[self.0 as usize] = false;
     }
+}
+pub fn exists(id: u16) -> bool {
+    TAKEN.get()[id as usize]
 }
 fn new_id() -> Res<Id> {
     static LAST: Global<usize> = Global::new(0);
@@ -305,16 +308,13 @@ fn new_id() -> Res<Id> {
         for _ in 1..MOST {
             *LAST.get() = *LAST.get() % (MOST - 1) + 1;
             let id = *LAST.get() as u16;
-            if !TAKEN.get()[id as usize] {
-                heap::drain(id);
-                if frame::used(id) == 0 {
-                    TAKEN.get()[id as usize] = true;
-                    return Ok(Id(id));
-                }
+            if !exists(id) && heap::pass_on(id) && frame::used(id) == 0 {
+                TAKEN.get()[id as usize] = true;
+                return Ok(Id(id));
             }
         }
         if !swept {
-            frame::sweep(|id| !TAKEN.get()[id as usize]);
+            frame::sweep(|id| !exists(id));
         }
     }
     Err(EAGAIN)

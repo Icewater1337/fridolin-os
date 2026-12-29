@@ -40,7 +40,8 @@ the root of a tree; the last step is one block that names the new root.
 - **Memory.** Files are read into pages that programs can map directly. A write
   through a mapped page is noticed the first time, and the page is made read-only
   again when it is saved. When memory runs low, pages that can be read again go
-  first, then unsaved ones are saved, then mapped ones are taken back.
+  first, then unsaved ones are saved, then mapped ones are taken back. Names of files
+  and blocks of the trees go too, as long as that helps, before a program is ended.
 
 ## Faults that testing found
 

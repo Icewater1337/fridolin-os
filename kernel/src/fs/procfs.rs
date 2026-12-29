@@ -76,6 +76,7 @@ fn ranges(mut set: u64) -> String {
     s
 }
 const ROOT: &[(&str, Fixed)] = &[
+    ("slabinfo", Fixed::Gen(|| if cell::here() == 0 { crate::mm::heap::table() } else { String::new() })),
     ("cells", Fixed::Gen(|| if cell::here() == 0 { cell::list() } else { String::new() })),
     ("cmdline", Fixed::Gen(|| if cell::here() == 0 { crate::CMDLINE.get().clone() + "\n" } else { String::from("\n") })),
     ("cpuinfo", Fixed::Gen(crate::arch::cpuinfo)),

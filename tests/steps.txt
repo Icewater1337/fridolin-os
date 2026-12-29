@@ -31,6 +31,7 @@ cells          120   python3 /tests/cells.py
 deep           120   python3 /tests/deep.py
 deep-disk      150   disk /tests/on-disk.sh python3 /tests/deep.py
 full           150   cutdisk /tests/on-disk.sh python3 /tests/full.py
+leak           240   disk mem=3G /tests/on-disk.sh python3 /tests/leak.py 5
 long           200   mem=3G python3 /tests/long.py
 greedy         240   mem=3G python3 /tests/greedy.py plain shared hidden pipes sockets tcp
 greedy-many    240   mem=3G python3 /tests/greedy.py small_files links tables pieces words

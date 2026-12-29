@@ -136,6 +136,10 @@ impl Turn {
         surely(&self.queue, || self.now.get() == n);
         Taken(self)
     }
+    /// Only if nobody has it.
+    pub fn try_take(&self) -> Option<Taken<'_>> {
+        (self.now.get() == self.next.get()).then(|| self.take())
+    }
 }
 #[must_use]
 pub struct Taken<'a>(&'a Turn);
@@ -164,6 +168,9 @@ impl<T> Slow<T> {
     pub fn lock(&self) -> SlowGuard<'_, T> {
         let t = self.turn.take();
         SlowGuard { data: &self.data, _turn: t }
+    }
+    pub fn try_lock(&self) -> Option<SlowGuard<'_, T>> {
+        self.turn.try_take().map(|t| SlowGuard { data: &self.data, _turn: t })
     }
 }
 impl<T> Deref for SlowGuard<'_, T> {

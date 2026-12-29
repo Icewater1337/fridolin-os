@@ -90,3 +90,6 @@ the kernel:
 | `trace=1`, `trace=2` | Print failed calls, or all calls, of every program |
 | `dump=5` | Every 5 seconds, print what each thread is doing |
 | `faults=1` | Print details when a program crashes |
+
+Inside the system, `/proc/cells` lists the cells and what each uses, `/proc/slabinfo` what
+the kernel keeps for itself.
