@@ -171,11 +171,13 @@ impl Cell {
         }
         wait::surely(&self.fewer, || self.alive.get() == 1);
     }
-    /// Nothing runs in it any more.
+    /// Nothing runs in it any more. Its files in memory go first, which can take a
+    /// while: when it is not listed any more, everything is back.
     pub fn over(&self) {
-        let c = CELLS.lock().remove(&self.id);
         let v = self.view.lock().take();
-        drop((c, v));
+        drop(v);
+        let c = CELLS.lock().remove(&self.id);
+        drop(c);
     }
 }
 /// A process ended: the cells it kept, and that asked for it, end too.

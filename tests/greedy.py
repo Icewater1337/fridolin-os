@@ -154,7 +154,9 @@ def crowd():
     "five cells, each of which may take half the machine"
     before = mem(); life = Life(); time.sleep(0.2); l = [cell(n) for n in ("plain", "shared", "small_files", "sockets", "words")]; low = before; end = time.time() + 15; peak = 0
     while time.time() < end: time.sleep(0.05); c = cells(); peak = max(peak, sum(x[1] for x in c)); low = min(low, mem())
-    alone = [p.poll() for p in l]; [(p.kill(), p.wait()) for p in l]; late = life.end(); gone(); time.sleep(0.2); after = mem()
+    alone = [p.poll() for p in l]; [(p.kill(), p.wait()) for p in l]; late = life.end(); gone(); t = time.time(); after = mem()
+    while before - after >= 24 and time.time() < t + 10: time.sleep(0.05); after = mem()
+    if before - after >= 24 or time.time() > t + 0.5: print(f"  {time.time() - t:.1f} s after the last cell; {open('/proc/meminfo').read()}")
     print(f"crowd        five cells had up to {peak:4.0f} MB together, {low} MB of {before} still free at worst, {before - after:3} less after; outside waited (median, 98 of 100, most, in ms) for its turn {fmt(late[0])}, for memory {fmt(late[1])}, for a process {fmt(late[2])}; ended by themselves: {alone}", flush=True)
     assert before - after < 24 and peak > before * 0.7, (before, after, peak)
 def crowded():
@@ -174,6 +176,6 @@ if __name__ == "__main__":
     for f in TAKE + BUSY:
         if f.__name__ in sys.argv[1:] or f in TAKE and "take" in sys.argv[1:] or f in BUSY and "busy" in sys.argv[1:]:
             attack(f.__name__, 6 if f in TAKE else 4, "--memory", str(300 * MB), most=300)
-    if "crowd" in sys.argv[1:]: crowd()
+    if "crowd" in sys.argv[1:]: [crowd() for _ in range(int(os.environ.get("TIMES", 1)))]
     if "crowded" in sys.argv[1:]: crowded()
     print("GREEDY PASS")

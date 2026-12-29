@@ -7,7 +7,7 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/.."); arch, only = sys.a
 folder = f"out/inside-{arch}"; os.makedirs(folder, exist_ok=True); slow = 1 if arch == "arm64" else 6 # emulated on the Mac
 ai = subprocess.Popen([sys.executable, "tests/claude-run/mock.py", "0"], stdout=subprocess.PIPE, text=True); port = ai.stdout.readline().strip()
 packages = open(f"out/fridolin-tests-{arch}/list").read().split()
-jobs = [("brains", f"MOST={60 * slow} python3 /tests/brains.py http://10.0.2.2:{port}")]
+jobs = [("brains", f"MOST={60 if slow == 1 else 1500} python3 /tests/brains.py http://10.0.2.2:{port}")]
 # The largest package in three parts. Left out: TestSmoke builds fridolin and
 # needs Go (brains.py does what it does); TestMoveCoreFromChat takes a slow disk
 # for granted and fails on a real Linux too, if /tmp is in memory (10 of 12).
