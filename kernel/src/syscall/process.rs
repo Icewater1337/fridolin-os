@@ -30,9 +30,12 @@ pub fn execve(f: &mut TrapFrame, dir: i32, path: usize, argv: usize, envp: usize
     let t = sched::current();
     let place = t.place();
     let d = if name.is_empty() && flags & 0x1000 != 0 {
-        file(dir as usize)?.dentry.clone()
+        file(dir as usize)?.spot.clone()
     } else {
-        let start = if dir == AT_FDCWD || name.first() == Some(&b'/') { place.cwd.clone() } else { file(dir as usize)?.dentry.clone() };
+        let start = if dir == AT_FDCWD || name.first() == Some(&b'/') { place.cwd.clone() } else { file(dir as usize)?.spot.clone() };
+        if start.is_foreign() {
+            return Err(EACCES);
+        }
         fs::follow(&place, start, &name, flags & 0x100 == 0)?.get()?
     };
     let shown = if name.is_empty() { format!("/dev/fd/{}", dir).into_bytes() } else { name };

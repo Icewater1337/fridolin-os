@@ -1,7 +1,7 @@
 //! Processes and threads: how they start, end, and are waited for.
 use crate::arch::{self, TrapFrame};
 use crate::errno::*;
-use crate::fs::{Dentry, FdTable, Place, Stat};
+use crate::fs::{FdTable, Place, Spot, Stat};
 use crate::mm::frame::Frame;
 use crate::mm::heap;
 use crate::mm::space::Space;
@@ -298,7 +298,7 @@ pub struct Process {
     pub sig_event: WaitQueue,
     pub thread_event: WaitQueue,
     pub limits: Mutex<[(u64, u64); 16]>,
-    pub exe: Mutex<Option<Arc<Dentry>>>,
+    pub exe: Mutex<Option<Spot>>,
     pub start: u64,
     pub exit_signal: Var<i32>,
     pub used_dead: Var<u64>, // processor time of ended threads

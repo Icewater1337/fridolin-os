@@ -5,7 +5,7 @@ use super::pagetable::PageTable;
 use super::{page_down, page_up, PAGE};
 use crate::arch::{self, pte, USER_TOP};
 use crate::errno::*;
-use crate::fs::{Dentry, Inode};
+use crate::fs::{Inode, Spot};
 use crate::sync::{Global, Mutex, HELD};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -17,8 +17,10 @@ pub const X: u8 = 4;
 
 #[derive(Clone)]
 pub struct Back {
-    pub dentry: Arc<Dentry>,
+    pub spot: Spot,
     pub off: u64,
+    /// Opened for reading only: a shared mapping never becomes writable.
+    pub ro: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tag {
@@ -48,7 +50,7 @@ impl Area {
     }
     /// Is this a file whose file system wants to know who writes to it?
     fn watched(&self) -> bool {
-        self.shared && self.back.as_ref().is_some_and(|b| b.dentry.inode.watched())
+        self.shared && self.back.as_ref().is_some_and(|b| b.spot.inode.watched())
     }
     fn joins(&self, start: usize, next: &Area) -> bool {
         self.prot == next.prot
@@ -58,7 +60,7 @@ impl Area {
             && self.tag == next.tag
             && match (&self.back, &next.back) {
                 (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(&a.dentry, &b.dentry) && a.off + (self.end - start) as u64 == b.off,
+                (Some(a), Some(b)) => a.spot == b.spot && a.ro == b.ro && a.off + (self.end - start) as u64 == b.off,
                 _ => false,
             }
     }
@@ -227,7 +229,7 @@ impl Inner {
     fn write_watched(&mut self, start: usize, va: usize) -> Result<(), Fault> {
         let area = &self.areas[&start];
         let (prot, idx) = (area.prot, area.page_index(start, va));
-        let inode = area.back.as_ref().unwrap().dentry.inode.clone();
+        let inode = area.back.as_ref().unwrap().spot.inode.clone();
         let root = self.pt.root;
         let e = self.pt.entry(va).ok_or(Fault::NoMemory)?;
         if pte::present(*e) && pte::writable(*e) {
@@ -302,7 +304,7 @@ impl Inner {
             }
             return Ok(());
         };
-        let inode = back.dentry.inode.clone();
+        let inode = back.spot.inode.clone();
         let idx = area.page_index(start, va);
         let page = self.page_of(&inode, idx, false)?;
         if write && !shared {
@@ -462,7 +464,7 @@ impl Space {
             if a.prot == prot {
                 return Ok(());
             }
-            if a.shared && prot & W != 0 && a.back.as_ref().is_some_and(|b| b.dentry.read_only()) {
+            if a.shared && prot & W != 0 && a.back.as_ref().is_some_and(|b| b.ro) {
                 return Err(EACCES);
             }
             a.prot = prot;
@@ -722,7 +724,7 @@ pub fn let_go(inode: &dyn crate::fs::Inode, pages: &[(u64, usize)]) {
         let i = &mut *i;
         let mut gone: Vec<Frame> = Vec::new();
         let (mut lo, mut hi) = (usize::MAX, 0);
-        for (start, a) in i.areas.iter().filter(|(_, a)| a.back.as_ref().is_some_and(|b| core::ptr::addr_eq(Arc::as_ptr(&b.dentry.inode), inode))) {
+        for (start, a) in i.areas.iter().filter(|(_, a)| a.back.as_ref().is_some_and(|b| core::ptr::addr_eq(Arc::as_ptr(&b.spot.inode), inode))) {
             let first = a.page_index(*start, *start);
             for (idx, pa) in pages {
                 let Some(va) = idx.checked_sub(first).map(|n| *start + n as usize * PAGE).filter(|va| *va < a.end) else { continue };
@@ -749,7 +751,7 @@ pub fn file_cut(dentry_inode: &Arc<dyn crate::fs::Inode>, first_gone: u64) {
         let hits: Vec<(usize, usize)> = i
             .areas
             .iter()
-            .filter(|(_, a)| a.back.as_ref().is_some_and(|b| crate::fs::same_inode(&b.dentry.inode, dentry_inode)))
+            .filter(|(_, a)| a.back.as_ref().is_some_and(|b| crate::fs::same_inode(&b.spot.inode, dentry_inode)))
             .filter_map(|(s, a)| {
                 let first = a.page_index(*s, *s);
                 let from = s + first_gone.saturating_sub(first) as usize * PAGE;

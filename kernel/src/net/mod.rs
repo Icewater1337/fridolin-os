@@ -131,7 +131,7 @@ impl fs::Inode for SockInode {
     fn stat(&self) -> fs::Stat {
         fs::Stat { dev: 8, ino: self.ino, mode: fs::S_IFSOCK | 0o777, nlink: 1, ..Default::default() }
     }
-    fn open(&self, _: &Arc<fs::Dentry>, _: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, _: u32) -> Res<Option<Arc<dyn Ops>>> {
         Err(ENXIO)
     }
 }

@@ -90,6 +90,16 @@ def privacy():
     no(lambda: os.kill(user.pid, 0)); no(lambda: os.setpriority(os.PRIO_PROCESS, user.pid, 19)); no(lambda: os.sched_setaffinity(user.pid, {0})); no(lambda: resource.prlimit(user.pid, resource.RLIMIT_NOFILE, (5, 5)))
 def own():
     become(1000); assert b"TOKEN=1" in open(f"/proc/{user.pid}/environ", "rb").read(); os.readlink(f"/proc/{user.pid}/cwd"); os.kill(user.pid, 0)
+def only_to_read():
+    "a file others may read stays as it is, however one tries"
+    p = D + "/public"; open(p, "w").write("public"); os.chmod(p, 0o644); os.utime(p, (5, 5)); become(1000)
+    C.mmap.restype = ctypes.c_void_p; C.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]; C.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    fd = os.open(p, os.O_RDONLY); assert C.mmap(None, 4096, 3, 1, fd, 0) == 2**64 - 1 and ctypes.get_errno() == 13
+    a = C.mmap(None, 4096, 1, 1, fd, 0); assert C.mprotect(a, 4096, 3) == -1 and ctypes.get_errno() == 13, "a shared page of a file became writable"
+    a = C.mmap(None, 4096, 1, 2, fd, 0); assert C.mprotect(a, 4096, 3) == 0; ctypes.memmove(a, b"mine", 4); assert open(p).read() == "public"
+    no(lambda: os.utime(p, (9, 9))); no(lambda: os.utime(p), 13); no(lambda: os.truncate(p, 0), 13); no(lambda: os.ftruncate(fd, 0), 22); no(lambda: os.chmod(p, 0o666))
+    if hasattr(C, "utime"): assert C.utime(p.encode(), struct.pack("qq", 9, 9)) == -1 and C.utime(p.encode(), None) == -1
+    assert os.stat(p).st_mtime == 5
 def setuid_program():
     "a program that belongs to root and runs as it"
     p = D + "/cat"; subprocess.check_call(["cp", "/bin/cat", p]); os.chown(p, 0, 0); os.chmod(p, 0o4755); os.chown(D + "/secret", 0, 0); become(1000)
@@ -97,5 +107,5 @@ def setuid_program():
     prctl(38, 1); assert subprocess.run([p, D + "/secret"], stderr=subprocess.DEVNULL).returncode == 1
 user = subprocess.Popen(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "sleep", "100"], env={"TOKEN": "1", "PATH": os.environ["PATH"]}, cwd="/tmp")
 while open(f"/proc/{user.pid}/comm").read() != "sleep\n": time.sleep(.01)
-for f in (user_has_none, root_without_rights, one_right, kept, back_and_forth, bounding, nothing_new, special_root_ended, privacy, own, setuid_program): apart(f); print("ok", f.__name__, flush=True)
+for f in (user_has_none, root_without_rights, one_right, kept, back_and_forth, bounding, nothing_new, special_root_ended, privacy, own, only_to_read, setuid_program): apart(f); print("ok", f.__name__, flush=True)
 user.send_signal(signal.SIGKILL); user.wait(); print("RIGHTS PASS")

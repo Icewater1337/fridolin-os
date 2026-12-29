@@ -173,7 +173,7 @@ impl Inode for PipeInode {
         let t = self.0.time;
         Stat { dev: 13, ino: self.0.ino, mode: S_IFIFO | 0o600, nlink: 1, atime: t, mtime: t, ctime: t, ..Default::default() }
     }
-    fn open(&self, _d: &Arc<Dentry>, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         let m = flags & O_ACCMODE;
         Ok(Some(self.0.end(m != O_WRONLY, m != 0)))
     }

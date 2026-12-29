@@ -154,8 +154,8 @@ impl Volume {
         let m = trees.get(&v.tree, (ino, 0))?.and_then(|b| Meta::read(&b)).ok_or(EIO)?;
         Ok(Ino::new(self, ino, m))
     }
-    pub fn mounted_at(&self, d: &Arc<Dentry>) -> bool {
-        MOUNTS.lock().iter().any(|m| Arc::ptr_eq(m, d))
+    pub fn mounted_at(&self, d: &Spot) -> bool {
+        MOUNTS.lock().iter().any(|m| m.spot() == *d)
     }
     /// Has anybody a file or folder open? `root` is where it is mounted.
     pub fn in_use(&self, root: &Dentry) -> bool {
@@ -687,7 +687,7 @@ impl Store {
     }
 
     // ---- use ----
-    pub fn mount(self: &Arc<Self>, name: &str, at: &Arc<Dentry>) -> Res<()> {
+    pub fn mount(self: &Arc<Self>, name: &str, at: &Spot) -> Res<()> {
         let v = {
             let mut c = self.core.lock();
             let r = c.named(name).ok_or(ENOENT)?;
@@ -729,8 +729,8 @@ impl Store {
             r = self.commit(&[]);
         }
         let mut all = MOUNTS.lock().clone();
-        all.retain(|m| m.inode.stored().is_some_and(|i| Arc::ptr_eq(&i.vol.store, self)));
-        if !drop && all.iter().any(|m| m.inode.stored().is_some_and(|i| i.vol.in_use(m))) {
+        all.retain(|m| m.root.inode.stored().is_some_and(|i| Arc::ptr_eq(&i.vol.store, self)));
+        if !drop && all.iter().any(|m| m.root.inode.stored().is_some_and(|i| i.vol.in_use(&m.root))) {
             return Err(EBUSY);
         }
         for m in all {

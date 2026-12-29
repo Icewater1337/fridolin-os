@@ -212,8 +212,8 @@ pub fn pidfd_process(f: &File) -> Res<Arc<Process>> {
         return Ok(p.0.clone());
     }
     // A process's folder in /proc stands for it too.
-    if f.dentry.inode.stat().dev == super::procfs::DEVICE {
-        if let Some(p) = core::str::from_utf8(&f.dentry.name()).ok().and_then(|n| n.parse().ok()).and_then(crate::proc::process) {
+    if f.spot.inode.stat().dev == super::procfs::DEVICE {
+        if let Some(p) = core::str::from_utf8(&f.spot.name()).ok().and_then(|n| n.parse().ok()).and_then(crate::proc::process) {
             return Ok(p);
         }
     }

@@ -983,7 +983,7 @@ impl Inode for Ino {
         self.touch();
         Ok(())
     }
-    fn open(&self, _d: &Arc<Dentry>, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         let m = *self.meta.lock();
         match m.mode & S_IFMT {
             S_IFCHR | S_IFBLK => crate::dev::open(m.rdev, flags).map(Some),

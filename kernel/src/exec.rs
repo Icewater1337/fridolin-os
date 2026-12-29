@@ -2,7 +2,7 @@
 use crate::arch::{self, TrapFrame};
 use crate::errno::*;
 
-use crate::fs::{self, Dentry, File, Inode};
+use crate::fs::{self, File, Inode, Spot};
 use crate::mm::space::{Back, MapRequest, Space, Tag, R, W, X};
 use crate::mm::user::{self, Buf};
 use crate::mm::{page_down, page_up, PAGE};
@@ -96,7 +96,7 @@ fn prot(f: u32) -> u8 {
 }
 /// Maps the segments. Returns the offset added to all addresses, and the
 /// ranges behind file contents that must be cleared.
-fn load(s: &Space, d: &Arc<Dentry>, e: &Elf, base: usize, clear: &mut Vec<(usize, usize)>) -> Res<usize> {
+fn load(s: &Space, d: &Spot, e: &Elf, base: usize, clear: &mut Vec<(usize, usize)>) -> Res<usize> {
     let lo = page_down(e.segs[0].va);
     let last = e.segs.last().unwrap();
     let span = page_up(last.va + last.mem) - lo;
@@ -116,7 +116,7 @@ fn load(s: &Space, d: &Arc<Dentry>, e: &Elf, base: usize, clear: &mut Vec<(usize
         let p = prot(g.flags);
         let fixed = |addr, len, back| MapRequest { addr, len, prot: p, shared: false, fixed: true, no_replace: false, low: false, back, tag: Tag::None };
         if g.file > 0 {
-            s.map(fixed(start, page_up(file_end) - start, Some(Back { dentry: d.clone(), off: g.off - (va - start) as u64 })))?;
+            s.map(fixed(start, page_up(file_end) - start, Some(Back { spot: d.clone(), off: g.off - (va - start) as u64, ro: true })))?;
             if g.mem > g.file && file_end % PAGE != 0 && p & W != 0 {
                 clear.push((file_end, page_up(file_end) - file_end));
             }
@@ -130,7 +130,7 @@ fn load(s: &Space, d: &Arc<Dentry>, e: &Elf, base: usize, clear: &mut Vec<(usize
 }
 
 /// Replaces the running program. On success the frame leads into the new one.
-pub fn exec(f: &mut TrapFrame, mut d: Arc<Dentry>, name: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Res {
+pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Res {
     let t = sched::current();
     let place = t.place();
     let cred = proc::cred();

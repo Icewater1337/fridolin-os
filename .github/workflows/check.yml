@@ -3,7 +3,7 @@
 name: check
 on:
   push:
-    branches: [main, m1]
+    branches: [main, m2]
     paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
     inputs:

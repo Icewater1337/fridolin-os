@@ -21,7 +21,7 @@ static LOCKS: Mutex<BTreeMap<usize, Held>> = Mutex::new(BTreeMap::new());
 static CHANGED: WaitQueue = WaitQueue::new();
 
 fn key(f: &File) -> usize {
-    Arc::as_ptr(&f.dentry.inode) as *const u8 as usize
+    Arc::as_ptr(&f.spot.inode) as *const u8 as usize
 }
 fn hits(a: &Lock, b: &Lock) -> bool {
     let kind = matches!(a.owner, Owner::Flock(_)) == matches!(b.owner, Owner::Flock(_));
@@ -67,7 +67,7 @@ pub fn lock(f: &File, l: Lock, block: bool) -> Res {
             return None;
         }
         let mut all = LOCKS.lock();
-        let h = all.entry(key(f)).or_insert_with(|| (f.dentry.inode.clone(), Vec::new()));
+        let h = all.entry(key(f)).or_insert_with(|| (f.spot.inode.clone(), Vec::new()));
         clear(&mut h.1, l.owner, l.start, l.end);
         h.1.push(l.clone());
         Some(())

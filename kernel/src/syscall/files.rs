@@ -2,7 +2,7 @@
 use super::*;
 use crate::arch::{O_DIRECTORY, O_NOFOLLOW};
 use crate::fs::locks::{self, Lock, Owner};
-use crate::fs::{self, notify, pipe as pipes, ram::Ram, Attr, Dentry, Found, New, Rename, Stat, S_IFDIR, S_IFMT, S_IFREG};
+use crate::fs::{self, notify, pipe as pipes, ram::Ram, Attr, Found, New, Rename, Spot, Stat, S_IFDIR, S_IFMT, S_IFREG};
 use crate::mm::{space, PAGE};
 use crate::proc;
 use alloc::vec::Vec;
@@ -11,26 +11,29 @@ const AT_NOFOLLOW: u32 = 0x100;
 const AT_FOLLOW: u32 = 0x400;
 const AT_EMPTY: u32 = 0x1000;
 
-fn start(dir: i32, path: &[u8]) -> Res<(fs::Place, Arc<Dentry>)> {
+fn start(dir: i32, path: &[u8]) -> Res<(fs::Place, Spot)> {
     let p = sched::current().place();
-    let s = if dir == AT_FDCWD || path.first() == Some(&b'/') { p.cwd.clone() } else { file(dir as usize)?.dentry.clone() };
+    let s = if dir == AT_FDCWD || path.first() == Some(&b'/') { p.cwd.clone() } else { file(dir as usize)?.spot.clone() };
+    if !path.is_empty() && s.is_foreign() {
+        return Err(EACCES);
+    }
     Ok((p, s))
 }
 fn find(dir: i32, path: &[u8], follow: bool) -> Res<Found> {
     let (p, s) = start(dir, path)?;
     fs::follow(&p, s, path, follow)
 }
-fn get(dir: i32, addr: usize, flags: u32) -> Res<Arc<Dentry>> {
+fn get(dir: i32, addr: usize, flags: u32) -> Res<Spot> {
     let path = if addr == 0 && flags & AT_EMPTY != 0 { Vec::new() } else { user::path(addr)? };
     if path.is_empty() && flags & AT_EMPTY != 0 {
         return Ok(start(dir, b"")?.1);
     }
     find(dir, &path, flags & AT_NOFOLLOW == 0)?.get()
 }
-pub fn path_only(addr: usize) -> Res<Arc<Dentry>> {
+pub fn path_only(addr: usize) -> Res<Spot> {
     get(AT_FDCWD, addr, 0)
 }
-fn cut(d: &Arc<Dentry>, len: u64) -> Res<()> {
+fn cut(d: &Spot, len: u64) -> Res<()> {
     let old = d.inode.stat().size;
     d.inode.truncate(len)?;
     if len < old {
@@ -48,13 +51,14 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
         if !d.is_dir() {
             return Err(ENOTDIR);
         }
+        d.writable()?;
         let i = d.inode.nameless(mode & 0o7777 & !place.umask, cred.fsuid, cred.fsgid)?;
         let l = fs::label(i, format!("/tmp/#{} (deleted)", fs::new_ino()));
         return new_fd(File::open(&l, flags & !(O_TMPFILE | O_DIRECTORY))?, flags);
     }
     let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let f = find(dir, &path, flags & O_NOFOLLOW == 0 && !excl)?;
-    let (d, made) = match &f.dentry {
+    let (d, made) = match &f.spot {
         Some(d) => {
             if excl {
                 return Err(EEXIST);
@@ -93,6 +97,9 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
     }
     if !made {
         cred.check(&st, if acc == O_WRONLY { 2 } else if acc == O_RDWR { 6 } else { 4 })?;
+    }
+    if kind == S_IFREG && !made && (acc != 0 || flags & O_TRUNC != 0) {
+        d.writable()?;
     }
     if flags & O_TRUNC != 0 && kind == S_IFREG && !made {
         cut(&d, 0)?;
@@ -142,7 +149,7 @@ pub fn lseek(f: &File, off: i64, whence: u32) -> Res {
     if !f.ops.seekable() {
         return Err(ESPIPE);
     }
-    let size = f.ops.size().unwrap_or_else(|| f.dentry.inode.stat().size) as i64;
+    let size = f.ops.size().unwrap_or_else(|| f.spot.inode.stat().size) as i64;
     let base = match whence {
         0 => 0,
         1 => f.pos.get() as i64,
@@ -231,7 +238,7 @@ fn range_lock(f: &Arc<File>, cmd: i32, arg: usize) -> Res {
     let base = match head[1] {
         0 => 0,
         1 => f.pos.get() as i64,
-        2 => f.dentry.inode.stat().size as i64,
+        2 => f.spot.inode.stat().size as i64,
         _ => return Err(EINVAL),
     };
     let at = base as i128 + start as i128;
@@ -319,7 +326,7 @@ pub fn stat(dir: i32, path: usize, out: usize, flags: u32) -> Res {
     Ok(0)
 }
 pub fn fstat(fd: usize, out: usize) -> Res {
-    let s = file(fd)?.dentry.inode.stat();
+    let s = file(fd)?.spot.inode.stat();
     user::put(out, arch::stat_bytes(&s))?;
     Ok(0)
 }
@@ -352,7 +359,7 @@ pub fn statx(dir: i32, path: usize, flags: u32, _mask: u32, out: usize) -> Res {
 pub fn statfs(path: Option<usize>, fd: usize, out: usize) -> Res {
     let d = match path {
         Some(p) => path_only(p)?,
-        None => file(fd)?.dentry.clone(),
+        None => file(fd)?.spot.clone(),
     };
     let (total, free) = d.inode.blocks().unwrap_or((crate::mm::frame::total_pages() as u64, crate::mm::frame::free_pages() as u64));
     let v: [u64; 15] = [d.inode.fs_type() as u64, 4096, total, free, free, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
@@ -370,13 +377,17 @@ pub fn access(dir: i32, path: usize, mode: u32, flags: u32) -> Res {
         (c.fsuid, c.fsgid) = (c.uid, c.gid);
     }
     if mode != 0 {
-        c.check(&d.inode.stat(), mode)?;
+        let s = d.inode.stat();
+        c.check(&s, mode)?;
+        if mode & 2 != 0 && matches!(s.mode & S_IFMT, S_IFREG | S_IFDIR | fs::S_IFLNK) {
+            d.writable()?;
+        }
     }
     Ok(0)
 }
 pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
     let f = file(fd)?;
-    if !f.dentry.is_dir() {
+    if !f.spot.is_dir() {
         return Err(ENOTDIR);
     }
     let _turn = f.turn.take();
@@ -384,13 +395,13 @@ pub fn getdents(fd: usize, out: usize, size: usize, new: bool) -> Res {
     let list = if let Some(l) = known {
         l
     } else {
-        let me = f.dentry.inode.stat().ino;
-        let up = f.dentry.up().inode.stat().ino;
+        let me = f.spot.inode.stat().ino;
+        let up = f.spot.up().unwrap_or(f.spot.clone()).inode.stat().ino;
         let mut v = vec![
             fs::Entry { name: b".".to_vec(), ino: me, mode: S_IFDIR },
             fs::Entry { name: b"..".to_vec(), ino: up, mode: S_IFDIR },
         ];
-        v.extend(f.dentry.inode.list()?);
+        v.extend(f.spot.inode.list()?);
         v
     };
     let mut b: Vec<u8> = Vec::new();
@@ -438,9 +449,12 @@ pub fn getcwd(out: usize, size: usize) -> Res {
     user::write(out, &s)?;
     Ok(s.len())
 }
-fn enter(d: Arc<Dentry>) -> Res {
+fn enter(d: Spot) -> Res {
     if !d.is_dir() {
         return Err(ENOTDIR);
+    }
+    if d.is_foreign() {
+        return Err(EACCES);
     }
     proc::cred().check(&d.inode.stat(), 1)?;
     let p = sched::current().place.lock().clone();
@@ -452,7 +466,7 @@ pub fn chdir(path: usize) -> Res {
     enter(path_only(path)?)
 }
 pub fn fchdir(fd: usize) -> Res {
-    enter(file(fd)?.dentry.clone())
+    enter(file(fd)?.spot.clone())
 }
 pub fn chroot(path: usize) -> Res {
     proc::right(cap::SYS_CHROOT)?;
@@ -508,7 +522,7 @@ pub fn rename(d1: i32, p1: usize, d2: i32, p2: usize, flags: u32) -> Res {
 }
 pub fn link(d1: i32, p1: usize, d2: i32, p2: usize, flags: u32) -> Res {
     let path = user::path(p1)?;
-    let old = if path.is_empty() && flags & AT_EMPTY != 0 { file(d1 as usize)?.dentry.clone() } else { find(d1, &path, flags & AT_FOLLOW != 0)?.get()? };
+    let old = if path.is_empty() && flags & AT_EMPTY != 0 { file(d1 as usize)?.spot.clone() } else { find(d1, &path, flags & AT_FOLLOW != 0)?.get()? };
     let new = find(d2, &user::path(p2)?, false)?;
     fs::link(&old, &new)?;
     Ok(0)
@@ -532,12 +546,13 @@ pub fn readlink(dir: i32, path: usize, out: usize, size: usize) -> Res {
     user::write(out, &t[..n])?;
     Ok(n)
 }
-fn set_attr(d: &Arc<Dentry>, a: Attr) -> Res {
+fn set_attr(d: &Spot, a: Attr) -> Res {
+    d.writable()?;
     d.inode.set_attr(a)?;
     notify::dentry_event(d, notify::ATTRIB);
     Ok(0)
 }
-fn set_mode(d: &Arc<Dentry>, mode: u32) -> Res {
+fn set_mode(d: &Spot, mode: u32) -> Res {
     let (c, s) = (proc::cred(), d.inode.stat());
     c.owns(&s)?;
     // Nobody makes programs that run as a group they are not in.
@@ -549,9 +564,9 @@ pub fn chmod(dir: i32, path: usize, mode: u32, flags: u32) -> Res {
     set_mode(&get(dir, path, flags)?, mode)
 }
 pub fn fchmod(fd: usize, mode: u32) -> Res {
-    set_mode(&file(fd)?.dentry, mode)
+    set_mode(&file(fd)?.spot, mode)
 }
-fn set_owner(d: &Arc<Dentry>, uid: u32, gid: u32) -> Res {
+fn set_owner(d: &Spot, uid: u32, gid: u32) -> Res {
     let c = proc::cred();
     let s = d.inode.stat();
     if !c.has(cap::CHOWN) && (uid != u32::MAX && uid != s.uid || c.fsuid != s.uid || gid != u32::MAX && gid != c.fsgid && !c.groups.contains(&gid)) {
@@ -565,11 +580,11 @@ pub fn chown(dir: i32, path: usize, uid: u32, gid: u32, flags: u32) -> Res {
     set_owner(&get(dir, path, flags)?, uid, gid)
 }
 pub fn fchown(fd: usize, uid: u32, gid: u32) -> Res {
-    set_owner(&file(fd)?.dentry, uid, gid)
+    set_owner(&file(fd)?.spot, uid, gid)
 }
 /// `scale`: 1 for nanoseconds, 1000 for microseconds.
 pub fn utimens(dir: i32, path: usize, times: usize, flags: u32, scale: i64) -> Res {
-    let d = if path == 0 { file(dir as usize)?.dentry.clone() } else { get(dir, path, flags)? };
+    let d = if path == 0 { file(dir as usize)?.spot.clone() } else { get(dir, path, flags)? };
     let now = time::real();
     let (mut at, mut mt) = (Some(now), Some(now));
     if times != 0 {
@@ -583,20 +598,26 @@ pub fn utimens(dir: i32, path: usize, times: usize, flags: u32, scale: i64) -> R
         at = one(t[0], t[1])?;
         mt = one(t[2], t[3])?;
     }
-    let s = d.inode.stat();
-    if proc::cred().owns(&s).is_err() {
-        if times != 0 {
-            return Err(EPERM);
-        }
-        proc::cred().check(&s, 2)?;
-    }
+    may_date(&d, times != 0)?;
     set_attr(&d, Attr { atime: at, mtime: mt, ..Default::default() })
 }
 pub fn utime(path: usize, times: usize) -> Res {
     let d = path_only(path)?;
     let now = time::real();
     let [a, m] = if times != 0 { user::get::<[i64; 2]>(times)?.map(|s| s.saturating_mul(1_000_000_000)) } else { [now; 2] };
+    may_date(&d, times != 0)?;
     set_attr(&d, Attr { atime: Some(a), mtime: Some(m), ..Default::default() })
+}
+/// May the caller set the times of a file: to any it likes, or just to now?
+fn may_date(d: &Spot, any: bool) -> Res<()> {
+    let s = d.inode.stat();
+    if proc::cred().owns(&s).is_ok() {
+        Ok(())
+    } else if any {
+        Err(EPERM)
+    } else {
+        proc::cred().check(&s, 2)
+    }
 }
 pub fn truncate(path: usize, len: i64) -> Res {
     let d = path_only(path)?;
@@ -607,6 +628,7 @@ pub fn truncate(path: usize, len: i64) -> Res {
         return Err(EISDIR);
     }
     proc::cred().check(&d.inode.stat(), 2)?;
+    d.writable()?;
     cut(&d, len as u64)?;
     Ok(0)
 }
@@ -615,7 +637,7 @@ pub fn ftruncate(fd: usize, len: i64) -> Res {
     if len < 0 || f.can_write().is_err() || !f.ops.seekable() {
         return Err(EINVAL);
     }
-    cut(&f.dentry, len as u64)?;
+    cut(&f.spot, len as u64)?;
     Ok(0)
 }
 pub fn fallocate(fd: usize, mode: u32, off: i64, len: i64) -> Res {
@@ -630,14 +652,14 @@ pub fn fallocate(fd: usize, mode: u32, off: i64, len: i64) -> Res {
     }
     match mode {
         0 | 1 => {
-            if mode == 0 && f.dentry.inode.stat().size < end {
-                f.dentry.inode.truncate(end)?;
+            if mode == 0 && f.spot.inode.stat().size < end {
+                f.spot.inode.truncate(end)?;
             }
         }
         3 | 16 | 17 => {
-            f.dentry.inode.punch(off as u64, len as u64)?;
-            if mode == 16 && f.dentry.inode.stat().size < end {
-                f.dentry.inode.truncate(end)?;
+            f.spot.inode.punch(off as u64, len as u64)?;
+            if mode == 16 && f.spot.inode.stat().size < end {
+                f.spot.inode.truncate(end)?;
             }
         }
         _ => return Err(EOPNOTSUPP),

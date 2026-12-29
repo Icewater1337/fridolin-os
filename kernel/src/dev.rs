@@ -6,7 +6,7 @@ pub mod virtio;
 
 use crate::errno::*;
 use crate::fs::file::*;
-use crate::fs::{self, Dentry, New};
+use crate::fs::{self, Dentry, New, Spot};
 use crate::mm::user::Buf;
 use crate::random;
 use crate::tty;
@@ -99,7 +99,7 @@ impl Ops for Mem {
     fn seekable(&self) -> bool {
         self.0 != 11
     }
-    fn map(&self, _: &File) -> Res<Option<Arc<Dentry>>> {
+    fn map(&self, _: &File) -> Res<Option<Spot>> {
         if self.0 == 5 {
             Ok(None)
         } else {

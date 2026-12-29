@@ -30,7 +30,7 @@ fn key(addr: usize, private: bool) -> Res<Key> {
         let (start, a) = i.area_at(addr).ok_or(EFAULT)?;
         if a.shared {
             if let Some(b) = &a.back {
-                let ino = Arc::as_ptr(&b.dentry.inode) as *const u8 as u64;
+                let ino = Arc::as_ptr(&b.spot.inode) as *const u8 as u64;
                 return Ok((ino, b.off + (addr - start) as u64));
             }
         }

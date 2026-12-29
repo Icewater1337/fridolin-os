@@ -7,6 +7,7 @@ extern crate alloc;
 #[macro_use]
 mod print;
 mod arch;
+mod cell;
 mod dev;
 mod errno;
 mod exec;

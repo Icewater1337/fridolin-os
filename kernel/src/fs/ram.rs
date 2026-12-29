@@ -404,7 +404,7 @@ impl Inode for Ram {
         m.ctime = time::real();
         Ok(())
     }
-    fn open(&self, _d: &Arc<Dentry>, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         let Kind::Node(rdev, fifo) = &self.kind else { return Ok(None) };
         let mode = self.meta.lock().mode & S_IFMT;
         match mode {

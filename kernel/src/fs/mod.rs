@@ -1,12 +1,14 @@
 //! Files: names, folders, mounts, open files.
 //!
 //! `Inode` is what a file system provides, `Dentry` a name in the tree,
-//! `File` one open file, `Ops` how an open file behaves.
+//! `Spot` that name as seen through a mount, `File` one open file, `Ops` how an
+//! open file behaves.
 pub mod epoll;
 pub mod events;
 pub mod file;
 pub mod image;
 pub mod locks;
+mod mount;
 pub mod notify;
 pub mod pipe;
 pub mod procfs;
@@ -22,6 +24,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use file::{FdTable, File, Ops};
+pub use mount::{label, mount, unmount, Mount, Spot, ANYWHERE, MOUNTS};
 
 pub type Name = Vec<u8>;
 
@@ -102,7 +105,7 @@ pub trait Inode: Send + Sync {
         Err(EINVAL)
     }
     /// Links that lead straight to a file, like /proc/self/fd/3.
-    fn jump(&self) -> Option<Res<Arc<Dentry>>> {
+    fn jump(&self) -> Option<Res<Spot>> {
         None
     }
     fn read_at(&self, _off: u64, _buf: &mut Buf) -> Res {
@@ -153,7 +156,7 @@ pub trait Inode: Send + Sync {
         Err(EPERM)
     }
     /// Devices, pipes and generated files bring their own behaviour.
-    fn open(&self, _dentry: &Arc<Dentry>, _flags: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, _flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         Ok(None)
     }
     /// Names below change by themselves and must not be remembered.
@@ -181,10 +184,7 @@ pub struct Dentry {
     pub inode: Arc<dyn Inode>,
     place: Mutex<(Option<Arc<Dentry>>, Name)>,
     children: Mutex<BTreeMap<Name, Arc<Dentry>>>,
-    mounted: Mutex<Option<Arc<Dentry>>>,
-    covers: Mutex<Option<Arc<Dentry>>>,
     gone: Var<bool>,
-    ro: Var<bool>,
     recent: Var<bool>,
 }
 /// Held while names change or are fetched from a disk, so that the names in
@@ -196,15 +196,9 @@ impl Dentry {
             inode,
             place: Mutex::new((parent, name)),
             children: Mutex::new(BTreeMap::new()),
-            mounted: Mutex::new(None),
-            covers: Mutex::new(None),
             gone: Var::new(false),
-            ro: Var::new(false),
             recent: Var::new(true),
         })
-    }
-    pub fn read_only(&self) -> bool {
-        self.ro.get()
     }
     pub fn is_dir(&self) -> bool {
         is_dir(&self.inode)
@@ -244,79 +238,6 @@ impl Dentry {
         }
         Ok(d)
     }
-    fn into_mount(self: Arc<Self>) -> Arc<Dentry> {
-        let mut d = self;
-        loop {
-            let m = d.mounted.lock().clone();
-            match m {
-                Some(m) => d = m,
-                None => return d,
-            }
-        }
-    }
-    /// The folder above, across the border of a mount.
-    pub fn up(self: &Arc<Self>) -> Arc<Dentry> {
-        let mut d = self.clone();
-        loop {
-            let c = d.covers.lock().clone();
-            match c {
-                Some(c) => d = c,
-                None => break,
-            }
-        }
-        let p = d.place.lock().0.clone();
-        match p {
-            Some(p) => p.into_mount(),
-            None => d.into_mount(),
-        }
-    }
-    /// The full name, as seen from `root`.
-    pub fn path(self: &Arc<Self>, root: &Arc<Dentry>) -> Vec<u8> {
-        let mut parts: Vec<Name> = Vec::new();
-        let mut d = self.clone();
-        loop {
-            if Arc::ptr_eq(&d, root) {
-                break;
-            }
-            let c = d.covers.lock().clone();
-            if let Some(c) = c {
-                d = c;
-                continue;
-            }
-            let (p, n) = {
-                let g = d.place.lock();
-                (g.0.clone(), g.1.clone())
-            };
-            let Some(p) = p else {
-                if !n.is_empty() {
-                    parts.push(n); // pipes, sockets and the like: just their label
-                    let mut out = Vec::new();
-                    for x in parts.iter().rev() {
-                        out.extend_from_slice(x);
-                    }
-                    return out;
-                }
-                break;
-            };
-            parts.push(n);
-            d = p.into_mount_below(&d);
-        }
-        let mut out = Vec::new();
-        for p in parts.iter().rev() {
-            out.push(b'/');
-            out.extend_from_slice(p);
-        }
-        if out.is_empty() {
-            out.push(b'/');
-        }
-        if self.gone.get() {
-            out.extend_from_slice(b" (deleted)");
-        }
-        out
-    }
-    fn into_mount_below(self: Arc<Self>, _child: &Arc<Dentry>) -> Arc<Dentry> {
-        self
-    }
     fn forget(&self, name: &[u8]) {
         let d = self.children.lock().remove(name);
         if let Some(d) = d {
@@ -330,7 +251,7 @@ impl Dentry {
         let mut n = 0;
         for d in all {
             n += d.prune();
-            let used = d.recent.replace(false) || Arc::strong_count(&d) > 2 || d.mounted.lock().is_some() || !d.children.lock().is_empty();
+            let used = d.recent.replace(false) || Arc::strong_count(&d) > 2 || !d.children.lock().is_empty();
             if !used {
                 let name = d.name();
                 let old = self.children.lock().remove(&name);
@@ -352,13 +273,9 @@ pub fn make_room() -> bool {
 /// Forgets names of files on disks that are not in use.
 pub fn prune() -> usize {
     let all = MOUNTS.lock().clone();
-    all.iter().filter(|m| m.inode.watched()).map(|m| m.prune()).sum()
+    all.iter().filter(|m| m.root.inode.watched()).map(|m| m.root.prune()).sum()
 }
 
-/// A name for something that is not in the tree: a pipe, a socket, an epoll.
-pub fn label(inode: Arc<dyn Inode>, text: alloc::string::String) -> Arc<Dentry> {
-    Dentry::new(inode, None, text.into_bytes())
-}
 /// The inode behind things that only exist as an open file.
 pub struct Anon {
     pub ino: u64,
@@ -384,26 +301,26 @@ pub fn new_ino() -> u64 {
 
 #[derive(Clone)]
 pub struct Place {
-    pub root: Arc<Dentry>,
-    pub cwd: Arc<Dentry>,
+    pub root: Spot,
+    pub cwd: Spot,
     pub umask: u32,
 }
 /// The result of following a path to its last part.
 pub struct Found {
-    pub parent: Arc<Dentry>,
+    pub parent: Spot,
     pub name: Name,
-    pub dentry: Option<Arc<Dentry>>,
+    pub spot: Option<Spot>,
     pub slash: bool,
     pub dots: bool,
 }
 impl Found {
-    pub fn get(self) -> Res<Arc<Dentry>> {
-        self.dentry.ok_or(ENOENT)
+    pub fn get(self) -> Res<Spot> {
+        self.spot.ok_or(ENOENT)
     }
 }
 
 /// Follows `path`. The last part may be missing; everything before must exist.
-pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -> Res<Found> {
+pub fn follow(place: &Place, start: Spot, path: &[u8], last_link: bool) -> Res<Found> {
     if path.is_empty() {
         return Err(ENOENT);
     }
@@ -423,7 +340,7 @@ pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -
         slash = true;
     }
     let mut links = 0;
-    let mut found = Found { parent: cur.clone(), name: b".".to_vec(), dentry: Some(cur.clone()), slash, dots: true };
+    let mut found = Found { parent: cur.clone(), name: b".".to_vec(), spot: Some(cur.clone()), slash, dots: true };
     while let Some(name) = todo.pop() {
         let st = cur.inode.stat();
         if st.mode & S_IFMT != S_IFDIR {
@@ -432,22 +349,21 @@ pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -
         cred.check(&st, 1)?;
         let last = todo.is_empty();
         if name == b"." {
-            found = Found { parent: cur.clone(), name, dentry: Some(cur.clone()), slash: true, dots: true };
+            found = Found { parent: cur.clone(), name, spot: Some(cur.clone()), slash: true, dots: true };
             continue;
         }
         if name == b".." {
-            if !Arc::ptr_eq(&cur, &place.root) {
-                cur = cur.up();
+            if cur != place.root {
+                cur = cur.up().ok_or(ENOENT)?;
             }
-            found = Found { parent: cur.clone(), name, dentry: Some(cur.clone()), slash: true, dots: true };
+            found = Found { parent: cur.clone(), name, spot: Some(cur.clone()), slash: true, dots: true };
             continue;
         }
         let d = match cur.child(&name) {
             Ok(d) => d,
-            Err(ENOENT) if last => return Ok(Found { parent: cur, name, dentry: None, slash, dots: false }),
+            Err(ENOENT) if last => return Ok(Found { parent: cur, name, spot: None, slash, dots: false }),
             Err(e) => return Err(e),
         };
-        let d = d.into_mount();
         if d.inode.stat().mode & S_IFMT == S_IFLNK && (!last || last_link || slash) {
             links += 1;
             if links > 40 {
@@ -455,7 +371,7 @@ pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -
             }
             if let Some(j) = d.inode.jump() {
                 let to = j?;
-                found = Found { parent: cur.clone(), name, dentry: Some(to.clone()), slash, dots: false };
+                found = Found { parent: cur.clone(), name, spot: Some(to.clone()), slash, dots: false };
                 cur = to;
                 continue;
             }
@@ -465,7 +381,7 @@ pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -
             }
             if to[0] == b'/' {
                 cur = place.root.clone();
-                found = Found { parent: cur.clone(), name: b".".to_vec(), dentry: Some(cur.clone()), slash, dots: true };
+                found = Found { parent: cur.clone(), name: b".".to_vec(), spot: Some(cur.clone()), slash, dots: true };
             }
             if last && to.ends_with(b"/") {
                 slash = true;
@@ -476,7 +392,7 @@ pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -
         if last && slash && !d.is_dir() {
             return Err(ENOTDIR);
         }
-        found = Found { parent: cur, name, dentry: Some(d.clone()), slash, dots: false };
+        found = Found { parent: cur, name, spot: Some(d.clone()), slash, dots: false };
         cur = d;
     }
     Ok(found)
@@ -484,14 +400,16 @@ pub fn follow(place: &Place, start: Arc<Dentry>, path: &[u8], last_link: bool) -
 
 // ---- changes to the tree, with everything that hangs on them ----
 
-fn may_change(parent: &Arc<Dentry>) -> Res<()> {
+/// May names in this folder be changed?
+fn may_change(parent: &Spot) -> Res<()> {
+    parent.writable()?;
     if parent.gone.get() {
         return Err(ENOENT);
     }
     crate::proc::cred().check(&parent.inode.stat(), 3)
 }
-pub fn create(f: &Found, what: New, mode: u32) -> Res<Arc<Dentry>> {
-    if f.dentry.is_some() {
+pub fn create(f: &Found, what: New, mode: u32) -> Res<Spot> {
+    if f.spot.is_some() {
         return Err(EEXIST);
     }
     if f.slash && !matches!(what, New::Dir) {
@@ -512,14 +430,14 @@ pub fn create(f: &Found, what: New, mode: u32) -> Res<Arc<Dentry>> {
     notify::event(&f.parent, notify::CREATE, &f.name, dir, 0);
     Ok(d)
 }
-pub fn link(old: &Arc<Dentry>, new: &Found) -> Res<()> {
-    if new.dentry.is_some() {
+pub fn link(old: &Spot, new: &Found) -> Res<()> {
+    if new.spot.is_some() {
         return Err(EEXIST);
     }
     if old.is_dir() {
         return Err(EPERM);
     }
-    if old.inode.stat().dev != new.parent.inode.stat().dev {
+    if !Arc::ptr_eq(&old.mnt, &new.parent.mnt) && old.mnt.cell != ANYWHERE || old.inode.stat().dev != new.parent.inode.stat().dev {
         return Err(EXDEV);
     }
     let _names = NAMES.take();
@@ -532,12 +450,12 @@ pub fn unlink(f: &Found, dir: bool) -> Res<()> {
     if f.dots {
         return Err(if !dir { EISDIR } else if f.name == b"." { EINVAL } else { ENOTEMPTY });
     }
-    if f.dentry.is_none() {
+    if f.spot.is_none() {
         return Err(ENOENT);
     }
     let _names = NAMES.take();
-    let d = &f.parent.child_now(&f.name)?.into_mount(); // it may be another by now
-    if d.covers.lock().is_some() {
+    let d = &f.parent.child_now(&f.name)?; // it may be another by now
+    if f.parent.is_covered(&f.name) {
         return Err(EBUSY);
     }
     if dir && !d.is_dir() {
@@ -559,20 +477,20 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     if old.dots || new.dots {
         return Err(EBUSY);
     }
-    if old.dentry.is_none() {
+    if old.spot.is_none() {
         return Err(ENOENT);
     }
     let _names = NAMES.take();
-    let od = old.parent.child_now(&old.name)?.into_mount();
+    let od = old.parent.child_now(&old.name)?;
     let nd = match new.parent.child_now(&new.name) {
-        Ok(d) => Some(d.into_mount()),
+        Ok(d) => Some(d),
         Err(ENOENT) => None,
         Err(e) => return Err(e),
     };
-    if od.covers.lock().is_some() || nd.as_ref().is_some_and(|d| d.covers.lock().is_some()) {
+    if old.parent.is_covered(&old.name) || new.parent.is_covered(&new.name) {
         return Err(EBUSY);
     }
-    if old.parent.inode.stat().dev != new.parent.inode.stat().dev {
+    if !Arc::ptr_eq(&old.parent.mnt, &new.parent.mnt) || old.parent.inode.stat().dev != new.parent.inode.stat().dev {
         return Err(EXDEV);
     }
     if new.slash && !od.is_dir() {
@@ -599,16 +517,12 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     }
     if od.is_dir() {
         // A folder must not move into itself.
-        let mut p = new.parent.clone();
-        loop {
-            if Arc::ptr_eq(&p, &od) {
+        let mut p = Some(new.parent.d.clone());
+        while let Some(d) = p {
+            if Arc::ptr_eq(&d, &od.d) {
                 return Err(EINVAL);
             }
-            let up = p.up();
-            if Arc::ptr_eq(&up, &p) {
-                break;
-            }
-            p = up;
+            p = d.place.lock().0.clone();
         }
     }
     let dir = od.is_dir();
@@ -616,12 +530,12 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     let a = old.parent.children.lock().remove(&old.name);
     let b = new.parent.children.lock().remove(&new.name);
     if let Some(a) = a {
-        *a.place.lock() = (Some(new.parent.clone()), new.name.clone());
+        *a.place.lock() = (Some(new.parent.d.clone()), new.name.clone());
         new.parent.children.lock().insert(new.name.clone(), a);
     }
     if let Some(b) = b {
         if how == Rename::Exchange {
-            *b.place.lock() = (Some(old.parent.clone()), old.name.clone());
+            *b.place.lock() = (Some(old.parent.d.clone()), old.name.clone());
             old.parent.children.lock().insert(old.name.clone(), b);
         } else {
             b.gone.set(true);
@@ -634,41 +548,21 @@ pub fn rename(old: &Found, new: &Found, how: Rename) -> Res<()> {
     notify::inode_event(&od.inode, notify::MOVE_SELF);
     Ok(())
 }
-pub fn mount(at: &Arc<Dentry>, root: Arc<Dentry>) {
-    *root.covers.lock() = Some(at.clone());
-    *at.mounted.lock() = Some(root.clone());
-    MOUNTS.lock().push(root);
-}
-/// Takes away what is mounted at `root`. Files that are open stay usable.
-pub fn unmount(root: &Arc<Dentry>) -> Res<()> {
-    let at = root.covers.lock().take().ok_or(EINVAL)?;
-    *at.mounted.lock() = None;
-    MOUNTS.lock().retain(|m| !Arc::ptr_eq(m, root));
-    // What is remembered below holds what is above it and the other way round,
-    // so it would stay in memory for ever. Files still open keep working.
-    let mut all = Vec::from([root.clone()]);
-    while let Some(d) = all.pop() {
-        let below = core::mem::take(&mut *d.children.lock());
-        all.extend(below.into_values());
-    }
-    Ok(())
-}
-pub static MOUNTS: Mutex<Vec<Arc<Dentry>>> = Mutex::new(Vec::new());
-static ROOT: Global<Option<Arc<Dentry>>> = Global::new(None);
+static ROOT: Global<Option<Spot>> = Global::new(None);
 
 pub fn root_place() -> Place {
     let r = ROOT.get().clone().expect("file system");
     Place { root: r.clone(), cwd: r, umask: 0o022 }
 }
 /// For the kernel's own use during start.
-pub fn at(path: &str) -> Res<Arc<Dentry>> {
+pub fn at(path: &str) -> Res<Spot> {
     let p = root_place();
     follow(&p, p.root.clone(), path.as_bytes(), true)?.get()
 }
-fn folder(path: &str) -> Arc<Dentry> {
+fn folder(path: &str) -> Spot {
     let p = root_place();
     let f = follow(&p, p.root.clone(), path.as_bytes(), true).expect(path);
-    match &f.dentry {
+    match &f.spot {
         Some(d) => d.clone(),
         None => create(&f, New::Dir, 0o755).expect(path),
     }
@@ -680,7 +574,9 @@ pub fn init(image: &'static [u8]) {
     if let Err(e) = image::load(&root, image) {
         println!("program image: {}", e);
     }
-    *ROOT.get() = Some(Dentry::new(root, None, Vec::new()));
+    let root = Mount::new(Dentry::new(root, None, Vec::new()), 0, false, true);
+    *ROOT.get() = Some(root.spot());
+    MOUNTS.lock().push(root);
     for p in ["/proc", "/dev", "/sys", "/tmp", "/run", "/root"] {
         folder(p);
     }
@@ -693,7 +589,7 @@ pub fn init(image: &'static [u8]) {
 pub fn make_node(path: &str, what: New, mode: u32) {
     let p = root_place();
     let f = follow(&p, p.root.clone(), path.as_bytes(), false).expect(path);
-    if f.dentry.is_none() {
+    if f.spot.is_none() {
         create(&f, what, mode).expect(path);
     }
 }

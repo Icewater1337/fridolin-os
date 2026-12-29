@@ -84,7 +84,7 @@ fn send(i: &Arc<dyn Inode>, mask: u32, name: &[u8], cookie: u32) {
     }
 }
 /// Something happened to `name` in a folder.
-pub fn event(dir: &Arc<Dentry>, mask: u32, name: &[u8], is_dir: bool, cookie: u32) {
+pub fn event(dir: &Dentry, mask: u32, name: &[u8], is_dir: bool, cookie: u32) {
     if WATCHES.lock().is_empty() {
         return;
     }
@@ -98,7 +98,7 @@ pub fn inode_event(i: &Arc<dyn Inode>, mask: u32) {
     send(i, mask, b"", 0);
 }
 /// For the file itself and, by name, for its folder.
-pub fn dentry_event(d: &Arc<Dentry>, mask: u32) {
+pub fn dentry_event(d: &Dentry, mask: u32) {
     if WATCHES.lock().is_empty() {
         return;
     }
@@ -116,7 +116,7 @@ pub fn file_event(f: &File, mask: u32) {
     if WATCHES.lock().is_empty() {
         return;
     }
-    dentry_event(&f.dentry, mask);
+    dentry_event(&f.spot, mask);
 }
 
 pub fn create(flags: u32) -> Arc<File> {
@@ -126,7 +126,7 @@ pub fn create(flags: u32) -> Arc<File> {
 fn get(f: &File) -> Res<&Arc<Inotify>> {
     f.ops.any().downcast_ref::<Front>().map(|f| &f.0).ok_or(EINVAL)
 }
-pub fn add(f: &File, d: &Arc<Dentry>, mask: u32) -> Res {
+pub fn add(f: &File, d: &Dentry, mask: u32) -> Res {
     let n = get(f)?;
     if mask & ALL == 0 {
         return Err(EINVAL);

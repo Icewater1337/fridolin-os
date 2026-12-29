@@ -3,7 +3,7 @@
 use crate::errno::*;
 use crate::fs::file::*;
 use crate::fs::pipe::Ring;
-use crate::fs::{self, Dentry, Entry, Inode, Stat};
+use crate::fs::{self, Entry, Inode, Stat};
 use crate::mm::user::{self, Buf};
 use crate::proc;
 use crate::sched;
@@ -843,7 +843,7 @@ impl Inode for PtsNode {
         m.gid = a.gid.unwrap_or(m.gid);
         Ok(())
     }
-    fn open(&self, _d: &Arc<Dentry>, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         slave(self.0.clone(), flags).map(Some)
     }
     fn fs_type(&self) -> u32 {

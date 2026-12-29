@@ -11,7 +11,7 @@ use alloc::sync::Weak;
 use core::fmt::Write;
 
 type Text = fn(&Arc<Process>, &Arc<Thread>) -> Res<Vec<u8>>;
-type Target = fn(&Arc<Process>) -> Res<Arc<Dentry>>;
+type Target = fn(&Arc<Process>) -> Res<Spot>;
 enum Node {
     Root,
     Folder(&'static [(&'static str, Fixed)]),
@@ -257,8 +257,8 @@ fn maps(p: &Arc<Process>, detail: bool) -> Vec<u8> {
         let f = |b: u8, c: char| if a.prot & b != 0 { c } else { '-' };
         let (off, dev, ino, name) = match &a.back {
             Some(b) => {
-                let s = b.dentry.inode.stat();
-                (b.off, s.dev, s.ino, b.dentry.path(&root))
+                let s = b.spot.inode.stat();
+                (b.off, s.dev, s.ino, b.spot.path(&root))
             }
             None => (
                 0,
@@ -437,10 +437,11 @@ fn limits(p: &Arc<Process>) -> String {
     s
 }
 fn mounts(info: bool) -> String {
-    let root = root_place().root;
     let mut s = String::new();
-    let all: Vec<Arc<Dentry>> = core::iter::once(root.clone()).chain(MOUNTS.lock().iter().cloned()).collect();
+    let all = crate::cell::mounts();
+    let root = all[0].spot();
     for (i, m) in all.iter().enumerate() {
+        let m = m.spot();
         let kind = match m.inode.fs_type() {
             0x9fa0 if i > 0 && m.path(&root) == b"/sys" => "sysfs",
             0x9fa0 => "proc",
@@ -449,10 +450,12 @@ fn mounts(info: bool) -> String {
             _ => "tmpfs",
         };
         let path = String::from_utf8_lossy(&m.path(&root)).into_owned();
+        let how = if m.mnt.ro.get() { "ro" } else { "rw" };
+        let how = if m.mnt.devices { how.into() } else { format!("{},nosuid,nodev", how) };
         let _ = if info {
-            writeln!(s, "{} {} 0:{} / {} rw,relatime - {} {} rw", 20 + i, if i == 0 { 1 } else { 20 }, m.inode.stat().dev, path, kind, kind)
+            writeln!(s, "{} {} 0:{} / {} {},relatime - {} {} rw", 20 + i, if i == 0 { 1 } else { 20 }, m.inode.stat().dev, path, how, kind, kind)
         } else {
-            writeln!(s, "{} {} {} rw,relatime 0 0", kind, path, kind)
+            writeln!(s, "{} {} {} {},relatime 0 0", kind, path, kind, how)
         };
     }
     s
@@ -480,7 +483,7 @@ impl Inode for Static {
     fn stat(&self) -> Stat {
         Stat { dev: DEVICE, ino: self.1, mode: S_IFREG | 0o444, nlink: 1, ..now() }
     }
-    fn open(&self, _: &Arc<Dentry>, _: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, _: u32) -> Res<Option<Arc<dyn Ops>>> {
         Ok(Some(Arc::new(Snapshot(self.0.as_bytes().to_vec(), None))))
     }
     fn truncate(&self, _: u64) -> Res<()> {
@@ -632,21 +635,29 @@ impl Inode for P {
     fn readlink(&self) -> Res<Vec<u8>> {
         match &self.node {
             Node::Link(s) => Ok(s.clone().into_bytes()),
-            Node::Jump(..) | Node::Fd(..) => {
-                let d = self.jump().unwrap()?;
-                Ok(d.path(&sched::current().place().root))
-            }
+            Node::Fd(t, n) => Ok(fd_file(t, *n)?.spot.path(&sched::current().place().root)),
+            Node::Jump(..) => Ok(self.jump().unwrap()?.path(&sched::current().place().root)),
             _ => Err(EINVAL),
         }
     }
-    fn jump(&self) -> Option<Res<Arc<Dentry>>> {
+    fn jump(&self) -> Option<Res<Spot>> {
         match &self.node {
             Node::Jump(p, f) => Some(p.upgrade().ok_or(ENOENT).and_then(|p| proc::may_look(&p).and_then(|_| f(&p)))),
-            Node::Fd(t, n) => Some(fd_file(t, *n).map(|f| f.dentry.clone())),
+            Node::Fd(t, n) => Some(fd_file(t, *n).and_then(|f| {
+                if !f.spot.is_foreign() {
+                    return Ok(f.spot.clone());
+                }
+                if f.spot.is_dir() {
+                    return Err(EACCES);
+                }
+                // What a cell was given from outside can be opened again, but
+                // not for more than it was given for.
+                Ok(Mount::new(f.spot.d.clone(), crate::cell::here(), f.can_write().is_err(), true).spot())
+            })),
             _ => None,
         }
     }
-    fn open(&self, _: &Arc<Dentry>, _: u32) -> Res<Option<Arc<dyn Ops>>> {
+    fn open(&self, _: u32) -> Res<Option<Arc<dyn Ops>>> {
         let (text, w) = match &self.node {
             Node::File(g) => (g().into_bytes(), None),
             Node::Text(p, t, g) => {
@@ -669,7 +680,7 @@ impl Inode for P {
             }
             Node::FdInfo(t, n) => {
                 let f = fd_file(t, *n)?;
-                (format!("pos:\t{}\nflags:\t{:07o}\nmnt_id:\t20\nino:\t{}\n", f.pos.get(), f.flags.get(), f.dentry.inode.stat().ino).into_bytes(), None)
+                (format!("pos:\t{}\nflags:\t{:07o}\nmnt_id:\t20\nino:\t{}\n", f.pos.get(), f.flags.get(), f.spot.inode.stat().ino).into_bytes(), None)
             }
             _ => return Ok(None),
         };

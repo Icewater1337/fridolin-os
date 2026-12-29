@@ -163,7 +163,7 @@ impl Socket for Unix {
         } else {
             let p = crate::sched::current().place();
             let found = fs::follow(&p, p.cwd.clone(), path_of(&name), false)?;
-            if found.dentry.is_some() {
+            if found.spot.is_some() {
                 return Err(EADDRINUSE);
             }
             let d = fs::create(&found, New::Node(S_IFSOCK, 0), 0o777 & !p.umask)?;

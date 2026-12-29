@@ -59,7 +59,7 @@ pub trait Ops: Send + Sync {
     /// The last reference is gone.
     fn close(&self, _f: &File) {}
     /// What a memory map of this file shows: a file, or fresh memory (None).
-    fn map(&self, _f: &File) -> Res<Option<Arc<Dentry>>> {
+    fn map(&self, _f: &File) -> Res<Option<Spot>> {
         Err(ENODEV)
     }
     fn any(&self) -> &dyn core::any::Any;
@@ -76,7 +76,7 @@ pub struct File {
     pub flags: Var<u32>,
     pub pos: Var<u64>,
     pub turn: Turn, // of threads that use the position
-    pub dentry: Arc<Dentry>,
+    pub spot: Spot,
     pub listing: Mutex<Option<Vec<Entry>>>,
     pub id: u64,
     pub owner: Var<i32>,
@@ -85,14 +85,14 @@ pub struct File {
 static NEXT_ID: Global<u64> = Global::new(0);
 
 impl File {
-    pub fn new(ops: Arc<dyn Ops>, dentry: Arc<Dentry>, flags: u32) -> Arc<File> {
+    pub fn new(ops: Arc<dyn Ops>, spot: Spot, flags: u32) -> Arc<File> {
         *NEXT_ID.get() += 1;
         Arc::new(File {
             ops,
             flags: Var::new(flags & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)),
             pos: Var::new(0),
             turn: Turn::new(),
-            dentry,
+            spot,
             listing: Mutex::new(None),
             id: *NEXT_ID.get(),
             owner: Var::new(0),
@@ -100,11 +100,14 @@ impl File {
         })
     }
     /// Opens what a name stands for.
-    pub fn open(d: &Arc<Dentry>, flags: u32) -> Res<Arc<File>> {
+    pub fn open(d: &Spot, flags: u32) -> Res<Arc<File>> {
         if flags & O_PATH != 0 {
             return Ok(File::new(Arc::new(PathOnly), d.clone(), flags));
         }
-        let ops = match d.inode.open(d, flags)? {
+        if matches!(d.inode.stat().mode & S_IFMT, S_IFCHR | S_IFBLK) && !d.mnt.devices {
+            return Err(EACCES);
+        }
+        let ops = match d.inode.open(flags)? {
             Some(o) => o,
             None => Arc::new(Regular { dir: d.is_dir() }),
         };
@@ -163,7 +166,7 @@ impl File {
         let n = self.ops.write(self, buf, off)?;
         if seekable {
             if at.is_none() {
-                self.pos.set(if off == END { self.dentry.inode.stat().size } else { off + n as u64 });
+                self.pos.set(if off == END { self.spot.inode.stat().size } else { off + n as u64 });
             }
             if n > 0 {
                 if self.flags.get() & O_DSYNC != 0 {
@@ -215,22 +218,22 @@ impl Ops for Regular {
         if self.dir {
             return Err(EISDIR);
         }
-        f.dentry.inode.read_at(off, buf)
+        f.spot.inode.read_at(off, buf)
     }
     fn write(&self, f: &File, buf: &mut Buf, off: u64) -> Res {
-        f.dentry.inode.write_at(off, buf)
+        f.spot.inode.write_at(off, buf)
     }
     fn seekable(&self) -> bool {
         true
     }
     fn sync(&self, f: &File) -> Res<()> {
-        f.dentry.inode.sync()
+        f.spot.inode.sync()
     }
-    fn map(&self, f: &File) -> Res<Option<Arc<Dentry>>> {
+    fn map(&self, f: &File) -> Res<Option<Spot>> {
         if self.dir {
             return Err(ENODEV);
         }
-        Ok(Some(f.dentry.clone()))
+        Ok(Some(f.spot.clone()))
     }
     fn any(&self) -> &dyn core::any::Any {
         self
@@ -241,7 +244,7 @@ impl Ops for Regular {
     fn ioctl(&self, f: &File, cmd: u32, arg: usize) -> Res {
         match cmd {
             0x541b if !self.dir => {
-                let left = f.dentry.inode.stat().size.saturating_sub(f.pos.get());
+                let left = f.spot.inode.stat().size.saturating_sub(f.pos.get());
                 crate::mm::user::put(arg, left.min(i32::MAX as u64) as i32)?;
                 Ok(0)
             }

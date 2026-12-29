@@ -44,7 +44,7 @@ pub fn mmap(a: [usize; 6]) -> Res {
         if shared {
             // Memory shared with children: a file without a name.
             let d = fs::label(Ram::nameless(page_up(len) as u64), String::from("/dev/zero (deleted)"));
-            Some(Back { dentry: d, off: 0 })
+            Some(Back { spot: d, off: 0, ro: false })
         } else {
             None
         }
@@ -54,7 +54,7 @@ pub fn mmap(a: [usize; 6]) -> Res {
         if shared && prot & W != 0 && f.can_write().is_err() {
             return Err(EACCES);
         }
-        f.ops.map(&f)?.map(|d| Back { dentry: d, off: off as u64 })
+        f.ops.map(&f)?.map(|spot| Back { spot, off: off as u64, ro: f.can_write().is_err() })
     };
     let s = sched::current().space().ok_or(EINVAL)?;
     let at = s.map(MapRequest {
@@ -91,7 +91,7 @@ pub fn madvise(addr: usize, len: usize, advice: i32) -> Res {
             let r = {
                 let i = s.inner.lock();
                 let (start, a) = i.area_at(addr).ok_or(ENOMEM)?;
-                a.back.as_ref().filter(|_| a.shared).map(|b| (b.dentry.clone(), b.off + (addr - start) as u64))
+                a.back.as_ref().filter(|_| a.shared).map(|b| (b.spot.clone(), b.off + (addr - start) as u64))
             };
             let (d, off) = r.ok_or(EINVAL)?;
             d.inode.punch(off, page_up(len) as u64)?;
@@ -135,7 +135,7 @@ pub fn msync(addr: usize, len: usize) -> Res {
             let i = s.inner.lock();
             let a = i.area_at(at).ok_or(ENOMEM)?.1;
             at = a.end;
-            a.back.as_ref().filter(|_| a.shared).map(|b| b.dentry.inode.clone())
+            a.back.as_ref().filter(|_| a.shared).map(|b| b.spot.inode.clone())
         };
         if let Some(i) = inode {
             i.sync()?;
