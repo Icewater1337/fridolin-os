@@ -106,6 +106,7 @@ struct Vcpu {
     least: Var<u32>,        // "task priority"
     clock: Var<(u32, u32)>, // what to do when it rings, how to divide
     due: Var<Option<TimerId>>,
+    look: Global<([[u64; 9]; 16], usize)>,
 }
 
 // ---- processors that machines run on ----
@@ -266,6 +267,8 @@ impl Machine {
             None => {}
         }
         v.deliver();
+        let gave = (v.block.get::<u64>(at::EVENT), v.block.get::<u64>(at::VIRTUAL_INTERRUPT));
+        let from = v.block.get::<u64>(at::RIP);
         if self.enter(v).is_err() {
             proc::out_of_memory();
             return None;
@@ -274,6 +277,18 @@ impl Machine {
         // An event that did not get through has to come again. Those that an
         // instruction caused come by themselves: it starts anew.
         let event = b.get::<u64>(at::INFO_EVENT);
+        {
+            let (l, n) = v.look.get();
+            l[*n % 16] = [b.get(at::EXIT), b.get(at::INFO_1), b.get(at::INFO_2), event, gave.0, gave.1, from, b.get(at::RIP), b.get::<u64>(0x640)];
+            *n += 1;
+            let cs = b.get::<u16>(at::CS);
+            if b.get::<u64>(at::EXIT) == 0x48 && (cs == 0x10 || cs == 0x33) && b.get::<u64>(at::CR4) > 0x300000 {
+                println!("LOOK a double fault of machine {} on {} asid {} flags {:#x} rsp {:#x} rax {:#x} regs {:x?}", self.space, smp::me().id.get(), b.get::<u32>(at::ASID), b.get::<u64>(at::RFLAGS), b.get::<u64>(at::RSP), b.get::<u64>(at::RAX), v.regs.get());
+                for i in 0..16 {
+                    println!("LOOK {:x?}", l[(*n + i) % 16]);
+                }
+            }
+        }
         let by_itself = matches!((event >> 8 & 7, event & 0xff), (0 | 4, _) | (3, 3 | 4));
         b.set(at::EVENT, if event & VALID != 0 && !by_itself { event } else { 0 });
         v.taken(event & VALID != 0 && event >> 8 & 7 == 0);
@@ -388,6 +403,7 @@ impl Machine {
             // end while they are being told, and then nothing else gets through.
             exit::DEBUG => v.raise(1, None),
             exit::ALIGNMENT => v.raise(17, Some(0)),
+            0x48 => v.raise(8, Some(0)),
             exit::BROKEN => panic!("the processor reports that it is broken"),
             exit::SHUTDOWN | exit::TASK_SWITCH => return Some([STOPPED, why, b.get(at::RIP), b.get(at::RSP), b.get(at::CR3)]),
             exit::REFUSED => return Some([REFUSED, why, b.get(at::RIP), b.get(at::CR0), b.get(at::EFER)]),
@@ -544,7 +560,7 @@ impl Vcpu {
         // Everything that could change something outside of the machine.
         let one = |bits: &[u32]| bits.iter().fold(0u32, |a, b| a | 1 << b);
         block.set(at::INTERCEPT_DR, u32::MAX);
-        block.set(at::INTERCEPT_EXCEPTIONS, one(&[1, 17, 18]));
+        block.set(at::INTERCEPT_EXCEPTIONS, one(&[1, 8, 17, 18]));
         block.set(at::INTERCEPT_1, one(&[0, 1, 2, 3, 15, 18, 19, 22, 24, 26, 27, 28, 29, 30, 31]));
         block.set(at::INTERCEPT_2, one(&[0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14]));
         block.set(at::IO_MAP, MAPS.get() as u64);
@@ -573,6 +589,7 @@ impl Vcpu {
             least: Var::new(0),
             clock: Var::new((1 << 16, 0)),
             due: Var::new(None),
+            look: Global::new(([[0; 9]; 16], 0)),
         };
         fpu_init(v.fpu.ptr());
         Ok(Arc::new(v))
