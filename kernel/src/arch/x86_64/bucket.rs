@@ -48,6 +48,7 @@ const OUTSIDE: u64 = 3; // memory that is not there
 const REFUSED: u64 = 4; // the machine's state makes no sense
 
 const VALID: u64 = 1 << 31; // of an event for the machine
+const OFFER: u64 = 1 << 8; // of an interrupt, in the field for them
 const UD: u64 = 6;
 const GP: u64 = 13;
 
@@ -99,6 +100,7 @@ struct Vcpu {
     // Its interrupt controller.
     wanted: Var<[u64; 4]>,
     served: Var<[u64; 4]>,
+    offered: Var<Option<usize>>,
     nmi: Var<bool>,
     least: Var<u32>,        // "task priority"
     clock: Var<(u32, u32)>, // what to do when it rings, how to divide
@@ -246,8 +248,9 @@ impl Machine {
         // An event that did not get through has to come again. Those that an
         // instruction caused come by themselves: it starts anew.
         let event = b.get::<u64>(at::INFO_EVENT);
-        let by_itself = matches!((event >> 8 & 7, event & 0xff), (4, _) | (3, 3 | 4));
+        let by_itself = matches!((event >> 8 & 7, event & 0xff), (0 | 4, _) | (3, 3 | 4));
         b.set(at::EVENT, if event & VALID != 0 && !by_itself { event } else { 0 });
+        v.taken(event & VALID != 0 && event >> 8 & 7 == 0);
         self.leave(v)
     }
     /// Lets the processor run.
@@ -293,7 +296,6 @@ impl Machine {
         let system = b.get::<u8>(at::CPL) == 0;
         match why {
             exit::INTERRUPT..=exit::INIT => {}
-            exit::WINDOW => v.window(false),
             exit::PAGE => return self.fault(v, info, more as usize),
             exit::HLT => {
                 v.skip(1);
@@ -512,13 +514,13 @@ impl Vcpu {
             tag: Var::new(NO_TAG),
             wanted: Var::new([0; 4]),
             served: Var::new([0; 4]),
+            offered: Var::new(None),
             nmi: Var::new(false),
             least: Var::new(0),
             clock: Var::new((1 << 16, 0)),
             due: Var::new(None),
         };
         fpu_init(v.fpu.ptr());
-        v.window(false);
         Ok(Arc::new(v))
     }
     /// The state after the start signal: 16 bits, at the beginning of a page.
@@ -598,41 +600,32 @@ impl Vcpu {
                 Life::Runs => true,
             }
     }
-    /// Gives it what is due, or sees to it that it comes out once it is open to
-    /// that.
+    /// Gives it what is due. The processor holds an interrupt until the machine
+    /// takes some, and `taken` sees later whether it did.
     fn deliver(&self) {
+        const OURS: u64 = 1 << 24; // its flag is for its own interrupts only
         let b = &self.block;
         self.life.set(Life::Runs);
-        let free = b.get::<u64>(at::EVENT) & VALID == 0;
-        if free && self.nmi.replace(false) {
+        if b.get::<u64>(at::EVENT) & VALID == 0 && self.nmi.replace(false) {
             b.set(at::EVENT, VALID | 2 << 8 | 2);
-            return self.window(self.next().is_some());
         }
-        let Some(n) = self.next() else { return self.window(false) };
-        let now = free && self.open() && b.get::<u64>(at::SHADOW) & 1 == 0;
-        if now {
-            self.wanted.set(without(self.wanted.get(), n));
-            self.served.set(with(self.served.get(), n));
-            b.set(at::EVENT, VALID | n as u64);
-        }
-        self.window(!now);
+        let n = self.next();
+        self.offered.set(n);
+        b.set(at::VIRTUAL_INTERRUPT, OURS | n.map_or(0, |n| (n as u64) << 32 | 1 << 20 | 0xf << 16 | OFFER));
     }
-    /// Shall it come out as soon as it takes interrupts?
-    fn window(&self, on: bool) {
-        const OURS: u64 = 1 << 24; // its flag is for its own interrupts only
-        self.block.set(at::VIRTUAL_INTERRUPT, OURS | if on { 1 << 8 | 0xf << 16 | 1 << 20 } else { 0 });
-        let i = self.block.get::<u32>(at::INTERCEPT_1);
-        self.block.set(at::INTERCEPT_1, if on { i | 1 << 4 } else { i & !(1 << 4) });
+    /// It is out again. `lost`: it was about to take the interrupt, but something
+    /// came in between.
+    fn taken(&self, lost: bool) {
+        if let Some(n) = self.offered.replace(None) {
+            if !lost && self.block.get::<u64>(at::VIRTUAL_INTERRUPT) & OFFER == 0 {
+                self.wanted.set(without(self.wanted.get(), n));
+                self.served.set(with(self.served.get(), n));
+            }
+        }
     }
     /// An exception for the machine.
     fn raise(&self, n: u64, error: Option<u64>) {
         let b = &self.block;
-        let old = b.get::<u64>(at::EVENT);
-        if old & VALID != 0 && old >> 8 & 7 == 0 {
-            // An interrupt was on its way: it has to wait.
-            self.wanted.set(with(self.wanted.get(), old as usize & 0xff));
-            self.served.set(without(self.served.get(), old as usize & 0xff));
-        }
         b.set(at::EVENT, VALID | 3 << 8 | n | error.map_or(0, |e| e << 32 | 1 << 11));
     }
     fn interrupt(&self, n: usize) {

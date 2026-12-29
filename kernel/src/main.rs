@@ -88,10 +88,17 @@ impl time::Alarm for Dump {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    static AGAIN: sync::Var<bool> = sync::Var::new(false);
+    static TIMES: sync::Var<u32> = sync::Var::new(0);
     arch::irq_off();
-    if AGAIN.replace(true) {
-        arch::power_off(103); // telling about the first one failed
+    match TIMES.replace(TIMES.get() + 1) {
+        0 => {}
+        n => {
+            // Telling about the first one failed.
+            if n == 1 {
+                println!("\nand while telling about that: {}", info);
+            }
+            arch::power_off(103)
+        }
     }
     arch::stop_others();
     println!("\nKERNEL PANIC on processor {}: {}", smp::me().id.get(), info);

@@ -27,6 +27,12 @@ import (
 	"time"
 )
 
+// amd says whether this is one of AMD's processors that runs virtual machines.
+func amd() bool {
+	b, _ := os.ReadFile("/proc/cpuinfo")
+	return slices.Contains(strings.Fields(string(b)), "svm")
+}
+
 func main() {
 	arch := flag.String("arch", "amd64", "amd64 or arm64")
 	job := flag.String("job", "", "shell command to run instead of a login shell")
@@ -51,6 +57,7 @@ func main() {
 	peer := flag.String("peer", "", "shell command that a second machine runs at the other end of the cable")
 	record := flag.String("record", "", "file for all packets of the network card, for tcpdump -r")
 	slow := flag.Bool("emulate", false, "do not use the processor's own support for virtual machines")
+	machines := flag.Bool("machines", false, "the system starts virtual machines of its own in there")
 	monitor := flag.String("monitor", "none", "where QEMU takes commands, such as unix:FILE,server,nowait")
 	raw := flag.Bool("raw", false, "show the firmware's messages too")
 	flag.Parse()
@@ -77,6 +84,13 @@ func main() {
 			f.Close()
 			accel, cpu = "kvm", "host"
 		}
+	}
+	if *machines && (accel != "kvm" || !amd()) {
+		// QEMU plays an AMD processor completely, but with a thread for each of
+		// ours it loses its own flags now and then when an interrupt ends a
+		// machine: it goes on with half of the machine's state (seen in 11.2).
+		accel, cpu = "tcg,thread=single", "max"
+		fmt.Fprintln(os.Stderr, "vm: emulated, for want of a processor that lends its support")
 	}
 	if *image == "" {
 		*image = *out + "/root-" + *arch + ".img"

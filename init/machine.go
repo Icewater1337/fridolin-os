@@ -51,7 +51,8 @@ const (
 )
 
 type machine struct {
-	fd      int
+	bucket  *os.File // held here, or it would be closed as soon as nobody looks at it
+	fd      int      // its number
 	ram     uint64
 	devices []*device
 	console io.Writer
@@ -529,7 +530,7 @@ func runMachine(ram uint64, cpus int, line, kernel, disk string) (int, error) {
 	} else if err != nil {
 		return 0, err
 	}
-	m := &machine{fd: int(bucket.Fd()), ram: ram, console: os.Stdout, end: make(chan int, 1)}
+	m := &machine{bucket: bucket, fd: int(bucket.Fd()), ram: ram, console: os.Stdout, end: make(chan int, 1)}
 	if err := ioctl(m.fd, bucketMake, uintptr(cpus)); err != nil {
 		return 0, fmt.Errorf("make: %w", err)
 	}

@@ -61,7 +61,6 @@ pub mod exit {
     pub const BROKEN: u64 = 0x52;
     pub const INTERRUPT: u64 = 0x60; // or an NMI, or one for the firmware ...
     pub const INIT: u64 = 0x63;
-    pub const WINDOW: u64 = 0x64; // it takes interrupts now
     pub const RDPMC: u64 = 0x6f;
     pub const CPUID: u64 = 0x72;
     pub const INVD: u64 = 0x76;

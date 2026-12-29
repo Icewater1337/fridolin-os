@@ -25,6 +25,7 @@ type step struct {
 	options       string // for the kernel
 	mem           string
 	far           bool // a second machine at the other end of a cable
+	machines      bool // it starts virtual machines of its own
 }
 
 func main() {
@@ -58,7 +59,7 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own, disk, options, size, far, here := *cpus, "", *more, *mem, false, true
+			own, disk, options, size, far, here, machines := *cpus, "", *more, *mem, false, true, false
 			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
 				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
 					if own, err = strconv.Atoi(c); err != nil {
@@ -70,6 +71,8 @@ func main() {
 					size = m
 				} else if w[2] == "amd64" || w[2] == "arm64" {
 					here = w[2] == *arch
+				} else if w[2] == "machines" {
+					machines, here = true, here && *arch == "amd64"
 				} else if w[2] == "far" {
 					far = true
 				} else if w[2] == "disk" || w[2] == "cutdisk" {
@@ -81,7 +84,7 @@ func main() {
 			if !here {
 				continue
 			}
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far})
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far, machines})
 		}
 	}
 	if len(steps) == 0 {
@@ -131,6 +134,9 @@ func main() {
 				}
 				args = append(args, "-disk", d)
 			}
+			if s.machines {
+				args = append(args, "-machines")
+			}
 			if s.far {
 				args = append(args, "-cable", "perfect", "-peer", "python3 /tests/net.py far")
 			}
@@ -149,7 +155,11 @@ func main() {
 				err = errors.New("no word of success")
 			}
 			if err == nil {
-				fmt.Printf("ok    %-16s %5.0f s  %s\n", s.name, took, summary(name))
+				how := ""
+				if b, _ := os.ReadFile(name); strings.Contains(string(b), "vm: emulated") {
+					how = " (emulated)"
+				}
+				fmt.Printf("ok    %-16s %5.0f s  %s%s\n", s.name, took, summary(name), how)
 				return
 			}
 			bad++
