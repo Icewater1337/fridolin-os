@@ -137,7 +137,7 @@ func mountHome() {
 	// That is so only here; the system outside has no such program.
 	os.Remove("/usr/bin/sudo")
 	if err := os.Link("/sbin/init", "/usr/bin/sudo"); err == nil {
-		os.Chmod("/usr/bin/sudo", 0o4755)
+		syscall.Chmod("/usr/bin/sudo", 0o4755) // os.Chmod leaves out the 4
 	}
 }
 

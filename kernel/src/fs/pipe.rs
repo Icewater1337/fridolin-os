@@ -50,6 +50,18 @@ impl Ring {
         }
         Ok(done)
     }
+    /// Puts back in front what was taken.
+    fn unread(&mut self, b: &[u8]) {
+        self.grow(self.len + b.len());
+        let (size, n) = (self.buf.len(), b.len());
+        if n > 0 {
+            self.head = (self.head + size - n) % size;
+            let first = n.min(size - self.head);
+            self.buf[self.head..self.head + first].copy_from_slice(&b[..first]);
+            self.buf[..n - first].copy_from_slice(&b[first..]);
+            self.len += n;
+        }
+    }
     pub fn push(&mut self, b: &[u8]) {
         let _ = self.fill(&mut Buf::kernel(b.as_ptr() as *mut u8, b.len()), usize::MAX);
     }
@@ -197,13 +209,44 @@ pub fn broken_pipe() -> Errno {
     signal::to_thread(&t, Info::kill(SIGPIPE, t.proc.pid, 0));
     EPIPE
 }
-impl Ops for End {
-    fn read(&self, f: &File, buf: &mut Buf, _: u64) -> Res {
+/// The pipe a file is, if it is one.
+pub fn of(f: &File) -> Option<&End> {
+    f.ops.any().downcast_ref()
+}
+/// For `splice`, which must not lose what only one of its two ends has taken.
+impl End {
+    pub fn same(&self, o: &End) -> bool {
+        Arc::ptr_eq(&self.pipe, &o.pipe)
+    }
+    /// For how much there is room, as soon as there is any.
+    pub fn room(&self, nonblock: bool) -> Res {
+        let p = &self.pipe;
+        let r = wait::retry(nonblock, |a| a(&p.can_write), || {
+            let s = p.s.lock();
+            match s.cap.saturating_sub(s.ring.len()) {
+                _ if s.readers == 0 => Err(EPIPE),
+                0 => Err(EAGAIN),
+                n => Ok(n),
+            }
+        });
+        r.map_err(|e| if e == EPIPE { broken_pipe() } else { e })
+    }
+    /// All of it, even if others have filled the pipe since `room`.
+    pub fn put(&self, b: &[u8]) {
+        self.pipe.s.lock().ring.push(b);
+        self.pipe.can_read.wake();
+    }
+    /// The next one to read gets this.
+    pub fn unread(&self, b: &[u8]) {
+        self.pipe.s.lock().ring.unread(b);
+        self.pipe.can_read.wake();
+    }
+    pub fn take(&self, nonblock: bool, buf: &mut Buf) -> Res {
         if buf.left() == 0 {
             return Ok(0);
         }
         let p = &self.pipe;
-        let r = wait::retry(f.nonblock(), |a| a(&p.can_read), || {
+        let r = wait::retry(nonblock, |a| a(&p.can_read), || {
             let mut s = p.s.lock();
             if s.ring.len() > 0 {
                 return s.ring.drain(buf, false);
@@ -217,6 +260,11 @@ impl Ops for End {
             p.can_write.wake();
         }
         Ok(r)
+    }
+}
+impl Ops for End {
+    fn read(&self, f: &File, buf: &mut Buf, _: u64) -> Res {
+        self.take(f.nonblock(), buf)
     }
     fn write(&self, f: &File, buf: &mut Buf, _: u64) -> Res {
         let p = &self.pipe;

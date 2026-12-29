@@ -6,7 +6,7 @@ ARG CLAUDE_VERSION=2.1.351
 ARG TARGETARCH
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
-      git python3 ripgrep procps busybox-static ca-certificates less strace >/dev/null \
+      git gh curl jq make unzip python3 ripgrep procps busybox-static ca-certificates less strace >/dev/null \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man /usr/share/locale
 RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
     mkdir /tmp/c && cd /tmp/c \

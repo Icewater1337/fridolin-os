@@ -189,7 +189,10 @@ unsafe impl GlobalAlloc for Heap {
         };
         let page = (virt_to_phys(p as usize & !(PAGE - 1)) / PAGE) as u32;
         let s = frame::shelf(page);
-        assert!(s.class as usize == c + 1 && s.used() > 0, "a piece at {:p} given back wrongly", p);
+        if s.class as usize != c + 1 || s.used() == 0 {
+            let near = unsafe { core::slice::from_raw_parts((p as usize & !15) as *const u64, 4) };
+            panic!("a piece at {:p} of {} bytes given back wrongly: its page has size {}, {} in use, owner {}; in it {:x?}", p, l.size(), s.class, s.used(), s.owner, near);
+        }
         if s.owner != 0 && !crate::cell::exists(s.owner) {
             frame::disown_shelf(page);
         }

@@ -4,12 +4,15 @@ package main
 
 import (
 	"bufio"
+	"cmp"
+	"debug/elf"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -172,6 +175,7 @@ func main() {
 			for _, x := range l[max(0, len(l)-120):] {
 				fmt.Printf("      | %.300s\n", x)
 			}
+			names(string(b), *arch)
 		}()
 	}
 	wait.Wait()
@@ -192,6 +196,30 @@ func summary(name string) string {
 		}
 	}
 	return last
+}
+
+// names says where in the kernel the addresses are that a break has left.
+func names(log, arch string) {
+	f, err := elf.Open(cmp.Or(os.Getenv("FOS_OUT"), "out") + "/kernel-" + arch)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	all, _ := f.Symbols()
+	seen := map[uint64]bool{}
+	for _, m := range regexp.MustCompile("0xffff[0-9a-f]{12}").FindAllString(log, -1) {
+		a, _ := strconv.ParseUint(m, 0, 64)
+		if seen[a] || len(seen) == 60 {
+			continue
+		}
+		seen[a] = true
+		for _, s := range all {
+			if a >= s.Value && a < s.Value+s.Size {
+				fmt.Printf("      > %s  %s + %#x\n", m, s.Name, a-s.Value)
+				break
+			}
+		}
+	}
 }
 
 func fail(err error) {

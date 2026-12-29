@@ -240,7 +240,7 @@ def main():
     a, b = decent.communicate()[0].decode(), outside.communicate()[0].decode()
     for why, n in sorted(ends.items(), key=lambda x: -x[1]):
         print(f"{n:6} {why}")
-    print("the decent machine:", a.strip().split("\n")[-3:], "outside:", b.strip())
+    print("outside:", b.strip(), "\nthe decent machine:", a.strip()[-1500 if decent.returncode else -60:])
     for k in range(2):
         for e in "", ".disk":
             if os.path.exists(f"/tmp/hostile{k}{e}"):
