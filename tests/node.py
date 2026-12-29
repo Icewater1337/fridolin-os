@@ -5,10 +5,10 @@
 # computer: tests/node.py ARCH [MINUTES] (make fridolin-node). With MINUTES it
 # goes on that long, pulls a plug now and then, and looks whether memory grows.
 # The core is unpaired and empty, the AI is the fake one.
-import base64, http.client, json, os, random, re, signal, subprocess, sys, threading, time
+import base64, http.client, json, os, random, re, signal, socket, subprocess, sys, threading, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/.."); arch = sys.argv[1]; minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 0
 folder = os.environ.get("FOLDER", f"out/node-{arch}"); image = os.environ.get("IMAGE", f"out/system-{arch}.img"); os.makedirs(folder, exist_ok=True); slow = 1 if arch == "arm64" else 6 # emulated on the Mac
-helpers = []; machines = {}; token = ""; PORT = 18800
+helpers = []; machines = {}; token = ""; PORT = 0
 
 def helper(*command):
     p = subprocess.Popen(command, stdout=subprocess.PIPE, text=True); helpers.append(p); port = p.stdout.readline().strip()
@@ -59,8 +59,8 @@ class Machine:
 
 def core(new=False):
     global PORT
-    PORT += 1 # the last one may still be taken
-    set_up = "import json\nn='/data/fridolin/config.json'\nc=json.load(open(n))\nc['nodes']={**c.get('nodes',{}),'enabled':True}\nc['allowed_numbers']=['15550100001@s.whatsapp.net']; c['debounce']={'quiet_ms':0}; c['core']={**c.get('core',{}),'tailnet':{'enabled':True}}\njson.dump(c,open(n,'w'),indent=1)"
+    with socket.socket() as f: f.bind(("127.0.0.1", 0)); PORT = f.getsockname()[1]
+    set_up = "import json\nn='/data/fridolin/config.json'\nc=json.load(open(n))\nc['nodes']={**c.get('nodes',{}),'enabled':True}\nc['allowed_numbers']=['15550100001@s.whatsapp.net']; c['debounce']={'quiet_ms':0}; c['policy']={**c.get('policy',{}),'max_runs_per_hour':9999}; c['core']={**c.get('core',{}),'tailnet':{'enabled':True}}\njson.dump(c,open(n,'w'),indent=1)"
     job = f"""{ALONE}
 sys stop fridolin
 install -d -o fridolin -g fridolin -m 700 /data/fridolin; /opt/fridolin/start paths >/dev/null

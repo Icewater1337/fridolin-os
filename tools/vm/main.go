@@ -81,6 +81,12 @@ func main() {
 	if *image == "" {
 		*image = *out + "/root-" + *arch + ".img"
 	}
+	// QEMU puts it below 2 GB there, together with the kernel, and says nothing
+	// if it does not fit.
+	if f, err := os.Stat(*image); err == nil && *arch == "amd64" && f.Size() > 1950<<20 {
+		fmt.Fprintf(os.Stderr, "vm: %s has %d MB, more than QEMU's x86-64 machine takes\n", *image, f.Size()>>20)
+		os.Exit(2)
+	}
 	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *image,
 		"-append", line, "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none"}
 	args = append(args, "-device", "virtio-rng-pci")

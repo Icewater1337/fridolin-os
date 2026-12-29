@@ -45,6 +45,8 @@ out/root-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target tests --output type=tar,dest=$@ image
 
 DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
+WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools
+comma := ,
 $(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(shell find tests image/files -type f -not -name '*.pyc')
 	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init tests=/tests
 
@@ -59,7 +61,7 @@ out/fridolin-$(ARCH): FORCE | out
 	cd $(FRIDOLIN) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X $$(go list -m)/internal/version.version=$$(git describe --tags --always)" -o $(CURDIR)/$@ ./cmd/fridolin
 
 $(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/mkimage $(shell find image/files image/system -type f)
-	out/mkimage -o $@ -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools
+	out/mkimage -o $@ $(WHOLE)
 
 system: out/kernel-$(ARCH) $(SYSTEM) out/vm
 
@@ -96,8 +98,10 @@ out/tailnet-for-tests: tests/tailnet/main.go $(SOURCE)/version
 	mkdir -p $(SOURCE)/cmd/tailnet-for-tests && cp tests/tailnet/main.go $(SOURCE)/cmd/tailnet-for-tests/
 	cd $(SOURCE) && GOFLAGS=-mod=mod go build -o ../tailnet-for-tests ./cmd/tailnet-for-tests
 
+# Two images: one with everything would be too large for QEMU's x86-64 machine.
 fridolin-inside: system $(TESTS)/list
-	out/mkimage -o out/inside-$(ARCH).img -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools $(SOURCE)=/src $(TESTS)=/src/tests-bin tests=/tests
+	out/mkimage -o out/brains-$(ARCH).img $(WHOLE) tests=/tests
+	out/mkimage -o out/inside-$(ARCH).img $(subst $(DROP),$(DROP)$(comma)usr/local/bin/claude,$(WHOLE)) $(SOURCE)=/src $(TESTS)=/src/tests-bin tests=/tests
 	python3 tests/inside.py $(ARCH) $(ONLY)
 
 out:

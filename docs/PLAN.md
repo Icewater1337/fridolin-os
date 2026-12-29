@@ -94,7 +94,7 @@ more memory are in use than before, 27 MB of them files the runs left behind.
 
 | Gap | Matters when |
 | --- | --- |
-| No debugger interface (`strace`, `gdb`), no extra file attributes, no `io_uring`, no system call filters (`seccomp`) | Refused cleanly. fridolin's sandbox uses `seccomp` on Linux; cells replace it in M2 |
+| No debugger interface (`strace`, `gdb`), no extra file attributes, no `io_uring`, no system call filters (`seccomp`) | Refused cleanly. fridolin's sandbox uses `seccomp` on Linux; here cells do that work |
 | Two rare network features: UDP-Lite, extra data on IPv6 packets | Probably never |
 | Processor time is not split into program and kernel time | Cosmetic |
 
@@ -196,22 +196,65 @@ memory, and goes away when the system starts from its own disk (M4).
 
 | Gap | Matters when |
 | --- | --- |
-| fridolin's brains refuse to work: their sandbox needs `bubblewrap`, which our kernel cannot run | M2: cells replace it |
 | FrIDE is not installed | Its bucket work is a plan of its own; needed by M3 |
 | The system comes from memory, not from the disk | M4: loader and two system slots |
 | The data disk is not encrypted. A login made in the machine lies readable in its disk file | Before real data is on it: M4 at the latest |
 | One lock around the kernel | When a measurement says so |
-| Voice notes, backups and the site: their tools work, but fridolin did not use them yet, because that needs a brain or an account | M2, while it runs as a node |
 
-**What M2 needs**
+## Milestone 2: the result so far
 
-1. Cells in the kernel: own process list, own view of files, network rules,
-   limits for memory and processors. Nothing allowed unless granted.
-2. Limits that hold: today one program can take all memory or all processes.
-3. The cell backend in fridolin, as a pull request there.
-4. Hostile programs as the check, besides fridolin's own sandbox tests.
-5. The random input tests for hours, not minutes, also as an ordinary user in a
-   cell.
+Brains run on the system now, each in a cell: walls the kernel enforces, with limits
+for memory, processor, processes and disk ([CELLS.md](CELLS.md)). And the system can
+be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
+
+| Condition | Result |
+| --- | --- |
+| fridolin's sandbox tests pass with cells | **Yes.** Not only those: nearly all of fridolin's own tests, about 2,660, pass inside our system, unchanged |
+| Hostile programs cannot read, signal, reach or exhaust anything outside their cell | **Yes**, for everything we and a second pair of eyes thought of, and for @WALLS@ random programs in cells |
+| A week as a node of a fridolin in use | **Still open**: four steps in [NODE.md](NODE.md). With a test core it works, also for an hour with pulled plugs |
+
+| Check | Result |
+| --- | --- |
+| @CHECKS@ |
+| fridolin's own tests inside our system, ARM | 2,659 passed. Left out: one that reads only source code, one that needs Go in the machine, and one that takes a slow disk for granted and fails on a fast Linux too |
+| @INSIDE@ |
+| A core with two brains, one hostile: ends everything it can, takes all memory, makes endless processes, writes 20 GB | The core answered within 5 ms, the other brain worked on, nothing was left |
+| Five cells want two and a half times the memory there is | A program outside waits 18 ms or less in 98 of 100 cases, once 231 ms |
+| 15,731 cells one after the other; as many at once as possible | 0.6 ms each, no memory lost; 1,023, then a clear refusal |
+| Two machines, core and node, over a Tailscale network of our own (`make fridolin-node`) | Everything a node offers works: commands, files, backup with check and restore, a shell and Claude Code started by the core's brain. After a pulled plug the node is back 6 s after switching on |
+| @LONG@ |
+
+**What turned out different**
+
+- **fridolin needed no change.** The plan had a cell backend as a pull request there.
+  Instead our system brings a `bwrap` of its own, which reads the same options and makes
+  a cell. fridolin's sandbox code and its tests run as on Linux.
+- **The machine joins like fridolin's "node in a box".** That kind of node has Tailscale
+  inside and needs none on the machine. So that needed no change either.
+- **fridolin's tests found four mistakes of ours** that Python's 4,800 had not: who may
+  delete in a shared folder, who may move a folder, the largest size of a file, and the
+  name a script runs under.
+- **A terminal went through the wall.** If the program that leads a terminal's session
+  goes into a cell while others of the session stay outside, Ctrl-C and a new window size
+  reached those too. fridolin never does that. Found by an independent reading of the
+  whole wall, which found nothing else.
+- **A node's home must not be in its own folder.** fridolin hides that folder, with the
+  node's key, from the sessions it runs, and the login of Claude Code with it.
+
+**Known gaps**, besides those in [CELLS.md](CELLS.md)
+
+| Gap | Matters when |
+| --- | --- |
+| Voice notes and the site: fridolin's tests for them pass here, but nobody has used them with a real account | While it runs as a node, or as a core in M5 |
+| No update from the core: "Update" on the page Nodes does nothing on this system | M4, with our own updates |
+| Limits a program sets for itself: only open files, stack and size of a file count. Processor time and address space do not | Cells have limits of their own |
+
+**What M3 needs**
+
+1. A small test that QEMU's emulated AMD virtualization is good enough to develop on.
+2. The hypervisor, and a boot of our own kernel in it: memory, processors, disk, network.
+3. The network of a bucket behind the host's allowlist.
+4. FrIDE in the image, and its bucket work, which is a plan of its own.
 
 ## What we take from Capybara
 
@@ -294,7 +337,7 @@ worth saying plainly.
 **Cell.** A group of processes with its own volume, process list, network
 rules, memory and processor limits and a list of granted secrets. Everything
 is denied unless granted. A cell cannot create a less restricted cell.
-Today's bubblewrap rules (`internal/sandbox/bwrap.go`) translate one to one.
+fridolin's bubblewrap rules (`internal/sandbox/bwrap.go`) work as they are.
 
 **Bucket.** A virtual machine with one volume and one network card behind
 the host's allowlist. It takes memory as it needs it and gives it back. It
@@ -314,8 +357,8 @@ have been refused because of different versions.
 
 Small, and each a normal pull request to `main` once milestone 2 needs it:
 
-1. A cell backend beside bubblewrap and macOS's sandbox
-   (`internal/sandbox`, `internal/app/sandbox_runtime.go`).
+1. Nothing for cells: our `bwrap` makes them (this was a pull request in the
+   first plan).
 2. The host secrets store of the new system (`internal/hostsecrets`).
 3. Running as a core without a container: service handling, `core`
    commands and the move (`internal/cli/core.go`, `internal/nodeagent/coremove_native.go`).
@@ -345,7 +388,8 @@ random number generator fit for keys, a first program that starts services.
 the real internet (a person types the login), and SQLite survives 10,000 simulated
 power cuts without a lost confirmed write.
 
-**M2: cells, and fridolin as a node.**
+**M2: cells, and fridolin as a node. Built on 29 December 2026, see the result
+above; the week as a node is still to come.**
 *Done when* fridolin's sandbox tests pass with cells, a set of hostile
 programs cannot read, signal, reach or exhaust anything outside its cell, and
 the machine has run as a node of a fridolin in use for a week in a virtual
