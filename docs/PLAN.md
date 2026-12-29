@@ -273,9 +273,9 @@ kernel once more. What they promise and how they are built: [BUCKETS.md](BUCKETS
 | Check | Result |
 | --- | --- |
 | The three conditions together (`make fride-check`, x86-64, emulated) | Six times in a row: both tasks done, 7 to 10 s of them at the same time; a crashed bucket at work again after 2.2 to 2.8 s; the other one never stood still for more than 0.3 s; fridolin answered about 1,000 times a run, at worst in 0.3 s |
-| All checks, x86-64 on a real AMD processor (EPYC 7763) | 71 of 71 in 955 s, Claude Code 100 of 100 in a row |
+| All checks, x86-64 on real AMD processors | 71 of 71 in 955 s (EPYC 7763) and in 900 s (9V74), each with Claude Code 100 of 100 in a row |
 | All checks, ARM | 61 of 61 in 442 s, without buckets |
-| The checks for machines alone, on real AMD processors of three kinds | `in-calls` and `in-many` 8 of 8, `buckets` 5 of 8. The three failures were one mistake in the check, corrected |
+| The checks for machines alone, on real AMD processors of three kinds | `in-calls` and `in-many` 8 of 8, `bucket` 4 of 4, `buckets` and `hostile` 8 of 8. Before that `buckets` failed 3 of 8 times, for a mistake in the check itself |
 | Hostile kernels | Between 100 and 300 machines a minute with 4,000 to 15,000 attacks; none came out or stopped ours |
 | fridolin's own tests inside our system | 2,663 on x86-64. On ARM the same number, one of them only at the second try: it waits 10 s for a message |
 | Size | 4,500 lines: 1,100 in the kernel, 3,400 in the programs around it |
