@@ -130,7 +130,7 @@ def one_that_lies():
         else: need(False, "still running after", what)
         need(sh("one", "echo here") == "here\n", what); need(sh("two", "cat ~/of-two") == "mine\n", "after", what)
     # What is allowed on the line, but asks for things that only the service may ask for, or for a lot.
-    p = subprocess.run(["sbx", "exec", "two", "sudo", "python3", "-c", lie + "for i, d in enumerate(('exec', 'begin', 'connect', 'off', 'time', '', 'proxy')): open_(4000 + 2 * i, do=d, args=['touch', '/tmp/it-got-out'], port=22, now=1)\nfor i in range(3000): open_(5000 + 2 * i, do='proxy'); part(5000 + 2 * i, 2, b'GET http://x')\nfor i in range(3000): part(5000 + 2 * i, 4)\ntime.sleep(1)\nprint('done')"], capture_output=True, timeout=60)
+    p = subprocess.run(["sbx", "exec", "two", "sudo", "python3", "-c", lie + "w = open('/dev/wire', 'wb', 1 << 16) # in few steps, as each takes long\nfor i, d in enumerate(('exec', 'begin', 'connect', 'off', 'time', '', 'proxy')): open_(4000 + 2 * i, do=d, args=['touch', '/tmp/it-got-out'], port=22, now=1)\nfor i in range(3000): open_(5000 + 2 * i, do='proxy'); part(5000 + 2 * i, 2, b'GET http://x')\nfor i in range(3000): part(5000 + 2 * i, 4)\nw.flush(); time.sleep(1)\nprint('done')"], capture_output=True, timeout=60)
     need(p.stdout == b"done\n", p); need(not os.path.exists("/tmp/it-got-out") and abs(time.time() - T1 - (time.monotonic() - T0)) < 5); need(sh("one", "echo here") == "here\n" and sh("two", "echo here") == "here\n"); need(rss() < 300, rss(), "MB")
 @test
 def one_that_is_deaf():

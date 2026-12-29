@@ -786,7 +786,7 @@ pub fn backtrace() {
 pub fn inside() -> bool {
     false
 }
-pub fn give_way() {}
+pub fn give_way(_: &mut u64) {}
 pub fn be_thrifty() {}
 pub mod bucket {
     use crate::errno::*;

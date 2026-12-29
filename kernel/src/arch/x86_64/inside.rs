@@ -9,6 +9,7 @@
 use super::*;
 use crate::time::Alarm;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Its name, where processors tell whose machine it is.
 pub const NAME: [u32; 3] = [u32::from_le_bytes(*b"frid"), u32::from_le_bytes(*b"olin"), u32::from_le_bytes(*b"OS b")];
@@ -42,10 +43,22 @@ pub fn call(what: u64, a: u64, b: u64, c: u64) -> u64 {
     answer
 }
 
-/// This processor has to wait for another one, which may not be running at all.
-pub fn give_way() {
-    if inside() {
+/// This processor waits for another one, which may not be running at all. So it lets
+/// others go first now and then, but stays four times as long as going costs: where
+/// several hypervisors are below each other that is a fifth of a millisecond, and who
+/// is always away gets no lock. `since` is when it began to wait, or 0.
+pub fn give_way(since: &mut u64) {
+    static COST: AtomicU64 = AtomicU64::new(250_000); // the least so far
+    if !inside() {
+        return;
+    }
+    let t = now();
+    if *since == 0 {
+        *since = t;
+    } else if t.saturating_sub(*since) > (4 * COST.load(Relaxed)).max(20_000) {
         call(YIELD, 0, 0, 0);
+        *since = now();
+        COST.fetch_min(since.saturating_sub(t), Relaxed);
     }
 }
 
