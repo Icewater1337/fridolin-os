@@ -102,7 +102,7 @@ def expect(ok, what):
     if not ok: end(what)
 
 LOGIN = json.dumps({"env": {"ANTHROPIC_API_KEY": "dummy-not-a-key", **dict(x.split("=", 1) for x in SETTINGS[1:])}}) # the node's own, as somebody would set it up there
-NODE = ALONE + "; tail -n 0 -F /data/system/log/node.log 2>/dev/null & while sleep 5; do set -- $(ps -eo rss,args | grep '[f]ridolin node run' | sort -n | tail -1); echo \"state agent ${1:-0} KB, free $(awk '/^MemFree/{print $2}' /proc/meminfo) KB, cells $(tail -n +2 /proc/cells | wc -l)\"; done"
+NODE = ALONE + "; tail -n 0 -F /data/system/log/node.log 2>/dev/null & while sleep 5; do set -- $(ps -eo rss,args | grep '[f]ridolin node run' | sort -n | tail -1); echo \"state agent ${1:-0} KB, $(awk '/^(MemFree|Cached|Slab)/{printf \"%s %d MB, \", $1, $2 / 1024}' /proc/meminfo) cells $(tail -n +2 /proc/cells | wc -l)\"; done"
 c = core(new=True); print(f"ok    the core runs after {time.time() - c.began:.1f} s", flush=True)
 c.wait_for(r"(?i)tailnet.*(test\.ts\.net|100\.64\.)")
 s, b = ask("POST", "/api/nodes/join-code"); j = json.loads(b); expect(s == 200 and j["code"].startswith("fj-"), f"a code to join: the core is {j.get('core')}")

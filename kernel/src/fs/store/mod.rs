@@ -886,6 +886,10 @@ impl Store {
         }
     }
 }
+/// Pages of files in memory. What of them is not changed can be read again.
+pub fn pages() -> usize {
+    STORES.lock().iter().map(|s| s.pages.get()).sum()
+}
 /// Gives back about `want` pages of files that can be read again.
 pub fn shrink(want: usize) -> usize {
     let mut n = 0;
