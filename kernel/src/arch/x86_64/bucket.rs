@@ -638,7 +638,7 @@ impl Vcpu {
     fn skip(&self, length: u64) {
         let b = &self.block;
         let next = if ABLE.get().is_some_and(|(_, f)| f & 8 != 0) { b.get::<u64>(at::NEXT_RIP) } else { 0 };
-        self.jump(if next != 0 { next } else { b.get::<u64>(at::RIP).wrapping_add(length) }); // it may lie at the very end
+        self.jump(if next != 0 { next } else { b.get::<u64>(at::RIP) + length }); // it may lie at the very end
     }
     fn jump(&self, to: u64) {
         self.block.set(at::RIP, to);
