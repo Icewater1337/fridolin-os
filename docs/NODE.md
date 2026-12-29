@@ -34,8 +34,8 @@ For Claude Code on the node, sign in once, in the same window:
 runuser -u fridolin -- env HOME=/data/home claude auth login
 ```
 
-After a restart of the computer do only step 1 again. The rest is on the machine's
-disk, the file `out/node-arm64.disk`. **That file holds the node's keys and logins and is
+The computer may sleep; the node is back seconds after it wakes up. After a restart of the
+computer do only step 1 again. The rest is on the machine's disk, the file `out/node-arm64.disk`. **That file holds the node's keys and logins and is
 not encrypted.**
 
 ## What it offers
@@ -67,5 +67,6 @@ offers. `!revoke` on the core sends it away.
 and a node. They see each other only over a Tailscale network that runs on the
 computer. Somebody signs in at the link, the node is approved, and then everything in
 the table above is used, by the core's brain where only that may. Both plugs are
-pulled, both come back by themselves. With `MINUTES=60` it goes on that long and pulls a
-plug every 5 to 15 minutes. Nothing of it goes to anybody outside.
+pulled, and the node stands still for a while as when the computer sleeps; everything comes
+back by itself, with the right time. With `MINUTES=60` it goes on that long and does one of
+these every 5 to 15 minutes. Nothing of it goes to anybody outside.

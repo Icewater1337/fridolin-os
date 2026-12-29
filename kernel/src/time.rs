@@ -29,6 +29,20 @@ pub fn set_real(t: i64) {
 pub fn init() {
     set_real(arch::wall_clock() * 1_000_000_000);
 }
+/// Seconds since 1970 as the hardware's own clock has them. That one goes on
+/// while a virtual machine stands still. It is slow to read: once in half a
+/// second is enough, whoever asks.
+pub fn hardware() -> i64 {
+    static LAST: Var<Option<(u64, i64)>> = Var::new(None);
+    match LAST.get() {
+        Some((at, t)) if now() < at + 500_000_000 => t,
+        _ => {
+            let t = arch::wall_clock();
+            LAST.set(Some((now(), t)));
+            t
+        }
+    }
+}
 
 pub trait Alarm: Send + Sync {
     fn ring(self: Arc<Self>);

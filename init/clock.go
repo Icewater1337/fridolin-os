@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,15 +39,13 @@ func keepTime() {
 		d, n := ask3(timeServers())
 		switch {
 		case n == 0:
-			time.Sleep(10 * time.Second)
+			stoodStill(10 * time.Second)
 			continue
 		case !first && n < 2 && d.Abs() > time.Minute:
 			say("a time server says the clock is wrong by %v. Not believed: it is alone", d.Round(time.Second))
 		case d.Abs() > 5*time.Millisecond:
-			t := time.Now().Add(d)
-			ts := syscall.NsecToTimespec(t.UnixNano())
-			if _, _, e := syscall.Syscall(syscall.SYS_CLOCK_SETTIME, 0, uintptr(unsafe.Pointer(&ts)), 0); e != 0 {
-				say("the clock cannot be set: %v", e)
+			if err := setClock(time.Now().Add(d)); err != nil {
+				say("the clock cannot be set: %v", err)
 			} else if first || d.Abs() > time.Second {
 				say("the clock was wrong by %v, now it is right", d.Round(time.Millisecond))
 			}
@@ -55,8 +54,37 @@ func keepTime() {
 			first = false
 			close(timeKnown)
 		}
-		time.Sleep(20 * time.Minute)
+		stoodStill(20 * time.Minute)
 	}
+}
+
+// stoodStill waits that long, or less if a virtual machine stood still, because
+// its computer slept. Its clock did too, but not the one in the hardware: ours
+// goes on by the difference at once, and then the servers know it exactly.
+func stoodStill(most time.Duration) {
+	began := time.Now()
+	apart := func() (int64, bool) {
+		b, err := os.ReadFile("/sys/class/rtc/rtc0/since_epoch")
+		t, err2 := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+		return t - int64(time.Since(began)/time.Second), err == nil && err2 == nil
+	}
+	first, ok := apart()
+	for time.Since(began) < most {
+		time.Sleep(min(5*time.Second, most))
+		if now, ok2 := apart(); ok && ok2 && now-first > 3 {
+			if err := setClock(time.Now().Add(time.Duration(now-first) * time.Second)); err == nil {
+				say("the machine stood still for about %d s, the clock is right again", now-first)
+			}
+			return
+		}
+	}
+}
+func setClock(t time.Time) error {
+	ts := syscall.NsecToTimespec(t.UnixNano())
+	if _, _, e := syscall.Syscall(syscall.SYS_CLOCK_SETTIME, 0, uintptr(unsafe.Pointer(&ts)), 0); e != 0 {
+		return e
+	}
+	return nil
 }
 
 // ask3 returns by how much the clock is wrong, and how many servers said so.

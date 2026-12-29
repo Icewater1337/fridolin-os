@@ -3,7 +3,7 @@
 # joins it with "fridolin-join", as its user would. They see each other only over
 # a Tailscale network of our own on the computer (tests/tailnet). Runs on the
 # computer: tests/node.py ARCH [MINUTES] (make fridolin-node). With MINUTES it
-# goes on that long, pulls a plug now and then, and looks whether memory grows.
+# goes on that long, pulls a plug or stands still now and then, and shows memory.
 # The core is unpaired and empty, the AI is the fake one.
 import base64, http.client, json, os, random, re, signal, socket, subprocess, sys, threading, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/.."); arch = sys.argv[1]; minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 0
@@ -34,7 +34,7 @@ class Machine:
         self.name = name; self.said = []; self.began = time.time(); disk = f"{folder}/{name}.disk"
         if new:
             with open(disk, "wb") as f: f.truncate(4 << 30)
-        self.p = subprocess.Popen(["out/vm", "-arch", arch, "-mem", "3G", "-image", image, "-net", card, "-disk", disk, "-up", "-job", job],
+        self.p = subprocess.Popen(["out/vm", "-arch", arch, "-mem", "3G", "-image", image, "-net", card, "-disk", disk, "-monitor", f"unix:{folder}/{name}.monitor,server,nowait", "-up", "-job", job],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         machines[name] = self; self.log = open(f"{folder}/{name}.log", "w" if new else "a"); self.reader = threading.Thread(target=self.listen, daemon=True); self.reader.start()
     def listen(self):
@@ -51,6 +51,9 @@ class Machine:
                 n += 1
             time.sleep(.02)
         end(f"{self.name} never said {pattern}")
+    def stand_still(self, seconds):
+        "what happens to it when its computer sleeps"
+        with socket.socket(socket.AF_UNIX) as m: m.connect(f"{folder}/{self.name}.monitor"); m.sendall(b"stop\n"); time.sleep(seconds); m.sendall(b"cont\n"); time.sleep(.5)
     def plug(self):
         "pulls it: no goodbye"
         try: os.killpg(self.p.pid, signal.SIGKILL)
@@ -161,6 +164,9 @@ def pull(which):
     _, took = until(f"the node is not back after pulling the plug of the {which}", online, 180); return gone, took
 gone, took = pull("node"); expect(True, f"the node's plug is pulled: noticed after {gone:.0f} s, back {took:.1f} s after switching on"); expect(base64.b64decode(call("fs.read", path="/data/shared/a file")["data"]) == base64.b64decode(data), "its files are still there")
 gone, took = pull("core"); expect(True, f"the core's plug is pulled: the node is back {took:.1f} s after the core answers")
+def sleep(seconds):
+    n.stand_still(seconds); _, took = until("the node is not back after standing still", online, 180); n.wait_for("stood still for about .* the clock is right again"); return took
+expect(True, f"the node stands still for 100 s: back {sleep(100):.1f} s later, and its clock is right")
 m = n.wait_for(r"state agent \d+ KB.*"); print("      " + m.group(0), flush=True)
 
 # Longer, if wanted: work all the time, now and then a pulled plug.
@@ -171,9 +177,9 @@ while time.time() < began + 60 * minutes:
     x, took = agent("cat file && echo again >again"); x["state"] == "done" or end(f"Claude Code on the node: {x}")
     rounds += 1
     if rounds % 20 == 0: backup()
-    if time.time() > next_pull: pull(random.choice(("node", "core"))); pulled += 1; next_pull = time.time() + random.uniform(300, 900); print(f"      {(time.time() - began) / 60:.0f} minutes, {rounds} rounds, {pulled} pulled plugs", flush=True)
+    if time.time() > next_pull: what = random.choice(("node", "core", "sleep")); sleep(random.uniform(10, 200)) if what == "sleep" else pull(what); pulled += 1; next_pull = time.time() + random.uniform(300, 900); print(f"      {(time.time() - began) / 60:.0f} minutes, {rounds} rounds, {pulled} times plug pulled or asleep", flush=True)
     time.sleep(random.uniform(0, 20))
-if minutes: print(f"      {rounds} rounds in {minutes:.0f} minutes, {pulled} pulled plugs, slowest command {slowest:.2f} s"); print("\n".join("      " + l for l in [l for l in n.said if l.startswith("state")][::60][-20:]))
+if minutes: print(f"      {rounds} rounds in {minutes:.0f} minutes, {pulled} times plug pulled or asleep, slowest command {slowest:.2f} s"); print("\n".join("      " + l for l in [l for l in n.said if l.startswith("state")][::60][-20:]))
 s, b = ask("POST", f"/api/nodes/{ident}/revoke"); expect(s == 200, "the core sends it away"); time.sleep(1); expect(call("exec", may_fail=True, argv=["uptime"]) is None, "it serves no more")
 bad = [l for m in machines.values() for l in m.said if "panic" in l.lower()]; expect(not bad, f"no panic {bad[:3]}")
 print("NODE PASS"); end()

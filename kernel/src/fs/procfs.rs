@@ -53,7 +53,10 @@ pub fn sys() -> Arc<dyn Inode> {
 const SYS: &[(&str, Fixed)] = &[
     ("devices", Fixed::Dir(&[("system", Fixed::Dir(&[("cpu", Fixed::Cpus)]))])),
     ("fs", Fixed::Dir(&[])),
-    ("class", Fixed::Dir(&[("net", Fixed::Dir(&[("lo", Fixed::Dir(&[("address", Fixed::Str("00:00:00:00:00:00\n"))]))]))])),
+    ("class", Fixed::Dir(&[
+        ("net", Fixed::Dir(&[("lo", Fixed::Dir(&[("address", Fixed::Str("00:00:00:00:00:00\n"))]))])),
+        ("rtc", Fixed::Dir(&[("rtc0", Fixed::Dir(&[("since_epoch", Fixed::Gen(|| format!("{}\n", time::hardware())))]))])),
+    ])),
     ("kernel", Fixed::Dir(&[("mm", Fixed::Dir(&[("transparent_hugepage", Fixed::Dir(&[("enabled", Fixed::Str("always madvise [never]\n"))]))]))])),
 ];
 const CPUS: &[(&str, Fixed)] = &[("online", Fixed::Gen(cpus)), ("possible", Fixed::Gen(cpus)), ("present", Fixed::Gen(cpus))];

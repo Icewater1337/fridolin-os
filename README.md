@@ -6,11 +6,11 @@ drivers, file system, network and updates. No Linux kernel, no Docker.
 It runs in two places: the GMKtec EVO-X1 Pro (AMD Ryzen AI 9 HX 470) and a
 virtual machine.
 
-Status: 29 December 2026, milestone 1. In a virtual machine, on x86-64 and on
-ARM, it runs the unmodified Linux build of Claude Code and the real fridolin, with
-a file system and a network of its own. It does not start on the real PC yet, and
-fridolin's brains do not work on it yet. What was tested and what comes next is in
-[docs/PLAN.md](docs/PLAN.md).
+Status: 29 December 2026, milestone 2. In a virtual machine, on x86-64 and on
+ARM, it runs the unmodified Linux build of Claude Code and the real fridolin with
+its brains, each brain behind walls of its own. It can be a node of a fridolin that
+runs elsewhere. It does not start on the real PC yet, and FrIDE is not on it yet.
+What was tested and what comes next is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Try it
 
@@ -34,6 +34,13 @@ log in. WhatsApp is always off:
 make fridolin
 ```
 
+A machine that joins your running fridolin as a node, step by step:
+[docs/NODE.md](docs/NODE.md). Your fridolin itself stays where it is.
+
+```bash
+make node
+```
+
 Build everything and run all checks, each in a virtual machine of its own:
 
 ```bash
@@ -52,22 +59,24 @@ fridolin` what a service said.
 
 `make lint` runs the compiler's stricter checks.
 
-Open fridolin's dashboard by program, change something, pull the plug, look again:
+Checks with the real fridolin. They need its checkout, so GitHub does not run them:
 
-```bash
-make fridolin-check ARCH=arm64
-```
+| Command | What it does |
+| --- | --- |
+| `make fridolin-check` | Opens the dashboard by program, changes something, pulls the plug, looks again |
+| `make fridolin-inside` | Runs fridolin's own tests inside our system, then a core with two brains, one of them hostile. `ONLY=brains` for that alone |
+| `make fridolin-node` | Two machines, a core and a node, in a Tailscale network of their own. `MINUTES=60` goes on longer |
 
 ## What is where
 
 | Folder | What |
 | --- | --- |
 | `kernel/` | The kernel, in Rust, without any outside code. Everything that depends on the processor is in `kernel/src/arch/`, one folder each |
-| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the command `sys` |
+| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys` and `bwrap` |
 | `tools/` | Runs on your computer: builds the program image, starts the virtual machine, runs the checks |
 | `image/` | The list of ordinary programs and a few settings files |
 | `tests/` | The checks. They run on real Linux too, which is how we know what is right |
-| `docs/` | The plan, how the [file system](docs/DISK.md) and the [network](docs/NETWORK.md) work, and the recordings of what programs ask of a kernel |
+| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md) and the [cells](docs/CELLS.md) work, how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
 
 ## Looking inside
 

@@ -2,7 +2,9 @@
 # make check    build everything and run all checks in virtual machines
 # make fridolin start the system with fridolin in it, for http://127.0.0.1:18765
 # make check RUNS=100   the same, with 100 runs of Claude Code in a row
+# make node     a machine that joins your running fridolin, see docs/NODE.md
 # make fridolin-inside  fridolin's own tests and its brains in cells, inside it
+# make fridolin-node    a core and a node, two machines, all by themselves
 # ARCH=arm64 builds for ARM instead of x86-64 (needs no emulation on a Mac).
 ARCH ?= amd64
 RUNS ?= 3
