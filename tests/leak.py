@@ -50,7 +50,8 @@ for name in ([a for a in sys.argv[1:] if a != "-v"] or ALL):
     while time.time() < t + SECONDS: f(); n += 1
     os.sync(); time.sleep(1); b = info(); d = [y - x for x, y in zip(a, b)]
     print(f"{name:8} {n:6} times: free {d[0]:7} cached {d[1]:7} slab {d[2]:6} programs {d[3]:6} ramfiles {d[4]:5} | lost {-sum(d)} KB, {-sum(d) * 1024 / n:.0f} bytes each", flush=True); bad += -sum(d) > 3000
-a = info(); want = a[0] + a[1] + a[2] // 2; r = subprocess.run([sys.executable, "-c", f"import mmap; m = mmap.mmap(-1, {want} << 10, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS); [m.__setitem__(i, 1) for i in range(0, {want} << 10, 4096)]"]); b = info()
+# Not all: the kernel's reserve, the page tables and Python itself need 24 MB.
+a = info(); want = a[0] + a[1] + a[2] // 2 - (30 << 10); r = subprocess.run([sys.executable, "-c", f"import mmap; m = mmap.mmap(-1, {want} << 10, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS); [m.__setitem__(i, 1) for i in range(0, {want} << 10, 4096)]"]); b = info()
 print(f"squeeze  a program got {want >> 10} MB (status {r.returncode}); before it free {a[0] >> 10}, files {a[1] >> 10}, heap {a[2] >> 10} MB, after it free {b[0] >> 10}, files {b[1] >> 10}, heap {b[2] >> 10} MB")
 if "-v" in sys.argv: print(open("/proc/slabinfo").read())
 bad += r.returncode != 0 or b[2] > a[2] // 2 + (5 << 10); print("LEAK PASS" if not bad else "LEAK FAIL"); sys.exit(bad != 0)
