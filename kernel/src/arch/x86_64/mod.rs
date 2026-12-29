@@ -543,6 +543,9 @@ extern "C" fn x86_syscall(f: &mut TrapFrame) -> bool {
 /// An exception whose own report failed. What the processor could not reach is
 /// long past, so this shows all that it needed.
 fn double_fault(f: &TrapFrame) -> ! {
+    if inside::inside() {
+        inside::call(inside::YIELD, 0xdf00df, 0, 0);
+    }
     // One of them speaks.
     static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     while SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) {

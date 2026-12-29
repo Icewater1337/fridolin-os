@@ -106,7 +106,7 @@ struct Vcpu {
     least: Var<u32>,        // "task priority"
     clock: Var<(u32, u32)>, // what to do when it rings, how to divide
     due: Var<Option<TimerId>>,
-    look: Global<([[u64; 9]; 16], usize)>,
+    look: Global<([[u64; 12]; 32], usize)>,
 }
 
 // ---- processors that machines run on ----
@@ -279,13 +279,12 @@ impl Machine {
         let event = b.get::<u64>(at::INFO_EVENT);
         {
             let (l, n) = v.look.get();
-            l[*n % 16] = [b.get(at::EXIT), b.get(at::INFO_1), b.get(at::INFO_2), event, gave.0, gave.1, from, b.get(at::RIP), b.get::<u64>(0x640)];
+            l[*n % 32] = [b.get(at::EXIT), b.get(at::INFO_1), b.get(at::INFO_2), event, gave.0, gave.1, from, b.get(at::RIP), b.get::<u64>(0x640), b.get(at::RFLAGS), b.get(at::EVENT), time::now() / 1000];
             *n += 1;
-            let cs = b.get::<u16>(at::CS);
-            if b.get::<u64>(at::EXIT) == 0x48 && (cs == 0x10 || cs == 0x33) && b.get::<u64>(at::CR4) > 0x300000 {
+            if b.get::<u64>(at::EXIT) == exit::CALL && v.regs.get()[0] == 0xdf00df || b.get::<u64>(at::EXIT) == 0x48 && b.get::<u64>(at::CR4) > 0x300000 {
                 println!("LOOK a double fault of machine {} on {} asid {} flags {:#x} rsp {:#x} rax {:#x} regs {:x?}", self.space, smp::me().id.get(), b.get::<u32>(at::ASID), b.get::<u64>(at::RFLAGS), b.get::<u64>(at::RSP), b.get::<u64>(at::RAX), v.regs.get());
-                for i in 0..16 {
-                    println!("LOOK {:x?}", l[(*n + i) % 16]);
+                for i in 0..32 {
+                    println!("LOOK {:x?}", l[(*n + i) % 32]);
                 }
             }
         }
@@ -589,7 +588,7 @@ impl Vcpu {
             least: Var::new(0),
             clock: Var::new((1 << 16, 0)),
             due: Var::new(None),
-            look: Global::new(([[0; 9]; 16], 0)),
+            look: Global::new(([[0; 12]; 32], 0)),
         };
         fpu_init(v.fpu.ptr());
         Ok(Arc::new(v))
