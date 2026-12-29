@@ -187,6 +187,10 @@ memory, and goes away when the system starts from its own disk (M4).
   failed: a stop was reported while a thread still ran. The sharper check for that
   found more: a thread born while its process ended lived on, and whoever waited
   for the process hung for ever. All of it is fixed and checked (`many`, `calls`).
+- **One of the hangs was Python's, not ours.** One of its own tests hung about once
+  in 50 runs on GitHub. The same steps on a real, busy Linux hang as well, up to
+  once in 100 times. That one test (`test_terminate`) is left out; about 4,800
+  others stay.
 
 **Known gaps**, besides those in [DISK.md](DISK.md) and [NETWORK.md](NETWORK.md)
 
