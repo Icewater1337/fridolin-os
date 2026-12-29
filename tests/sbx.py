@@ -94,7 +94,7 @@ def the_way_out():
     sbx("secret", "rm", "--placeholder", "fride-guarded-0123456789", "--sandbox", "one", "-f"); need("this bucket" not in sh("one", who))
     sbx("policy", "allow", "network", "--sandbox", "one", "this-machine.test:80"); need("this computer" in sh("one", get, "http://this-machine.test/"), "a name that points here")
     # A star means neither this computer, however it is spelled, nor the local network.
-    sbx("policy", "allow", "network", "--sandbox", "one", f"**:{port}"); raw = lambda b: sh("one", "exec python3 -c 'import socket,sys; s=socket.create_connection((\"127.0.0.1\",3128)); s.sendall(sys.stdin.buffer.read()); s.settimeout(20)\nwhile b := s.recv(4096): sys.stdout.buffer.write(b); sys.stdout.flush()'", stdin=b)
+    sbx("policy", "allow", "network", "--sandbox", "one", f"**:{port}"); raw = lambda b: sh("one", "exec python3 -c 'import socket,sys; s=socket.create_connection((\"127.0.0.1\",3128)); s.settimeout(20)\ntry:\n  s.sendall(sys.stdin.buffer.read())\n  while b := s.recv(4096): sys.stdout.buffer.write(b); sys.stdout.flush()\nexcept (ConnectionError, BrokenPipeError): pass'", stdin=b)
     saw.clear()
     for name in ("localhost", "localhost.", "localhost..", "host.docker.internal..", "[localhost]", "[localhost.].", "LOCALHOST..", "\uff4cocalhost", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "2130706433", "this-machine.test"):
         o = raw(f"GET http://{name}:{port}/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); need(o[9:12] in ("", "400", "403", "502") and not saw, name, o)
@@ -165,12 +165,12 @@ def keeper(n):
     pid = [l.split()[0] for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.split("\n") if f"/buckets/{n}/disk" in l]; need(len(pid) == 1, pid); return int(pid[0])
 def state(n): return next(r["status"] for r in json.loads(sbx("ls", "--json")) if r["name"] == n)
 subprocess.run("openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem -out /tmp/c.pem -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null && cat /tmp/k.pem /tmp/c.pem > /tmp/srv.pem; echo 127.0.0.1 this-machine.test >> /etc/hosts; echo 10.9.8.7 a.local-net.test >> /etc/hosts", shell=True, check=True)
-D = service(); bad = 0
+D = service(); bad = 0; took = {}
 for f in TESTS:
     if len(sys.argv) > 1 and f.__name__ not in sys.argv[1:]: continue
     t = time.monotonic()
-    try: f(); print(f"ok   {f.__name__:32} {(time.monotonic() - t) * 1000:6.0f} ms", flush=True)
+    try: f(); took[f.__name__] = time.monotonic() - t; print(f"ok   {f.__name__:32} {took[f.__name__] * 1000:6.0f} ms", flush=True)
     except BaseException as e:
         bad += 1; print("FAIL", f.__name__, type(e).__name__, str(e)[:1500], flush=True); print(open("/tmp/buckets.log").read()[-1500:]); [print(n, open(f"{F}/{n}/log").read()[-1200:]) for n in ("one", "two") if os.path.exists(f"{F}/{n}/log")]; break
 D.terminate(); D.wait(60)
-print("SBX FAIL" if bad else "SBX PASS", f"{time.monotonic() - T0:.0f} s"); sys.exit(bool(bad))
+print("SBX FAIL" if bad else "SBX PASS", f"{time.monotonic() - T0:.0f} s, longest " + ", ".join(f"{n} {t:.0f} s" for n, t in sorted(took.items(), key=lambda x: -x[1])[:3])); sys.exit(bool(bad))

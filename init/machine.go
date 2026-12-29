@@ -587,6 +587,7 @@ func machineMain(args []string) int {
 	kernel := fs.String("kernel", "/lib/fridolin-os/kernel", "its kernel")
 	disk := fs.String("disk", "", "a file as its disk")
 	wire := fs.Int("wire", -1, "an open file as the line out of it")
+	bound := fs.Bool("bound", false, "it ends with whoever started it")
 	fd := fs.String(inCell[1:], "", "the open files, for the second step")
 	if fs.Parse(args) != nil {
 		return 2
@@ -594,7 +595,7 @@ func machineMain(args []string) int {
 	var err error
 	code := 0
 	if *fd == "" {
-		err = intoCell(args, *ram<<20, *kernel, *disk)
+		err = intoCell(args, *ram<<20, *kernel, *disk, *bound)
 	} else {
 		var n [4]int
 		if _, err = fmt.Sscanf(*fd, "%d,%d,%d,%d", &n[0], &n[1], &n[2], &n[3]); err == nil {
@@ -607,7 +608,7 @@ func machineMain(args []string) int {
 	}
 	return code & 0xff
 }
-func intoCell(args []string, ram uint64, kernel, disk string) error {
+func intoCell(args []string, ram uint64, kernel, disk string, bound bool) error {
 	n := []int{-1, -1, -1, -1}
 	for i, f := range []struct {
 		name string
@@ -630,8 +631,13 @@ func intoCell(args []string, ram uint64, kernel, disk string) error {
 	}
 	// For the machine's memory, the tables for it, and this program.
 	most := ram + ram/128 + 256<<20
-	return enterCell(append([]string{"--clearenv", "--unshare-net", "--die-with-parent", "--ro-bind", me, "/machine", "--chdir", "/",
-		"--tasks", "100", "--memory", strconv.FormatUint(most, 10), "/machine", inCell, strings.Trim(strings.ReplaceAll(fmt.Sprint(n), " ", ","), "[]")}, args...))
+	cell := []string{"--clearenv", "--unshare-net"}
+	if bound {
+		cell = append(cell, "--die-with-parent")
+	}
+	cell = append(cell, "--ro-bind", me, "/machine", "--chdir", "/", "--tasks", "100", "--memory", strconv.FormatUint(most, 10),
+		"/machine", inCell, strings.Trim(strings.ReplaceAll(fmt.Sprint(n), " ", ","), "[]"))
+	return enterCell(append(cell, args...))
 }
 func runMachine(ram uint64, cpus int, line string, files [4]int, wire int) (int, error) {
 	open := func(i int) *os.File { return os.NewFile(uintptr(files[i]), "") }

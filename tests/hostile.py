@@ -248,7 +248,7 @@ def main():
                 ends[why] = ends.get(why, 0) + 1
                 example[why] = (said or [""])[-1].strip()
                 words[0] += text.count("#")
-                if "goroutine " in text or "fatal error" in text or "runtime error" in text or p.returncode in (2, -11, -7, -4, -6):
+                if "goroutine " in text or "fatal error" in text or "runtime error" in text or p.returncode in (-11, -7, -4, -6): # 2 may be a number of its own, and Go says more with it
                     bad.append((first, runs, s, p.returncode, text[-3000:]))
     threads = [threading.Thread(target=work, args=(k,)) for k in range(2)]
     for t in threads:

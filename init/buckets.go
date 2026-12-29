@@ -858,7 +858,7 @@ func (b *bucket) start() (*running, error) {
 		ours.Close()
 		return nil, err
 	}
-	c := exec.Command(me, "-memory", strconv.Itoa(p.Memory), "-cpus", strconv.Itoa(min(runtime.NumCPU(), 32)),
+	c := exec.Command(me, "-bound", "-memory", strconv.Itoa(p.Memory), "-cpus", strconv.Itoa(min(runtime.NumCPU(), 32)),
 		"-disk", filepath.Join(b.folder, "disk"), "-wire", "3", "-line", "init=/sbin/init args=bucket")
 	c.Args[0] = "machine"
 	c.Env = []string{"PATH=" + path}

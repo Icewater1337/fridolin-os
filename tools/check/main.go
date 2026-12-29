@@ -179,7 +179,13 @@ func main() {
 			// Its end, for where the file is not at hand.
 			b, _ := os.ReadFile(name)
 			l := strings.Split(strings.TrimSpace(string(b)), "\n")
-			for _, x := range l[max(0, len(l)-120):] {
+			from := max(0, len(l)-120)
+			for _, x := range l[:from] { // and before that, how far it came
+				if regexp.MustCompile(`^(ok|FAIL|round|---) `).MatchString(x) {
+					fmt.Printf("      | %.150s\n", x)
+				}
+			}
+			for _, x := range l[from:] {
 				fmt.Printf("      | %.300s\n", x)
 			}
 			names(string(b), *arch)
