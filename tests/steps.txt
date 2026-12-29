@@ -7,7 +7,7 @@
 # "host:" marks one that starts the system itself, from outside.
 # @RUNS@ is how often Claude Code has to work in a row, @TIME@ what that may take;
 # @CUTS@ and @CUTTIME@ the same for power cuts.
-boot            40   true
+boot            40   echo BOOT PASS
 shell           90   /tests/shell.sh
 calls          120   python3 /tests/calls.py
 many           150   cpus=4 python3 /tests/many.py 3

@@ -215,8 +215,11 @@ trap_common:
     pushq %r15
     cld
     testb $3, 144(%rsp)
-    jz 1f
-    swapgs
+    jnz 2f
+    // The way back itself failed: the program's gs was already in place.
+    cmpq $x86_iret, 136(%rsp)
+    jne 1f
+2:  swapgs
 1:  movq %rsp, %rdi
     call x86_trap
 .global x86_trap_return
@@ -240,6 +243,7 @@ x86_trap_return:
     popq %rsi
     popq %rdi
     addq $16, %rsp
+x86_iret:
     iretq
 
 // One 16-byte stub for each of the 256 vectors.

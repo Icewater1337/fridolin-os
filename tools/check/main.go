@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -139,6 +140,9 @@ func main() {
 			lock.Lock()
 			defer lock.Unlock()
 			took := time.Since(t).Seconds()
+			if err == nil && summary(name) == "" {
+				err = errors.New("no word of success")
+			}
 			if err == nil {
 				fmt.Printf("ok    %-16s %5.0f s  %s\n", s.name, took, summary(name))
 				return

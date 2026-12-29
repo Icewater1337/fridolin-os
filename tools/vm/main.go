@@ -212,8 +212,8 @@ func main() {
 		}
 		fmt.Print("fridolin-os kernel")
 	}
-	// ARM machines have no way to report a result, so it is read from the
-	// kernel's last line.
+	// The kernel's last line says how it ended. Without one the machine fell
+	// over, whatever QEMU says.
 	var tail last
 	io.Copy(io.MultiWriter(os.Stdout, &tail), r)
 	err = c.Wait()
@@ -235,13 +235,13 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	if *arch == "arm64" {
-		code := 125 // it ended without a word
-		if i := bytes.LastIndex(tail.b, []byte("power off (")); i >= 0 {
-			fmt.Sscanf(string(tail.b[i:]), "power off (%d)", &code)
-		}
-		os.Exit(code)
+	code := 125
+	if i := bytes.LastIndex(tail.b, []byte("power off (")); i >= 0 {
+		fmt.Sscanf(string(tail.b[i:]), "power off (%d)", &code)
+	} else {
+		fmt.Println("\nvm: the machine ended without a word")
 	}
+	os.Exit(code)
 }
 
 // last keeps the end of what is written to it.

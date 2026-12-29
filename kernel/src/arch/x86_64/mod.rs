@@ -331,6 +331,18 @@ pub fn new_stack_frame(t: &Thread, f: &TrapFrame, sp: Option<usize>, tls: Option
         s.sub(7) as usize
     }
 }
+/// Before the way back to the program. The processor refuses an address that
+/// cannot exist not in the program but on the way there, still in the kernel.
+/// Emulated processors do not check that.
+fn before_user(f: &mut TrapFrame) {
+    loop {
+        proc::before_user(f);
+        if (f.rip as isize) << 16 >> 16 == f.rip as isize {
+            return;
+        }
+        crate::signal::fault(crate::signal::Info::fault(crate::signal::SIGSEGV, 0x80, 0));
+    }
+}
 #[no_mangle]
 extern "C" fn x86_thread_begin(f: &mut TrapFrame) {
     sched::after_switch();
@@ -338,7 +350,7 @@ extern "C" fn x86_thread_begin(f: &mut TrapFrame) {
         proc::kernel_job();
         crate::exec::init(f);
     }
-    proc::before_user(f);
+    before_user(f);
     smp::leave();
 }
 unsafe fn load(t: &Thread) {
@@ -460,7 +472,7 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
         _ => exception(f, SIGSEGV, 0x80, 0),
     }
     if user {
-        proc::before_user(f);
+        before_user(f);
     }
     if enter {
         smp::leave();
@@ -471,7 +483,7 @@ extern "C" fn x86_trap(f: &mut TrapFrame) {
 extern "C" fn x86_syscall(f: &mut TrapFrame) -> bool {
     smp::enter();
     crate::syscall::handle(f);
-    proc::before_user(f);
+    before_user(f);
     smp::leave();
     f.rip == f.rcx && f.rflags == f.r11 && f.rip < USER_TOP && f.rflags & 0x10100 == 0
 }
