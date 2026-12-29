@@ -479,6 +479,12 @@ extern "C" fn x86_syscall(f: &mut TrapFrame) -> bool {
 /// An exception whose own report failed. What the processor could not reach is
 /// long past, so this shows all that it needed.
 fn double_fault(f: &TrapFrame) -> ! {
+    // One of them speaks.
+    static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    while SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        machine::irq_off();
+        unsafe { asm!("hlt") };
+    }
     let (cr2, cr3, cr4): (usize, usize, usize);
     unsafe { asm!("mov {}, cr2", "mov {}, cr3", "mov {}, cr4", out(reg) cr2, out(reg) cr3, out(reg) cr4) };
     println!("double fault: flags {:#x} cs {:#x} ss {:#x} cr2 {:#x} cr3 {:#x} (ours {:#x}) cr4 {:#x}", f.rflags, f.cs, f.ss, cr2, cr3, kernel_root(), cr4);
@@ -513,6 +519,15 @@ pub fn share_kernel_half(t: &mut [u64; 512]) {
 pub fn kernel_root() -> usize {
     ROOT.get().as_ref().map_or(0, |r| r.root)
 }
+pub fn kernel_tables() -> usize {
+    kernel_root()
+}
+/// All processors forget everything, the kernel's own memory included.
+pub fn forget_all() {
+    FORGET.set((usize::MAX, 0, 0));
+    answer();
+    smp::ask(|_| true);
+}
 pub fn use_root(root: usize) {
     if smp::me().root.replace(root) != root {
         unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
@@ -522,6 +537,10 @@ pub fn use_root(root: usize) {
 static FORGET: Var<(usize, usize, usize)> = Var::new((0, 0, 0));
 pub fn answer() {
     let (root, start, end) = FORGET.get();
+    if root == usize::MAX {
+        // A change of this bit also ends what is kept for all tables.
+        return unsafe { asm!("mov {t}, cr4", "xor {t}, 0x80", "mov cr4, {t}", "xor {t}, 0x80", "mov cr4, {t}", t = out(reg) _) };
+    }
     flush_here(root, start, end);
 }
 /// Makes all processors forget what they know about a range. A processor that
@@ -688,6 +707,7 @@ extern "C" fn x86_start(info: usize) -> ! {
             frame::add(s, e);
         }
         space::init();
+        crate::mm::patch::init();
         machine::clocks_init();
         let img = core::slice::from_raw_parts(phys_to_virt(image.0) as *const u8, image.1);
         crate::start(crate::Boot { cmdline: alloc::string::String::from_utf8_lossy(&line[..n]).into_owned(), image: img })

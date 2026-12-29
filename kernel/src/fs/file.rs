@@ -276,24 +276,26 @@ impl FdTable {
         if i >= limit {
             return Err(EMFILE);
         }
+        self.put(i, f, cloexec)?;
         if min <= self.low {
             self.low = i + 1;
         }
-        self.put(i, f, cloexec);
         Ok(i as i32)
     }
-    fn put(&mut self, i: usize, f: Arc<File>, cloexec: bool) -> Option<Arc<File>> {
+    fn put(&mut self, i: usize, f: Arc<File>, cloexec: bool) -> Res<Option<Arc<File>>> {
         if i >= self.slots.len() {
+            // A program chooses the number, so this may be a lot.
+            self.slots.try_reserve(i + 1 - self.slots.len()).map_err(|_| ENOMEM)?;
             self.slots.resize_with(i + 1, || None);
         }
-        self.slots[i].replace((f, cloexec)).map(|s| s.0)
+        Ok(self.slots[i].replace((f, cloexec)).map(|s| s.0))
     }
     /// Returns the file that was there; drop it after releasing the table.
     pub fn set(&mut self, fd: i32, f: Arc<File>, cloexec: bool) -> Res<Option<Arc<File>>> {
         if fd < 0 || fd as u64 >= crate::proc::limit(crate::proc::RLIMIT_NOFILE).min(1 << 20) {
             return Err(EBADF);
         }
-        Ok(self.put(fd as usize, f, cloexec))
+        self.put(fd as usize, f, cloexec)
     }
     pub fn take(&mut self, fd: i32) -> Res<Arc<File>> {
         let s = self.slots.get_mut(fd as usize).ok_or(EBADF)?.take().ok_or(EBADF)?;

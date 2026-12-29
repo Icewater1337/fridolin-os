@@ -33,6 +33,7 @@ console        240   host: python3 tests/console.py @ARCH@
 git            100   /tests/git.sh
 node            90   node /tests/node.js
 memory         120   /tests/memory.sh
+holes          120   python3 /tests/holes.py
 store-git      150   disk /tests/on-disk.sh /tests/git.sh
 store-node     120   disk /tests/on-disk.sh node /tests/node.js
 fuzz           120   python3 /tests/fuzz.py 45

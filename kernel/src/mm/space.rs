@@ -569,17 +569,20 @@ impl Space {
         i.split(old + old_len);
         let mut a = i.areas.get(&old).unwrap().clone();
         let keep = old_len.min(new_len);
-        let mut moved = Vec::new();
+        // First all tables, because nothing may go wrong half way.
+        let mut enough = true;
+        i.pt.each(old, old + keep, |va, _| enough = enough && i.pt.entry(va - old + new).is_some());
+        if !enough {
+            return Err(ENOMEM);
+        }
         // At its new place a page counts as not written yet.
         let watched = a.watched();
         i.pt.each(old, old + keep, |va, e| {
-            moved.push((va - old + new, if watched { pte::user(pte::addr(*e), a.prot, false) } else { *e }));
-            *e = 0;
+            let was = core::mem::take(e);
+            *i.pt.entry(va - old + new).expect("made just now") = if watched { pte::user(pte::addr(was), a.prot, false) } else { was };
         });
         arch::tlb_flush(i.pt.root, old, old + keep);
-        for (va, e) in moved {
-            *i.pt.entry(va).ok_or(ENOMEM)? = e;
-        }
+        arch::tlb_added();
         if old_len > 0 {
             i.unmap(old, old + old_len);
         }

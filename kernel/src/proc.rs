@@ -2,7 +2,8 @@
 use crate::arch::{self, TrapFrame};
 use crate::errno::*;
 use crate::fs::{Dentry, FdTable, Place, Stat};
-use crate::mm::frame::{self, Frame};
+use crate::mm::frame::Frame;
+use crate::mm::heap;
 use crate::mm::space::Space;
 use crate::mm::user;
 use crate::sched::{self, State};
@@ -216,7 +217,7 @@ pub struct Thread {
     pub used: Var<u64>,
     pub started: Var<u64>,
     // processor state
-    pub stack: usize,
+    stack: usize, // its lowest address
     pub ksp: Var<usize>,
     pub fpu: Frame,
     pub fpu_cpu: Var<usize>, // where its registers were loaded last
@@ -355,10 +356,10 @@ impl Thread {
         self.dying.get() || self.proc.stopped.get().is_some() || (self.attention.get() && signal::waiting(self))
     }
     pub fn stack_top(&self) -> usize {
-        arch::phys_to_virt(self.stack) + STACK_SIZE
+        self.stack + STACK_SIZE
     }
     pub fn check_stack(&self) {
-        let p = arch::phys_to_virt(self.stack) as *const u64;
+        let p = self.stack as *const u64;
         assert!(unsafe { *p } == CANARY, "kernel stack overflow in thread {}", self.tid.get());
     }
 }
@@ -366,7 +367,7 @@ const CANARY: u64 = 0x5afe_57ac_5afe_57ac;
 impl Drop for Thread {
     fn drop(&mut self) {
         self.check_stack();
-        frame::free_block(self.stack, STACK_ORDER);
+        heap::free_block(self.stack, STACK_ORDER);
     }
 }
 
@@ -410,8 +411,8 @@ fn new_pid() -> i32 {
     }
 }
 fn new_stack() -> Res<usize> {
-    let s = frame::alloc_block(STACK_ORDER).ok_or(ENOMEM)?;
-    unsafe { *(arch::phys_to_virt(s) as *mut u64) = CANARY };
+    let s = heap::block(STACK_ORDER).ok_or(ENOMEM)?;
+    unsafe { *(s as *mut u64) = CANARY };
     Ok(s)
 }
 fn new_process(pid: i32, limits: [(u64, u64); 16]) -> Process {

@@ -6,6 +6,9 @@ use core::ptr;
 
 const MAX_ORDER: usize = 19; // 1 GB blocks
 const HOT: usize = 256;
+/// References to what is not the allocator's to give: the kernel, the program
+/// image, holes.
+const NEVER: u32 = 1 << 31;
 
 #[derive(Clone, Copy)]
 struct Info {
@@ -98,7 +101,7 @@ pub fn init(ranges: &[(usize, usize)], top: usize) {
         a.info = core::slice::from_raw_parts_mut(phys_to_virt(table) as *mut Info, frames);
     }
     for i in a.info.iter_mut() {
-        i.refs = 1; // whatever is not handed out below is never freed
+        i.refs = NEVER;
     }
     for &(s, e) in ranges {
         add(if s == big.0 { table + need } else { s }, e);
@@ -147,7 +150,8 @@ pub fn alloc_block(order: usize) -> Option<PhysAddr> {
 }
 pub fn free_block(pa: PhysAddr, order: usize) {
     let a = A.get();
-    debug_assert!(a.info[pa / PAGE].free_order == 0, "double free");
+    let i = a.info[pa / PAGE];
+    assert!(i.refs == 0 && i.free_order == 0, "frame {:#x} given back wrongly: {:#x} references, order {}", pa, i.refs, i.free_order);
     if order == 0 {
         if a.nhot == HOT {
             for _ in 0..HOT / 2 {
@@ -167,7 +171,7 @@ pub struct Frame(PhysAddr);
 impl Frame {
     pub fn new() -> Option<Frame> {
         // Keep a reserve so that the kernel's own heap does not run dry.
-        if free_pages() < 1024 {
+        if free_pages() < (total_pages() / 256).clamp(1024, 65536) {
             return None;
         }
         let pa = alloc_block(0)?;
@@ -229,6 +233,7 @@ impl Drop for Frame {
     fn drop(&mut self) {
         let Some(i) = A.get().info.get_mut(self.0 / PAGE) else { return };
         i.refs -= 1;
+        assert!(i.refs != NEVER - 1, "frame {:#x} was not ours to give back", self.0);
         if i.refs == 0 {
             free_block(self.0, 0);
         }

@@ -355,6 +355,13 @@ fn new_number() -> u64 {
         }
     }
 }
+pub fn kernel_tables() -> usize {
+    FINAL.get()
+}
+/// All processors forget everything, the kernel's own memory included.
+pub fn forget_all() {
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+}
 pub fn use_root(root: usize) {
     if smp::me().root.replace(root) == root {
         return;
@@ -743,6 +750,7 @@ extern "C" fn arm_start(tree: usize, loaded: usize) -> ! {
         *ROOT.get() = Some(pt);
         use_root(EMPTY.get());
         space::init();
+        crate::mm::patch::init();
         clocks_init();
         let img = core::slice::from_raw_parts(phys_to_virt(image) as *const u8, end - image);
         crate::start(crate::Boot { cmdline: alloc::string::String::from_utf8_lossy(&line[..len]).into_owned(), image: img })

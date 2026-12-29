@@ -162,6 +162,7 @@ fn meminfo() -> String {
         ("SwapFree", 0),
         ("Dirty", 0),
         ("Shmem", 0),
+        ("VmallocUsed", crate::mm::patch::USED.get() * 4),
         ("Slab", *crate::mm::heap::USED.get() / 1024),
         ("CommitLimit", t),
         ("Committed_AS", 0),

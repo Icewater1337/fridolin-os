@@ -3,6 +3,7 @@
 pub mod frame;
 pub mod heap;
 pub mod pagetable;
+pub mod patch;
 pub mod space;
 pub mod user;
 
