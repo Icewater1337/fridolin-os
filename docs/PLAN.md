@@ -1,8 +1,10 @@
 # Plan: a native OS for fridolin
 
-28 December 2026. Status: **milestone 0 passed**, on x86-64 and on ARM. M1 has
-not begun. Started on this day, for one PC model (GMKtec EVO-X1 Pro) and for
-virtual machines. The FrIDE side is a plan of its own (FRIDE-BUCKETS.md).
+29 December 2026. Status: **milestone 0 passed**, on x86-64 and on ARM. M1 is
+built and tested; one of its three conditions is still open, a login with a real
+account (see "Milestone 1: the result"). Started on 28 December 2026, for one PC
+model (GMKtec EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its
+own (FRIDE-BUCKETS.md).
 
 ## The short version
 
@@ -92,32 +94,120 @@ more memory are in use than before, 27 MB of them files the runs left behind.
 
 | Gap | Matters when |
 | --- | --- |
-| One processor only. The kernel's locks are made for that | M1, see below |
-| Files live in memory and are gone after switching off | M1 |
-| No network beyond the machine itself | M1 |
-| Random numbers are good enough for tests, not for keys | Before the first real connection, M1 |
 | No debugger interface (`strace`, `gdb`), no extra file attributes, no `io_uring`, no system call filters (`seccomp`) | Refused cleanly. fridolin's sandbox uses `seccomp` on Linux; cells replace it in M2 |
 | Two rare network features: UDP-Lite, extra data on IPv6 packets | Probably never |
 | Processor time is not split into program and kernel time | Cosmetic |
-| Tested with a fake AI server only | M1, with a real account |
 
-**What M1 needs**
+One processor only, files in memory only, no network, weak random numbers: these
+gaps of M0 were closed in M1.
 
-1. **More than one processor, first.** Everything built later depends on how the
-   kernel locks its data, and the PC has 24 threads. Doing it after the file
-   system and network would mean doing those twice.
-2. A random number generator fit for keys, built from a published design.
-3. Drivers for the virtual disk and network card (virtio), found over PCI.
-4. The file system, with shared file memory that is written back: SQLite's
-   write-ahead log needs it.
-5. The network: TCP that copes with loss, IPv4 and IPv6, name lookups, time from
-   the network.
-6. A first program that starts and watches services, in place of today's `init`.
-7. Checks in the style of M0 for each: power cuts, lost and reordered packets,
-   random input.
+## Milestone 1: the result
 
-**Recommendation: go on with M1.** Nothing in M0 failed for a reason that could
-not be fixed.
+The system now has a disk, a network, several processors and a first program that
+runs services. The real fridolin, built from its normal source without any
+change, runs on it as a core: always unpaired, with an empty data folder of its
+own.
+
+| Condition | Result |
+| --- | --- |
+| fridolin's dashboard opens from the Mac | **Yes**, on both processor types: all 19 pages, a changed setting survives a pulled plug and a restart (`make fridolin-check`) |
+| Claude Code answers over the real internet | **Still open: it needs a login with a real account.** Up to there it works: the login page appears, and with a made-up key the real server answers that it is wrong |
+| SQLite survives 10,000 power cuts without a lost confirmed write | **Yes**: 10,000 of 10,000 on ARM, 1,000 more on x86-64 |
+
+| Size and speed | Target | Now |
+| --- | --- | --- |
+| Kernel and our services | under 20 MB | 4 MB |
+| Whole image with Claude Code and tools | under 1.5 GB | 1.34 GB ARM, 1.37 GB x86-64. **FrIDE is not in it yet** |
+| From starting the virtual machine to the open dashboard | under 5 s | 0.5 to 1.4 s on ARM; 1.0 to 3.1 s for x86-64, emulated |
+| Memory in use with fridolin running, beside the image | | about 25 MB |
+
+The program image still lies in memory as a whole. That costs its size in
+memory, and goes away when the system starts from its own disk (M4).
+
+| Check | Result |
+| --- | --- |
+| All 47 checks, 100 runs of Claude Code in a row, x86-64 on GitHub's real AMD processor | 47 of 47 in 530 s, Claude Code 100 of 100 |
+| All 47 checks, x86-64 emulated on the Mac | 47 of 47 in 444 s |
+| All 47 checks, ARM on the Mac | 47 of 47 in 362 s |
+| Our TCP with a real Linux at the other end, over a cable that loses, repeats, delays, damages and makes up packets, both directions | passes |
+| Voice conversion, encrypted backup and restore, live copy of a database, keys: the tools fridolin calls | pass |
+| The checks that had failed by chance, 60 times each in five pairings, on four different real processors (AMD and Intel) | 300 of 300 |
+| About 50,000 connections and datagrams one after the other | no memory lost |
+| Two attacks by random input, longer than usual | pass: 372,324 programs with 400 random calls each in 10 minutes on 4 processors; 5 minutes of random packets |
+
+**How it is built, in short**
+
+- **Processors.** One lock around the kernel. Programs run on all processors at
+  the same time, the kernel itself on one at a time. That is simple and safe; it
+  will cost speed when many programs do nothing but kernel calls at once. Finer
+  locks come when a measurement says so.
+- **Random numbers.** ChaCha20 with a key that is replaced after each use, fed
+  from the processor's source and the virtual one. No number can be worked out
+  from later ones.
+- **File system:** [DISK.md](DISK.md). **Network:** [NETWORK.md](NETWORK.md).
+- **The first program** (`init/`) gets addresses by DHCP, sets the clock by the
+  middle one of three servers' answers, opens the data disk (formats it only if
+  it is empty), starts the services in `/etc/system/services` and
+  `/data/system/services`, starts them again when they end, and keeps what they
+  say. `sys` shows and changes all that; `sys off` switches off in order.
+
+**What turned out different**
+
+- **A test partner that is not ours is worth more than any number of our own
+  tests.** Two of our machines talked perfectly to each other with three mistakes
+  in both. QEMU's old TCP and a real Linux showed them ([NETWORK.md](NETWORK.md)).
+- **The first power cut test was too kind.** Its disk answered at once and in
+  order. With random times and any order, one in several hundred cuts lost a
+  confirmed write. The fault is fixed, and the 10,000 cuts are with that disk.
+- **"Is this root?" was the only question the kernel asked.** A program that gave
+  up its rights still had them all, and any user could read the environment of
+  every program, where tokens may be. Now each check asks for the one right it
+  needs. M2 builds on that.
+- **Random input found another way to stop the kernel**, on GitHub's real AMD
+  processor: an impossible address for a new thread's memory. All places that take
+  such an address now have a check of their own (`tests/odd.py`).
+- **That check then found a hole only real processors have.** A program can ask to
+  go on at an address that cannot exist. A real processor refuses that while still
+  in the kernel, but with the program's own settings already in place, so the
+  kernel used an address the program had chosen as its own data. That is a way to
+  take over a machine, not only to stop it. QEMU's emulated processors do not
+  behave so; GitHub's real ones showed it in one of four runs. In others the
+  machine switched itself off without a word, and our check took that for success.
+  Both are fixed: **a check now has to say that it passed.**
+- **Memory full of holes stopped the kernel with 519 MB free.** After long use
+  the free memory is many single pages, and the kernel needed some things in one
+  piece. It now puts such a piece together from single pages (`holes`).
+- **On ARM two programs could mix up their memory**, after some 65,000 programs
+  since the start. ARM marks what it remembers of a program's memory with a
+  number, and there are only that many. When they were given out anew, a sleeping
+  program could share its number with a new one. Found by leaving only 66 numbers;
+  that is a check now (`many-numbers`). x86-64 does not use such numbers.
+- **An overloaded computer finds what a quiet one hides.** On GitHub two test
+  machines with four processors each shared two real ones. One run in thirty then
+  failed: a stop was reported while a thread still ran. The sharper check for that
+  found more: a thread born while its process ended lived on, and whoever waited
+  for the process hung for ever. All of it is fixed and checked (`many`, `calls`).
+
+**Known gaps**, besides those in [DISK.md](DISK.md) and [NETWORK.md](NETWORK.md)
+
+| Gap | Matters when |
+| --- | --- |
+| fridolin's brains refuse to work: their sandbox needs `bubblewrap`, which our kernel cannot run | M2: cells replace it |
+| FrIDE is not installed | Its bucket work is a plan of its own; needed by M3 |
+| The system comes from memory, not from the disk | M4: loader and two system slots |
+| The data disk is not encrypted. A login made in the machine lies readable in its disk file | Before real data is on it: M4 at the latest |
+| One lock around the kernel | When a measurement says so |
+| Voice notes, backups and the site: their tools work, but fridolin did not use them yet, because that needs a brain or an account | M2, while it runs as a node |
+
+**What M2 needs**
+
+1. Cells in the kernel: own process list, own view of files, network rules,
+   limits for memory and processors. Nothing allowed unless granted.
+2. Limits that hold: today one program can take all memory or all processes.
+3. The cell backend in fridolin, as a pull request there.
+4. Hostile programs as the check, besides fridolin's own sandbox tests.
+5. The random input tests for hours, not minutes, also as an ordinary user in a
+   cell.
 
 ## What we take from Capybara
 
@@ -169,6 +259,7 @@ approach works.
 | Walls for brains | Cells: enforced by the kernel | Cheap, start in milliseconds, replace bubblewrap |
 | Walls for FrIDE buckets | Virtual machines running our own kernel | Buckets build and run unknown code. A young kernel will have bugs, and a crash in a bucket must not take WhatsApp down |
 | File system | Our own: never overwrites live data, checksums, snapshots, one volume per cell and bucket ([how it works](DISK.md)) | Snapshots make updates, bucket copies and backups cheap |
+| Network | Our own TCP and IP, version 4 and 6 ([how it works](NETWORK.md)) | From the public standards. Tested against real Linux |
 | Outside code in the kernel | None. Existing parts only above it: cryptography, Tailscale (already inside fridolin), programs from Debian | "From scratch" where it matters, no self-made cryptography |
 
 **Where "from scratch" ends.** Claude Code needs a normal set of programs
@@ -243,8 +334,9 @@ git commit, Python, Node, fake AI server) 100 times in a row, and an
 interactive session works in a terminal. *If it fails for a reason we cannot
 fix, we stop and decide again.*
 
-**M1: disk and network.** Our file system and network stack, on the
-emulator's devices. "What M1 needs" above lists what comes with it.
+**M1: disk and network. Built on 29 December 2026, see the result above.** Our
+file system and network stack, on the emulator's devices, several processors, a
+random number generator fit for keys, a first program that starts services.
 *Done when* fridolin's dashboard opens from the Mac, Claude Code answers over
 the real internet (a person types the login), and SQLite survives 10,000 simulated
 power cuts without a lost confirmed write.

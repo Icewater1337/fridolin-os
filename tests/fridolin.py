@@ -45,9 +45,11 @@ class Machine:
     def expect(self, ok, why): ok or self.fail(why)
     def plug(self):
         os.killpg(self.p.pid, signal.SIGKILL); self.p.wait()
-        try:
-            while True: os.killpg(self.p.pid, 0); time.sleep(.05)   # until really gone
-        except OSError: pass
+        while True: # until really gone: it holds the disk that long
+            try: os.killpg(self.p.pid, 0)
+            except ProcessLookupError: return
+            except PermissionError: pass # macOS says so while it is ending
+            time.sleep(.05)
     def end(self): self.p.wait(200)
 def setting(m, want=None):
     s, b, r = ask("GET", "/api/config"); m.expect(s == 200, f"/api/config: {s} {b[:200]}"); c = json.loads(b); inner = c["config"]
