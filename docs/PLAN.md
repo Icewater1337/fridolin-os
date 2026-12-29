@@ -116,7 +116,7 @@ own.
 
 | Size and speed | Target | Now |
 | --- | --- | --- |
-| Kernel and our services | under 20 MB | 4 MB |
+| Kernel and our services | under 20 MB | 4 MB. With buckets (M3): 9 MB ARM, 10 MB x86-64 |
 | Whole image with Claude Code and tools | under 1.5 GB | 1.34 GB ARM, 1.37 GB x86-64. With FrIDE (M3): 1.41 and 1.45 GB, so little is left |
 | From starting the virtual machine to the open dashboard | under 5 s | 0.5 to 1.4 s on ARM; 1.0 to 3.1 s for x86-64, emulated |
 | Memory in use with fridolin running, beside the image | | about 25 MB |
@@ -304,6 +304,11 @@ kernel once more. What they promise and how they are built: [BUCKETS.md](BUCKETS
   address a machine stopped the whole computer, and a host that quotes a request in its
   answer gave a real login to the bucket. Nine are corrected and have checks; the tenth
   is how FrIDE wants it. So M4 gets such a reading as well.
+- **"It stands still" came a moment too early.** The parent of a stopped program heard of
+  it while the last thread still had its processor, and the time that thread used went on
+  and then back. A check saw it a single time, in a full run on GitHub. A stop is
+  reported now when nothing runs any more, and two checks look at the time to the
+  nanosecond: the kernel before failed one of them in 7 of 12 runs, this one in none.
 - **Machines in machines in machines are slow.** On GitHub ours are the fourth layer.
   Leaving one costs 200 microseconds there instead of 1 or 2. Who waited for the kernel's
   lock left so often that it never got it; a test of 4 s took more than 300. Now a

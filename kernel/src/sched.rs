@@ -300,15 +300,18 @@ const SLACK: u64 = 50_000;
 pub fn block(deadline: Option<u64>) {
     assert!(*HELD.get() == 0, "sleeping with a lock held");
     let timer = deadline.map(|d| time::add(d.saturating_add(SLACK), time::What::Wake(current_arc())));
-    account(current());
-    if current().proc.stopping.get() {
-        crate::proc::stands(&current().proc);
-    }
     // A chain of threads that wake each other inside the kernel would never
     // leave it.
     smp::let_in();
     time::look();
+    // From here to the end of `pick` nobody else gets in. Whoever is told that
+    // the program stands still finds it so, and the time it has used does not
+    // go on, or back, after others have seen it.
+    account(current());
     if current().state.get() == State::Sleeping {
+        if current().proc.stopping.get() {
+            crate::proc::stands(&current().proc);
+        }
         pick();
     }
     if let Some(t) = timer {

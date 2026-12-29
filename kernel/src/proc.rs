@@ -1128,10 +1128,12 @@ fn tell_parent(p: &Arc<Process>) {
     }
     q.child_event.wake();
 }
-/// Tells the parent of a stop as soon as no thread runs any more.
+/// Tells the parent of a stop as soon as no thread runs any more. One that is on
+/// its way to sleep, but still has its processor, asks here itself when it goes.
 pub fn stands(p: &Arc<Process>) {
     let Some(signo) = p.stopped.get().filter(|_| p.stopping.get()) else { return };
-    if p.threads.lock().iter().all(|t| t.state.get() != sched::State::Running) {
+    let gone = |t: &Thread| t.cpu.get().is_none() || core::ptr::eq(t, sched::current());
+    if p.threads.lock().iter().all(|t| t.state.get() != sched::State::Running && gone(t)) {
         p.stopping.set(false);
         tell_stop(p, signo << 8 | 0x7f);
     }

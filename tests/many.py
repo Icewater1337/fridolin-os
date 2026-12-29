@@ -115,6 +115,25 @@ def futexes_between_threads():
         with c:
             while n[1] < k * 4: c.wait_for(lambda: n[0] > n[1], 20) or os._exit(3); n[1] = n[0]
     t = [threading.Thread(target=f) for f in [wait] + [work] * 4]; [x.start() for x in t]; [x.join(30) for x in t]; need(n == [k * 4, k * 4], n)
+def used_by(p): return time.clock_gettime_ns(~p << 3 | 2) # the processor time of a process, to the nanosecond
+OURS = "fridolin-os" in os.uname().version
+@test
+def used_time_never_goes_back():
+    # Threads that sleep and wake all the time, more of them than processors, seen from outside.
+    p = os.fork()
+    if p == 0:
+        def ping(a, b):
+            while True: os.read(a, 1); os.write(b, b"x")
+        for _ in range(len(CPUS)):
+            a, b, c, d = *os.pipe(), *os.pipe(); os.write(b, b"x")
+            threading.Thread(target=ping, args=(a, d)).start(); threading.Thread(target=ping, args=(c, b)).start()
+        time.sleep(60)
+    last = 0; end = clock() + SECONDS; back = []
+    while clock() < end:
+        now = used_by(p)
+        if now < last: back.append(last - now)
+        last = now
+    os.kill(p, 9); os.waitpid(p, 0); need(last > 0); need(not back, f"{len(back)} times, by up to {max(back, default=0)} ns")
 @test
 def signals_reach_running_threads():
     n = 16; m = mmap.mmap(-1, 3 * n * P); to = ctypes.addressof(ctypes.c_char.from_buffer(m))
@@ -126,8 +145,10 @@ def signals_reach_running_threads():
                     for v in range(256): C.memset(to + i * n * P, v, n * P)
             for i in range(3): threading.Thread(target=write, args=(i,)).start()
             burn(60)
-        time.sleep(0.003); t = clock(); os.kill(p, signal.SIGSTOP); need(os.waitpid(p, os.WUNTRACED)[1] >> 8 == signal.SIGSTOP)
-        x = m[:]; time.sleep(0.001); need(x == m[:], "writes while stopped")
+        time.sleep(0.003 + random.random() * 0.01); t = clock(); os.kill(p, signal.SIGSTOP); need(os.waitpid(p, os.WUNTRACED)[1] >> 8 == signal.SIGSTOP)
+        used = used_by(p); x = m[:]; time.sleep(0.001); need(x == m[:], "writes while stopped")
+        # Linux tells the parent a moment before the last thread has left its processor.
+        now = used_by(p); need(now == used or not OURS, f"stopped, but its time went on by {now - used} ns")
         a = sum(os.times()[2:4]); u = open(f"/proc/{p}/stat").read().rsplit(")")[1].split()[11]; time.sleep(0.02); need(open(f"/proc/{p}/stat").read().rsplit(")")[1].split()[11] == u, "runs while stopped")
         os.kill(p, signal.SIGCONT); os.kill(p, signal.SIGKILL); need(os.waitpid(p, 0)[1] == signal.SIGKILL); need(clock() - t < 2, "took too long to end")
 @test
@@ -167,7 +188,7 @@ def everything_at_once():
     l = [os.fork() or child(i) for i in range(4 * len(CPUS))]; need(all(os.waitpid(p, 0)[1] == 0 for p in l))
 
 bad = 0
-for f in TESTS:
+for f in [f for f in TESTS if not sys.argv[2:] or f.__name__ in sys.argv[2:]]:
     sys.stdout.flush(); t = clock()
     try: signal.alarm(300); f(); signal.alarm(0); print("ok   %-40s %5.0f ms" % (f.__name__, (clock() - t) * 1000), flush=True)
     except Exception as e: bad += 1; print("FAIL", f.__name__, repr(e))
