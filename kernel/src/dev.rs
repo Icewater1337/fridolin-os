@@ -3,6 +3,7 @@ pub mod disk;
 pub mod net;
 pub mod pci;
 pub mod virtio;
+pub mod wire;
 
 use crate::errno::*;
 use crate::fs::file::*;
@@ -13,7 +14,7 @@ use crate::tty;
 use alloc::sync::Arc;
 
 /// The small devices, those that are nobody's first: a cell gets only them.
-const SMALL: [(&str, u64, u64); 13] = [
+const SMALL: [(&str, u64, u64); 14] = [
     ("null", 1, 3),
     ("zero", 1, 5),
     ("full", 1, 7),
@@ -27,6 +28,7 @@ const SMALL: [(&str, u64, u64); 13] = [
     ("net", 10, 201),
     ("bucket", 10, 202),
     ("image", 10, 203),
+    ("wire", 10, 204),
 ];
 const NOBODYS: usize = 7;
 /// Makes the names in a /dev.
@@ -56,6 +58,7 @@ pub fn start() {
         match d.kind {
             1 => net::start_virtual(&d),
             2 => disk::start_virtual(&d),
+            3 if crate::arch::inside() => wire::start(&d),
             4 => virtio::ask_for_chance(&d),
             _ => {}
         }
@@ -75,6 +78,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         (10, 201) => Arc::new(crate::net::wire::Control),
         (10, 202) => return crate::arch::bucket::open(),
         (10, 203) => Arc::new(fs::image::Whole),
+        (10, 204) => return wire::open(),
         _ => return Err(ENXIO),
     })
 }

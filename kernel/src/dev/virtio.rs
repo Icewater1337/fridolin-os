@@ -268,7 +268,7 @@ impl Queue {
                 for k in 1..4 {
                     let end = arch::now() + 1_000_000 * k;
                     while arch::now() < end {}
-                    println!("  a moment later: {}, asked {}, page {:#x}: {:x?}", get::<u16>(&self.used, 2), get::<u16>(&self.avail, 2), self.used.pa(), get::<[u32; 8]>(&self.used, 0));
+                    println!("  a moment later: {}, asked {}, pages {:#x} {:#x} {:#x}: {:x?}", get::<u16>(&self.used, 2), get::<u16>(&self.avail, 2), self.table.pa(), self.avail.pa(), self.used.pa(), get::<[u32; 8]>(&self.used, 0));
                 }
                 return None;
             }

@@ -3,18 +3,25 @@ package main
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 )
 
 // The data disk: the first one there is. It has one volume, "data", at /data.
+// In a bucket it has others, see inside.go.
 const dataDisk = "vda"
+
+type place struct{ volume, at string }
+
+var places []place // what is mounted, in this order
 
 func store(command string) error {
 	return os.WriteFile("/dev/store", []byte(command), 0)
 }
 
-func openData() {
+func openData() { openDisk([]place{{"data", "/data"}}) }
+func openDisk(want []place) {
 	if _, err := os.Stat("/dev/" + dataDisk); err != nil {
 		say("no disk: everything is gone after switching off")
 		return
@@ -36,22 +43,34 @@ func openData() {
 			return
 		}
 	}
-	if err := store("create " + dataDisk + ":data"); err != nil && !errors.Is(err, syscall.EEXIST) {
-		say("no volume on the disk: %v", err)
-	}
-	os.MkdirAll("/data", 0o755)
-	if err := store("mount " + dataDisk + ":data /data"); err != nil {
-		say("the disk cannot be used: %v", err)
+	for _, p := range want {
+		v := dataDisk + ":" + p.volume
+		if p.volume == scratch {
+			store("delete " + v) // new each time
+		}
+		if err := store("create " + v); err != nil && !errors.Is(err, syscall.EEXIST) {
+			say("no volume on the disk: %v", err)
+		}
+		os.MkdirAll(p.at, 0o755)
+		if err := store("mount " + v + " " + p.at); err != nil {
+			say("the disk cannot be used: %v", err)
+			continue
+		}
+		places = append(places, p)
 	}
 }
 
+const scratch = "scratch" // the volume for what nobody misses
+
 func closeData() {
-	if !mounted("/data") {
+	if len(places) == 0 {
 		return
 	}
 	os.Chdir("/")
-	if err := store("unmount /data"); err != nil {
-		say("the disk is still in use: %v", err)
+	for _, p := range slices.Backward(places) {
+		if err := store("unmount " + p.at); err != nil {
+			say("the disk is still in use: %v", err)
+		}
 	}
 	if err := store("close " + dataDisk); err != nil {
 		// Everything that was confirmed is safe anyway; so is the rest now.

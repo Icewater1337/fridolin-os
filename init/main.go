@@ -5,9 +5,11 @@
 //	init=/sbin/init args=up,job,ZWNobyBoaQo=     the whole system, then a shell command in base64; off with its result
 //	init=/sbin/init args=job,ZWNobyBoaQo=        only that command: what most checks use
 //	init=/sbin/init args=shell                   only a shell
+//	init=/sbin/init args=bucket                  the inside of a bucket
 //
 // Called by another name it is something else: sys tells the running one what to
-// do, bwrap starts a program in a cell, machine keeps a bucket.
+// do, bwrap starts a program in a cell, machine is one bucket, buckets the
+// service that keeps them, sbx the command for that, sudo only works in one.
 package main
 
 import (
@@ -28,6 +30,12 @@ func main() {
 		os.Exit(cellMain(os.Args[1:]))
 	case "machine":
 		os.Exit(machineMain(os.Args[1:]))
+	case "buckets":
+		os.Exit(bucketsMain(os.Args[1:]))
+	case "sbx":
+		os.Exit(sbxMain(os.Args[1:]))
+	case "sudo":
+		os.Exit(sudoMain(os.Args[1:]))
 	}
 	if os.Getpid() != 1 || filepath.Base(os.Args[0]) == "sys" {
 		os.Exit(ask(os.Args[1:]))
@@ -42,6 +50,9 @@ func main() {
 	}
 	home := "/root"
 	go reap()
+	if len(args) > 0 && args[0] == "bucket" {
+		bucketInside()
+	}
 	if whole {
 		syscall.Sethostname([]byte("fridolin"))
 		openData()
@@ -128,13 +139,14 @@ func init() { children.new = sync.NewCond(&children) }
 
 // start begins a program. Its exit status comes over the channel; killed by a
 // signal counts as 128 and its number.
-func start(args []string, a *os.ProcAttr) (chan int, int, error) {
+func start(args []string, a *os.ProcAttr) (chan int, int, error) { return startAs(args[0], args, a) }
+func startAs(name string, args []string, a *os.ProcAttr) (chan int, int, error) {
 	children.Lock()
 	defer children.Unlock()
 	for children.over {
 		children.new.Wait() // for ever
 	}
-	p, err := os.StartProcess(args[0], args, a)
+	p, err := os.StartProcess(name, args, a)
 	if err != nil {
 		return nil, 0, err
 	}

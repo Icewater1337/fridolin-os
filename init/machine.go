@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -25,8 +28,8 @@ import (
 //
 // Everything the machine says is said by somebody who may want to break out.
 // Each number is read once, looked at, and only then used. And because that can
-// go wrong all the same, this program runs in a cell that has nothing in it: what
-// it needs it gets as open files, never as names.
+// go wrong all the same, this program runs in a cell that has nothing in it: no
+// files, no network, no other programs.
 
 const (
 	slot = 0x4000_0000_0000 // the machine's memory, for us
@@ -47,6 +50,7 @@ const (
 	callOff   = 20
 
 	offRestart = 0x100
+	offAlone   = 0x101 // nobody at the other end of its line
 	bigPage    = 2 << 20
 )
 
@@ -78,11 +82,11 @@ func ioctl(fd int, cmd, arg uintptr) error {
 func numbers(n ...uint64) *[8]uint64 {
 	p := new([8]uint64)
 	copy(p[:], n)
-	places.Store(p, true)
+	still.Store(p, true)
 	return p
 }
 
-var places sync.Map
+var still sync.Map
 
 func mapAt(addr, size uintptr, prot, flags, fd int) error {
 	p, _, e := syscall.Syscall6(syscall.SYS_MMAP, addr, size, uintptr(prot), uintptr(flags|syscall.MAP_FIXED|syscall.MAP_PRIVATE|syscall.MAP_NORESERVE), uintptr(fd), 0)
@@ -341,8 +345,23 @@ func (r *ring) next(seen *uint16) (q task, ok bool) {
 	r.mu.Lock()
 	on := r.on
 	r.mu.Unlock()
-	if !on || uint16(atomic.LoadUint32(r.word(r.avail))>>16) == *seen {
+	if !on {
 		return q, false
+	}
+	now := uint16(atomic.LoadUint32(r.word(r.avail)) >> 16)
+	if now == *seen {
+		return q, false
+	}
+	// More than fits: nobody means that.
+	if now-*seen > r.size {
+		for k := range 4 {
+			fmt.Fprintf(m.console, "bucket: device %d says %d requests after %d: table %#x asked %#x answered %#x: % x, thread %d\n",
+				r.d.kind, now, *seen, r.table, r.avail, r.used_, m.at(r.avail, 16), syscall.Gettid())
+			time.Sleep(time.Millisecond << k)
+			now = uint16(atomic.LoadUint32(r.word(r.avail)) >> 16)
+		}
+		m.broken("its device %d has gone mad", r.d.kind)
+		select {}
 	}
 	e := uint64(*seen % r.size)
 	*seen++
@@ -421,14 +440,62 @@ func (r *ring) wait(seen *uint16) task {
 func (m *machine) chance() {
 	r := m.add(4, 0, nil, 1).rings[0]
 	go func() {
-		random, err := os.Open("/dev/urandom")
-		for seen := uint16(0); err == nil; {
+		for seen := uint16(0); ; {
 			q, n := r.wait(&seen), 0
 			for _, p := range q.in {
-				k, _ := io.ReadFull(random, p[:min(len(p), 4096)])
+				k, _ := rand.Read(p[:min(len(p), 4096)])
 				n += k
 			}
 			r.done(q, n)
+		}
+	}()
+}
+
+// wire is the machine's only way out: a stream of bytes, whose other end is an
+// open file of ours. Without that end the machine is of no use, and ends.
+func (m *machine) wire(fd int) {
+	d := m.add(3, 0, nil, 2)
+	move := func(call uintptr, l [][]byte) int {
+		v := make([]syscall.Iovec, 0, len(l))
+		for _, p := range l[:min(len(l), 1024)] {
+			v = append(v, syscall.Iovec{Base: &p[0], Len: uint64(len(p))})
+		}
+		for len(v) > 0 {
+			n, _, e := syscall.Syscall(call, uintptr(fd), uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)))
+			switch {
+			case e == syscall.EINTR:
+			case e != 0 || n == 0:
+				m.stop(offAlone)
+				return 0
+			default:
+				return int(n)
+			}
+		}
+		return 0
+	}
+	go func() {
+		for r, seen := d.rings[0], uint16(0); ; {
+			q := r.wait(&seen)
+			r.done(q, move(syscall.SYS_READV, q.in))
+		}
+	}()
+	go func() {
+		for r, seen := d.rings[1], uint16(0); ; {
+			q := r.wait(&seen)
+			for len(q.out) > 0 {
+				n := move(syscall.SYS_WRITEV, q.out)
+				if n == 0 {
+					break
+				}
+				for len(q.out) > 0 && n >= len(q.out[0]) {
+					n -= len(q.out[0])
+					q.out = q.out[1:]
+				}
+				if len(q.out) > 0 {
+					q.out[0] = q.out[0][n:]
+				}
+			}
+			r.done(q, 0)
 		}
 	}()
 }
@@ -507,6 +574,11 @@ func (m *machine) transfer(f *os.File, size int64, q task) int {
 
 // ---- the program ----
 
+// It comes in two steps. The first opens all it needs and goes into a cell with
+// nothing in it, as this same program again; there the second makes the machine
+// out of the open files, before it has heard a word from inside.
+const inCell = "-with"
+
 func machineMain(args []string) int {
 	fs := flag.NewFlagSet("machine", flag.ContinueOnError)
 	ram := fs.Uint64("memory", 512, "megabytes")
@@ -514,24 +586,57 @@ func machineMain(args []string) int {
 	line := fs.String("line", "", "options for its kernel")
 	kernel := fs.String("kernel", "/lib/fridolin-os/kernel", "its kernel")
 	disk := fs.String("disk", "", "a file as its disk")
+	wire := fs.Int("wire", -1, "an open file as the line out of it")
+	fd := fs.String(inCell[1:], "", "the open files, for the second step")
 	if fs.Parse(args) != nil {
 		return 2
 	}
-	code, err := runMachine(*ram<<20, *cpus, *line, *kernel, *disk)
+	var err error
+	code := 0
+	if *fd == "" {
+		err = intoCell(args, *ram<<20, *kernel, *disk)
+	} else {
+		var n [4]int
+		if _, err = fmt.Sscanf(*fd, "%d,%d,%d,%d", &n[0], &n[1], &n[2], &n[3]); err == nil {
+			code, err = runMachine(*ram<<20, *cpus, *line, n, *wire)
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "machine: %v\n", err)
 		return 125
 	}
 	return code & 0xff
 }
-func runMachine(ram uint64, cpus int, line, kernel, disk string) (int, error) {
-	bucket, err := os.OpenFile("/dev/bucket", os.O_RDWR, 0)
-	if errors.Is(err, syscall.ENODEV) {
-		return 0, errors.New("this processor cannot run virtual machines here")
-	} else if err != nil {
-		return 0, err
+func intoCell(args []string, ram uint64, kernel, disk string) error {
+	n := []int{-1, -1, -1, -1}
+	for i, f := range []struct {
+		name string
+		how  int
+	}{{"/dev/bucket", os.O_RDWR}, {"/dev/image", os.O_RDONLY}, {kernel, os.O_RDONLY}, {disk, os.O_RDWR}} {
+		if f.name == "" {
+			continue
+		}
+		fd, err := syscall.Open(f.name, f.how, 0) // stays open for the next program
+		if i == 0 && err == syscall.ENODEV {
+			return errors.New("this processor cannot run virtual machines here")
+		} else if err != nil {
+			return fmt.Errorf("%s: %w", f.name, err)
+		}
+		n[i] = fd
 	}
-	m := &machine{bucket: bucket, fd: int(bucket.Fd()), ram: ram, console: os.Stdout, end: make(chan int, 1)}
+	me, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// For the machine's memory, the tables for it, and this program.
+	most := ram + ram/256 + 256<<20
+	return enterCell(append([]string{"--clearenv", "--unshare-net", "--ro-bind", me, "/machine", "--chdir", "/",
+		"--tasks", "100", "--memory", strconv.FormatUint(most, 10), "/machine", inCell, strings.Trim(strings.ReplaceAll(fmt.Sprint(n), " ", ","), "[]")}, args...))
+}
+func runMachine(ram uint64, cpus int, line string, files [4]int, wire int) (int, error) {
+	open := func(i int) *os.File { return os.NewFile(uintptr(files[i]), "") }
+	bucket, image, kernel := open(0), open(1), open(2)
+	m := &machine{bucket: bucket, fd: files[0], ram: ram, console: os.Stdout, end: make(chan int, 1)}
 	if err := ioctl(m.fd, bucketMake, uintptr(cpus)); err != nil {
 		return 0, fmt.Errorf("make: %w", err)
 	}
@@ -540,40 +645,32 @@ func runMachine(ram uint64, cpus int, line, kernel, disk string) (int, error) {
 		return 0, fmt.Errorf("memory: %w", err)
 	}
 	// The program image above it: the very pages the whole system uses.
-	image, err := os.Open("/dev/image")
-	if err != nil {
-		return 0, err
-	}
 	size, err := image.Seek(0, io.SeekEnd)
 	if err != nil {
 		return 0, fmt.Errorf("the size of the image: %w", err)
 	}
 	above := (ram + bigPage - 1) &^ (bigPage - 1)
-	if err := mapAt(slot+uintptr(above), uintptr(size), syscall.PROT_READ|syscall.PROT_EXEC, 0, int(image.Fd())); err != nil {
+	if err := mapAt(slot+uintptr(above), uintptr(size), syscall.PROT_READ|syscall.PROT_EXEC, 0, files[1]); err != nil {
 		return 0, fmt.Errorf("the image: %w", err)
 	}
-	k, err := os.Open(kernel)
+	entry, err := m.load(kernel)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("its kernel: %w", err)
 	}
-	entry, err := m.load(k)
-	k.Close()
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", kernel, err)
-	}
+	kernel.Close()
+	image.Close()
 	info, err := m.describe(line, above, uint64(size))
 	if err != nil {
 		return 0, err
 	}
 	m.chance()
-	if disk != "" {
-		f, err := os.OpenFile(disk, os.O_RDWR, 0)
-		if err != nil {
+	if files[3] >= 0 {
+		if err := m.disk(open(3)); err != nil {
 			return 0, err
 		}
-		if err := m.disk(f); err != nil {
-			return 0, err
-		}
+	}
+	if wire >= 0 {
+		m.wire(wire)
 	}
 	if err := ioctl(m.fd, bucketStart, uintptr(unsafe.Pointer(numbers(entry, info)))); err != nil {
 		return 0, fmt.Errorf("start: %w", err)
