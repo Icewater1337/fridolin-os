@@ -210,19 +210,20 @@ be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
 | Condition | Result |
 | --- | --- |
 | fridolin's sandbox tests pass with cells | **Yes.** Not only those: nearly all of fridolin's own tests, about 2,660, pass inside our system, unchanged |
-| Hostile programs cannot read, signal, reach or exhaust anything outside their cell | **Yes**, for everything we and a second pair of eyes thought of, and for @WALLS@ random programs in cells |
-| A week as a node of a fridolin in use | **Still open**: four steps in [NODE.md](NODE.md). With a test core it works, also for an hour with pulled plugs |
+| Hostile programs cannot read, signal, reach or exhaust anything outside their cell | **Yes**, for everything we and a second pair of eyes thought of, and for 11.6 million random programs in three cells, two hours long |
+| A week as a node of a fridolin in use | **Still open**: four steps in [NODE.md](NODE.md). With a test core it works, also for an hour with pulled plugs and a sleeping computer |
 
 | Check | Result |
 | --- | --- |
-| @CHECKS@ |
+| All checks, x86-64 on a real AMD processor | 60 of 60 in 670 s, Claude Code 100 of 100 in a row. Five earlier versions passed all as well. Two failed one each: once a cell's memory came back late (fixed), once the new check asked for more memory than there is |
+| All checks, ARM | 60 of 60 in 444 s |
 | fridolin's own tests inside our system, ARM | 2,659 passed. Left out: one that reads only source code, one that needs Go in the machine, and one that takes a slow disk for granted and fails on a fast Linux too |
-| @INSIDE@ |
-| A core with two brains, one hostile: ends everything it can, takes all memory, makes endless processes, writes 20 GB | The core answered within 5 ms, the other brain worked on, nothing was left |
-| Five cells want two and a half times the memory there is | A program outside waits 18 ms or less in 98 of 100 cases, once 231 ms |
-| 15,731 cells one after the other; as many at once as possible | 0.6 ms each, no memory lost; 1,023, then a clear refusal |
-| Two machines, core and node, over a Tailscale network of our own (`make fridolin-node`) | Everything a node offers works: commands, files, backup with check and restore, a shell and Claude Code started by the core's brain. After a pulled plug the node is back 6 s after switching on |
-| @LONG@ |
+| The same on x86-64, emulated | 2,659 passed; one of them only on its second try, alone: it allows 0.3 s for what takes 6 there |
+| A core with two brains, one hostile: ends everything it can, takes all memory, makes endless processes, writes 20 GB | The core answered within 3 ms (on the emulated x86-64, once 0.75 s), the other brain worked on, nothing was left |
+| Five cells want two and a half times the memory there is | A program outside waits 25 ms or less in 98 of 100 cases, once 0.27 s |
+| 18,000 cells one after the other; as many at once as possible | 0.5 ms each, no memory lost; 1,023, then a clear refusal |
+| Two machines, core and node, over a Tailscale network of our own (`make fridolin-node`) | Everything a node offers works: commands, files, backup with check and restore, a shell and Claude Code started by the core's brain. After a pulled plug the node is back 6 to 8 s after switching on, after a sleep in 3 s |
+| The same for an hour, ARM: 303 rounds of a command, files and Claude Code, a backup every 20; six times a plug pulled or a machine standing still | Everything came back by itself. No memory lost: what is free, files and programs add up to the same at the end. fridolin's agent takes 100 to 180 MB, worth a look in the week |
 
 **What turned out different**
 
@@ -240,6 +241,12 @@ be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
   whole wall, which found nothing else.
 - **A node's home must not be in its own folder.** fridolin hides that folder, with the
   node's key, from the sessions it runs, and the login of Claude Code with it.
+- **Memory seemed to leak on the node**, 40 MB an hour. It was no leak: names of files and
+  blocks of the file system's trees stayed in memory, up to a limit, but did not go when
+  others needed it. Now they do, and a new check adds up all the memory after each of
+  eight activities: 0 KB missing.
+- **The clock stands still while the Mac sleeps**, and was up to 20 minutes wrong
+  afterwards. Now the machine notices within 5 seconds.
 
 **Known gaps**, besides those in [CELLS.md](CELLS.md)
 
