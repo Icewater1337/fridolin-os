@@ -2,7 +2,7 @@
 # The service that keeps buckets, and its command "sbx" with the words FrIDE uses:
 # what runs in a bucket, what stays, what gets out and what does not.
 import base64, hashlib, http.server, json, os, re, socket, ssl, subprocess, sys, threading, time
-F = "/tmp/buckets"; os.environ["BUCKETS_FOLDER"] = F; T0 = time.monotonic()
+F = "/tmp/buckets"; os.environ["BUCKETS_FOLDER"] = F; T0 = time.monotonic(); T1 = time.time()
 def need(ok, what="", *more):
     if not ok: raise AssertionError(" ".join(map(str, (what,) + more)))
 def sbx(*a, stdin=None, ok=True, text=True):
@@ -99,6 +99,24 @@ def ports():
             except OSError: pass
             time.sleep(.1)
     need([ask("one"), ask("two")] == [b"one", b"two"]); sbx("ports", "one", "--publish", "9000"); need({r["sandbox_port"] for r in json.loads(sbx("ports", "one", "--json"))} == {7788, 9000})
+@test
+def one_that_lies():
+    # Its own root says what it likes on the line. It loses the line and is switched off, and nobody else notices.
+    sh("two", "echo mine > ~/of-two; sync"); deaf = socket.create_server(("127.0.0.1", 0)); port = deaf.getsockname()[1]; sbx("policy", "allow", "network", "--sandbox", "two", f"localhost:{port}")
+    lie = "import json,os,struct,sys,time\nw = open('/dev/wire', 'wb', 0)\ndef part(i, kind, b=b''): w.write(struct.pack('<II', i, kind | len(b) << 8) + b)\nopen_ = lambda i, **k: part(i, 1, json.dumps(k).encode())\n"
+    lies = {"a part without end": "w.write(struct.pack('<II', 2000, 2 | 0xffffff << 8) + bytes(4000))", "a number of ours": "open_(1, do='proxy')\nopen_(3001, do='proxy')",
+            "more than there is room for": f"open_(3000, do='proxy')\npart(3000, 2, b'CONNECT localhost:{port} HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n')\nfor i in range(1000): part(3000, 2, bytes(32768))", "no such kind": "open_(3000, do='proxy')\npart(3000, 99)", "noise": "while True: w.write(os.urandom(4096))"}
+    rss = lambda: next(int(l.split()[1]) for l in open(f"/proc/{D.pid}/status") if l.startswith("VmRSS")) >> 10
+    for what, how in lies.items():
+        subprocess.run(["sbx", "exec", "two", "sudo", "python3", "-c", lie + how + "\ntime.sleep(60)"], capture_output=True, timeout=30)
+        for _ in range(100):
+            if [r["status"] for r in json.loads(sbx("ls", "--json"))] == ["running", "stopped"]: break
+            time.sleep(.1)
+        else: need(False, "still running after", what)
+        need(sh("one", "echo here") == "here\n", what); need(sh("two", "cat ~/of-two") == "mine\n", "after", what)
+    # What is allowed on the line, but asks for things that only the service may ask for, or for a lot.
+    p = subprocess.run(["sbx", "exec", "two", "sudo", "python3", "-c", lie + "for i, d in enumerate(('exec', 'begin', 'connect', 'off', 'time', '', 'proxy')): open_(4000 + 2 * i, do=d, args=['touch', '/tmp/it-got-out'], port=22, now=1)\nfor i in range(3000): open_(5000 + 2 * i, do='proxy'); part(5000 + 2 * i, 2, b'GET http://x')\nfor i in range(3000): part(5000 + 2 * i, 4)\ntime.sleep(1)\nprint('done')"], capture_output=True, timeout=60)
+    need(p.stdout == b"done\n", p); need(not os.path.exists("/tmp/it-got-out") and abs(time.time() - T1 - (time.monotonic() - T0)) < 5); need(sh("one", "echo here") == "here\n" and sh("two", "echo here") == "here\n"); need(rss() < 300, rss(), "MB")
 @test
 def what_stays():
     sh("one", "echo kept > ~/kept; mkdir -p ~/d; head -c 30000000 /dev/zero > ~/d/big"); t = time.monotonic(); sbx("stop", "one"); a = time.monotonic(); need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["stopped", "running"])

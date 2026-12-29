@@ -788,6 +788,9 @@ pub fn inside() -> bool {
 }
 pub fn give_way() {}
 pub fn be_thrifty() {}
+pub fn is_guest() -> bool {
+    false // which matters only to those who have machines
+}
 pub mod bucket {
     use crate::errno::*;
     use crate::fs::file::Ops;

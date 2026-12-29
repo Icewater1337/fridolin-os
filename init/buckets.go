@@ -829,6 +829,15 @@ func (b *bucket) start() (*running, error) {
 		note("%s is off (%v)", p.Name, err)
 		close(r.ended)
 	}()
+	go func() { // a machine that breaks the rules of the line has lost it
+		<-r.line.over
+		select {
+		case <-r.ended:
+		case <-time.After(time.Second):
+			note("%s is switched off: %v", p.Name, r.line.why())
+			c.Process.Kill()
+		}
+	}()
 	fail := func(err error) (*running, error) {
 		c.Process.Kill()
 		<-r.ended

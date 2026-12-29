@@ -106,6 +106,13 @@ func (m *mux) end(err error) {
 	}
 }
 
+// why the line has ended.
+func (m *mux) why() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.err
+}
+
 func (m *mux) listen() {
 	r := bufio.NewReaderSize(m.line, 2*muxPart)
 	var head [8]byte
