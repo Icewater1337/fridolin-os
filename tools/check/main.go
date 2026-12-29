@@ -152,7 +152,7 @@ func main() {
 			// Its end, for where the file is not at hand.
 			b, _ := os.ReadFile(name)
 			l := strings.Split(strings.TrimSpace(string(b)), "\n")
-			for _, x := range l[max(0, len(l)-20):] {
+			for _, x := range l[max(0, len(l)-120):] {
 				fmt.Printf("      | %.300s\n", x)
 			}
 		}()

@@ -52,5 +52,5 @@ py-socket      240   /tests/python.sh -i *UDPLITE* -i *AncillaryUDP6* test_socke
 py-asyncio     240   /tests/python.sh test_asyncio.test_events test_asyncio.test_unix_events test_asyncio.test_selector_events test_asyncio.test_streams test_asyncio.test_subprocess
 py-thread      240   /tests/python.sh test_threading test_thread test_file test_fileio test_largefile test_pathlib test_resource test_time test_wait3 test_wait4 test_stat
 py-io          240   /tests/python.sh test_io
-py-multi       240   /tests/python.sh -m WithProcesses* test_multiprocessing_fork
-py-multi2      240   /tests/python.sh -m WithManager* -m WithThreads* -m Test* test_multiprocessing_fork
+py-multi       240   kernel:dump=120 /tests/python.sh -m WithProcesses* test_multiprocessing_fork
+py-multi2      240   kernel:dump=120 /tests/python.sh -m WithManager* -m WithThreads* -m Test* test_multiprocessing_fork
