@@ -318,10 +318,11 @@ pub fn to_thread(t: &Arc<Thread>, i: Info) {
         sched::poke(t);
     }
 }
-pub fn to_group(pgid: i32, i: Info) -> usize {
+/// `cell` is the only one it reaches, 0 for everywhere.
+pub fn to_group(pgid: i32, i: Info, cell: u16) -> usize {
     let mut n = 0;
     for p in proc::every() {
-        if p.pgid.get() == pgid && p.status.get().is_none() {
+        if p.pgid.get() == pgid && p.status.get().is_none() && (cell == 0 || p.cell_id() == cell) {
             proc::signal_member(&p, i);
             n += 1;
         }

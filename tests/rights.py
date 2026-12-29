@@ -42,6 +42,7 @@ with open(D + "/secret", "w") as f: f.write("x")
 os.chmod(D + "/secret", 0o600)
 
 def user_has_none():
+    adj = "/proc/self/oom_score_adj"; tell(adj, b"5") # what root wrote last is the least an ordinary user may write
     assert caps() == (ALL, ALL, 0); become(1000); assert caps() == (0, 0, 0); s = shown(); assert s["CapEff"] == s["CapPrm"] == 0 and s["CapBnd"] == ALL
     no(lambda: open(D + "/secret"), 13); no(lambda: os.chown(D + "/secret", 1000, 1000)); no(lambda: os.setuid(0)); no(lambda: os.setgid(0)); no(lambda: os.setgroups([0]))
     no(lambda: socket.sethostname("mine")); no(lambda: time.clock_settime(0, time.time())); no(lambda: os.chroot("/tmp")); no(lambda: os.mknod("/tmp/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3)))
@@ -49,7 +50,7 @@ def user_has_none():
     s = socket.socket(); no(lambda: s.bind(("127.0.0.1", 80)), 13); s.bind(("127.0.0.1", 1024))
     no(lambda: os.setpriority(os.PRIO_PROCESS, 0, -5), 13); os.setpriority(os.PRIO_PROCESS, 0, 5); no(lambda: prctl(24, 5))
     assert C.reboot(0) != 0 and ctypes.get_errno() == 1
-    prctl(4, 1); adj = "/proc/self/oom_score_adj"; least = int(open(adj).read()); tell(adj, b"%d" % (least + 9)); tell(adj, b"%d" % least); no(lambda: tell(adj, b"%d" % (least - 1)), 13); no(lambda: tell(adj, b"1001"), 22)
+    prctl(4, 1); tell(adj, b"14"); tell(adj, b"5"); no(lambda: tell(adj, b"4"), 13); no(lambda: tell(adj, b"1001"), 22)
 def root_without_rights():
     "still user 0, but nothing special any more"
     with open(D + "/other", "w") as f: f.write("x")

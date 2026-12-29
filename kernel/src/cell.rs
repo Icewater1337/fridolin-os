@@ -281,6 +281,8 @@ impl Entry {
             p.pgid.set(p.pid);
             let tty = p.tty.lock().take();
             drop(tty);
+        } else if let Some(tty) = &*p.tty.lock() {
+            tty.moves_to(p.cell_id());
         }
     }
 }

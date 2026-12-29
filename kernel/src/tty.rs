@@ -86,6 +86,7 @@ struct State {
     out: Ring, // for the master of a PTY
     held: bool, // output stopped with ^S
     session: i32,
+    side: u16, // the cell of the session's leader: signals reach nobody else then
     group: i32,
     slaves: u32,
     used: bool,
@@ -131,6 +132,7 @@ impl Tty {
                 out: Ring::new(),
                 held: false,
                 session: 0,
+                side: 0,
                 group: 0,
                 slaves: 0,
                 used: false,
@@ -223,18 +225,24 @@ impl Tty {
         }
         true
     }
-    /// A key press arrives from the outside.
-    fn input(&self, bytes: &[u8]) {
+    /// The session's leader is in a cell from now on.
+    pub fn moves_to(&self, cell: u16) {
+        self.s.lock().side = cell;
+    }
+    /// A key press arrives, from the outside or (`by`) from a program in a cell.
+    fn input(&self, bytes: &[u8], by: u16) {
         let mut signals = Vec::new();
+        let side;
         {
             let mut g = self.s.lock();
             let s = &mut *g;
+            side = if by != 0 { by } else { s.side };
             for &c in bytes {
                 self.key(s, c, &mut signals);
             }
         }
         for (g, n) in signals {
-            signal::to_group(g, Info::kernel(n));
+            signal::to_group(g, Info::kernel(n), side);
         }
         self.can_read.wake();
         self.master.wake();
@@ -369,7 +377,7 @@ impl Tty {
         if !held {
             return Err(EIO);
         }
-        signal::to_group(p.pgid.get(), Info::kernel(sig));
+        signal::to_group(p.pgid.get(), Info::kernel(sig), cell::here());
         Err(ERESTART)
     }
     fn set_termios(&self, t: Termios, flush: bool) {
@@ -398,16 +406,17 @@ impl Tty {
         self.can_write.wake();
     }
     fn resize(&self, w: [u16; 4]) {
-        let g = {
+        let here = cell::here();
+        let (g, side) = {
             let mut s = self.s.lock();
             if s.size == w {
                 return;
             }
             s.size = w;
-            s.group
+            (s.group, if here != 0 { here } else { s.side })
         };
         if g > 0 {
-            signal::to_group(g, Info::kernel(signal::SIGWINCH));
+            signal::to_group(g, Info::kernel(signal::SIGWINCH), side);
         }
     }
     /// Makes this the controlling terminal of the caller's session.
@@ -433,6 +442,7 @@ impl Tty {
         {
             let mut s = self.s.lock();
             s.session = p.sid.get();
+            s.side = p.cell_id();
             s.group = p.pgid.get();
         }
         *p.tty.lock() = Some(self.clone());
@@ -440,17 +450,17 @@ impl Tty {
     }
     /// The leader of the session that owned this terminal has ended.
     pub fn session_ends(&self, sid: i32) {
-        let g = {
+        let (g, side) = {
             let mut s = self.s.lock();
             if s.session != sid {
                 return;
             }
             s.session = 0;
-            core::mem::take(&mut s.group)
+            (core::mem::take(&mut s.group), core::mem::take(&mut s.side))
         };
         if g > 0 {
-            signal::to_group(g, Info::kernel(signal::SIGHUP));
-            signal::to_group(g, Info::kernel(signal::SIGCONT));
+            signal::to_group(g, Info::kernel(signal::SIGHUP), side);
+            signal::to_group(g, Info::kernel(signal::SIGCONT), side);
         }
         for p in proc::every() {
             if p.sid.get() == sid {
@@ -459,10 +469,10 @@ impl Tty {
         }
     }
     fn hang_up(&self) {
-        let (sid, g) = {
+        let (sid, g, side) = {
             let mut s = self.s.lock();
             s.master = false;
-            (s.session, s.group)
+            (s.session, s.group, s.side)
         };
         if sid > 0 {
             if let Some(p) = proc::any_process(sid) {
@@ -470,8 +480,8 @@ impl Tty {
                 signal::to_process(&p, Info::kernel(signal::SIGCONT));
             }
             if g > 0 && g != sid {
-                signal::to_group(g, Info::kernel(signal::SIGHUP));
-                signal::to_group(g, Info::kernel(signal::SIGCONT));
+                signal::to_group(g, Info::kernel(signal::SIGHUP), side);
+                signal::to_group(g, Info::kernel(signal::SIGCONT), side);
             }
         }
         self.can_read.wake();
@@ -521,7 +531,8 @@ impl Tty {
                 }
                 let g = s.group;
                 drop(s);
-                user::put(arg, g)?;
+                let seen = proc::all().iter().any(|p| p.pgid.get() == g);
+                user::put(arg, if seen || cell::here() == 0 { g } else { 0 })?;
             }
             0x5410 => {
                 let g: i32 = user::get(arg)?;
@@ -535,7 +546,7 @@ impl Tty {
                 }
                 self.foreground(signal::SIGTTOU)?;
                 let sid = self.s.lock().session;
-                if !proc::every().iter().any(|q| q.pgid.get() == g && q.sid.get() == sid) {
+                if !proc::all().iter().any(|q| q.pgid.get() == g && q.sid.get() == sid) {
                     return Err(EPERM);
                 }
                 self.s.lock().group = g;
@@ -545,7 +556,7 @@ impl Tty {
             0x5412 if cell::here() != 0 => return Err(EPERM),
             0x5412 => {
                 let c: u8 = user::get(arg)?;
-                self.input(&[c]);
+                self.input(&[c], 0);
             }
             0x5413 => {
                 let w = self.s.lock().size;
@@ -606,7 +617,7 @@ pub fn console_input(b: u8) {
     let _all = crate::mm::frame::no_charge();
     let c = CONSOLE.lock().clone();
     if let Some(c) = c {
-        c.input(&[b]);
+        c.input(&[b], 0);
     }
 }
 
@@ -786,7 +797,7 @@ impl Ops for Master {
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
             let n = buf.take(&mut tmp)?;
-            t.input(&tmp[..n]);
+            t.input(&tmp[..n], cell::here());
             done += n;
         }
         Ok(done)

@@ -143,7 +143,7 @@ def inside(v):
 def become(uid): os.setgroups([]); os.setresgid(uid, uid, uid); os.setresuid(uid, uid, uid)
 def cell(*options, run, uid=0, **more):
     base = ["bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/sbin", "/sbin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/tests", "/tests"]
-    more.setdefault("cwd", "/"); return subprocess.Popen([*base, *options, "--", *run], preexec_fn=(lambda: become(uid)) if uid else None, **more)
+    more.setdefault("cwd", "/"); return subprocess.Popen([*base, *options, "--", *run], **{"preexec_fn": (lambda: become(uid)) if uid else None, **more})
 def serve(s, answer):
     def go():
         while True:
@@ -185,6 +185,34 @@ def attack(uid, tty, net):
     quiet(before); assert state(victim.pid) == was and victim.poll() is None; no(lambda: u.recvfrom(9), E.EAGAIN)
     assert open(D + "/ro/file").read() == "keep" and sorted(os.listdir(D + "/ro")) == ["file", "hidden", "masked", "sock", "sub"] and os.listdir(D + "/ro/hidden") == ["there"]
     assert open(D + "/rw/mine").read() == "hello" and os.stat(D + "/rw/mine").st_uid == uid; victim.kill(); victim.wait(); os.kill(other, 9); os.waitpid(other, 0); os.unlink("/dev/shm/cells-test")
+def leading():
+    "the leader of a session goes into a cell with its terminal; others of the session stay outside"
+    ends = pty.openpty(); r, w = os.pipe()
+    def lead():
+        os.setsid(); fcntl.ioctl(ends[1], termios.TIOCSCTTY, 0)
+        if os.fork() == 0:
+            os.setpgid(0, 0); [os.close(x) for x in map(int, os.listdir('/proc/self/fd')) if x not in (0, 1, 2, w) and os.path.exists(f'/proc/self/fd/{x}')]
+            for n in range(1, 32):
+                if n not in (9, 19, 17): signal.signal(n, lambda n, _: os.write(w, b"signal %d\n" % n))
+            os.write(w, b"%d\n" % os.getpid())
+            while True: signal.pause()
+        out = int(os.read(r, 9)); os.write(w, b"%d\n" % out); signal.signal(signal.SIGTTOU, signal.SIG_IGN); fcntl.ioctl(0, termios.TIOCSPGRP, struct.pack("i", out))
+    code = f"""import os, sys, fcntl, termios, struct, signal, time
+out = int(sys.argv[1]) if len(sys.argv) > 1 else 0; got = []
+def ioctl(n, *v): return fcntl.ioctl(0, n, struct.pack(*v))
+assert struct.unpack('i', ioctl(termios.TIOCGPGRP, 'i', 5)) == (0,)
+ioctl(termios.TIOCSWINSZ, 'HHHH', 7, 7, 0, 0)
+for g in range(1, os.getpid() + 9):
+    if g == os.getpid(): continue
+    try: ioctl(termios.TIOCSPGRP, 'i', g); print('group', g)
+    except PermissionError: pass
+for n in (signal.SIGINT, signal.SIGWINCH): signal.signal(n, lambda n, _: got.append(int(n)))
+ioctl(termios.TIOCSPGRP, 'i', os.getpid()); print('ready', flush=True)
+while len(got) < 2: time.sleep(.01)
+print('got', sorted(got), flush=True)"""
+    p = cell(run=["python3", "-c", code], stdin=ends[1], stdout=subprocess.PIPE, text=True, preexec_fn=lead); assert (l := p.stdout.readline()) == "ready\n", l
+    fcntl.ioctl(ends[0], termios.TIOCSWINSZ, struct.pack("HHHH", 9, 9, 0, 0)); os.write(ends[0], b"\x03"); assert (l := p.stdout.readline()) == "got [2, 28]\n", l
+    assert p.wait(5) == 0; time.sleep(.1); out = os.read(r, 999).split(b"\n"); assert len(out) == 2 and out[1] == b"", out; os.kill(int(out[0]), 9); [os.close(x) for x in (*ends, r, w)]
 def posing():
     "a cell listens: those outside must not get to it, and may use the same port"
     code = "import socket,time;s=socket.socket();s.bind(('0.0.0.0',7001));s.listen();u=socket.socket(2,2);u.bind(('0.0.0.0',7001));a=socket.socket(1);a.bind('\\0pose');a.listen();print('on',flush=True);time.sleep(100)"
@@ -222,6 +250,6 @@ def many():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["inside"]: inside(json.loads(sys.argv[2]))
     os.system("cp /usr/bin/id /tmp/suid-id; chmod 4755 /tmp/suid-id")
-    for name, f in (("ordinary user, no network", lambda: attack(1000, False, False)), ("ordinary user, terminal", lambda: attack(1000, True, True)), ("root, terminal", lambda: attack(0, True, False)), ("root", lambda: attack(0, False, True)), ("posing", posing), ("everybody", everybody), ("endings", endings), ("refused", refused), ("many", many)):
+    for name, f in (("ordinary user, no network", lambda: attack(1000, False, False)), ("ordinary user, terminal", lambda: attack(1000, True, True)), ("root, terminal", lambda: attack(0, True, False)), ("root", lambda: attack(0, False, True)), ("leading", leading), ("posing", posing), ("everybody", everybody), ("endings", endings), ("refused", refused), ("many", many)):
         t = time.time(); f(); print(f"{name}: ok ({time.time() - t:.1f} s)", flush=True)
     print("CELLS PASS")
