@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -287,6 +288,7 @@ func runFor(s *stream, w wish, env []string) {
 	}
 	var both sync.WaitGroup
 	said := make(chan struct{}, 1)
+	var busy atomic.Int32 // has something in hand
 	for kind, r := range map[byte]*os.File{partOut: outEnd, partErr: errEnd} {
 		both.Add(1)
 		go func() {
@@ -294,7 +296,10 @@ func runFor(s *stream, w wish, env []string) {
 			b := make([]byte, 32<<10)
 			for {
 				n, err := r.Read(b)
-				if n > 0 && p.put(kind, b[:n]) != nil || err != nil {
+				busy.Add(1)
+				bad := n > 0 && p.put(kind, b[:n]) != nil
+				busy.Add(-1)
+				if bad || err != nil {
 					io.Copy(io.Discard, r) // or the program would wait for ever
 					return
 				}
@@ -316,7 +321,7 @@ func runFor(s *stream, w wish, env []string) {
 			waiting = false
 		case <-said:
 		case <-time.After(300 * time.Millisecond):
-			waiting = false
+			waiting = busy.Load() > 0
 		}
 	}
 	p.put(partEnd, binary.LittleEndian.AppendUint32(nil, uint32(code)))

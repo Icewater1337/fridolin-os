@@ -36,6 +36,11 @@ impl PageTable {
         crate::arch::share_kernel_half(table(root));
         Some(PageTable { root })
     }
+    /// One without the kernel, for a virtual machine. Its entries own nothing.
+    #[cfg(target_arch = "x86_64")]
+    pub fn empty() -> Option<PageTable> {
+        new_table().map(|root| PageTable { root })
+    }
     /// The entry for `va`, if the tables down to it exist.
     pub fn find(&self, va: usize) -> Option<&'static mut u64> {
         let mut t = self.root;

@@ -13,6 +13,8 @@ RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
  && npm pack --silent @anthropic-ai/claude-code-linux-$a@$CLAUDE_VERSION \
  && tar xzf *.tgz && install -m755 package/claude /usr/local/bin/claude \
  && cd / && rm -rf /tmp/c /root/.npm
+# The user in a bucket.
+RUN groupmod -n agent node && usermod -l agent -d /home/agent -c agent node && rm -rf /home/node && install -d -o agent -g agent /home/agent
 
 # ---- the system: what fridolin runs besides, and its user ----
 FROM programs AS system

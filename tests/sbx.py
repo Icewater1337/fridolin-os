@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+# The service that keeps buckets, and its command "sbx" with the words FrIDE uses:
+# what runs in a bucket, what stays, what gets out and what does not.
+import base64, hashlib, http.server, json, os, re, socket, ssl, subprocess, sys, threading, time
+F = "/tmp/buckets"; os.environ["BUCKETS_FOLDER"] = F; T0 = time.monotonic()
+def need(ok, what="", *more):
+    if not ok: raise AssertionError(" ".join(map(str, (what,) + more)))
+def sbx(*a, stdin=None, ok=True, text=True):
+    p = subprocess.run(["sbx", *a], input=stdin if stdin is None or not text else stdin.encode(), stdin=subprocess.DEVNULL if stdin is None else None, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=150)
+    if ok: need(p.returncode == 0, "sbx", a, p.returncode, p.stderr[-600:])
+    return (p.stdout.decode(errors="replace") if text else p.stdout) if ok else p
+def sh(name, script, *a, **k): return sbx("exec", *(["-i"] if k.get("stdin") is not None else []), name, "sh", "-c", script, "x", *a, **k)
+TESTS = []
+def test(f): TESTS.append(f); return f
+
+@test
+def what_fride_asks_first():
+    need(re.search(r"v([0-9]+)\.([0-9]+)\.[0-9]+", sbx("version")).groups() >= ("0", "50"))
+    need({c["name"]: c["status"] for c in json.loads(sbx("diagnose", "--json"))["checks"]} == {"Daemon": "pass", "Authentication": "pass"})
+    r = json.loads(sbx("policy", "ls", "--json"))["rules"]; need([x for x in r if x["scope"] == "global" and x["decision"] == "deny" and x["resources"] == ["**"] and x["status"] == "active"], r)
+    s = {x["key"]: x["value"] for x in json.loads(sbx("settings", "ls", "--json"))}; need(s["ssh.agentForwardingEnabled"] is False and s["claude.chrome"] is False)
+    need(json.loads(sbx("mcp", "ls", "--json")) == [] and json.loads(sbx("ls", "--json")) == [])
+    for bad in (["nonsense"], ["create", "--name", "../x", "shell"], ["create", "--name", "a", "--mount", "/", "shell"], ["exec", "none", "true"], ["policy", "allow", "network", "a.b:1"], ["create", "--name", "socket"]):
+        p = sbx(*bad, ok=False); need(p.returncode != 0 and p.stderr, bad)
+@test
+def two_are_made():
+    for n in ("one", "two"): sbx("create", "--name", n, "--memory", "1024m", "-t", "docker.io/docker/sandbox-templates:claude-code-docker", "--pull", "missing", "--skills", "off", "-p", "7788", "shell")
+    need([(r["name"], r["status"]) for r in json.loads(sbx("ls", "--json"))] == [("one", "stopped"), ("two", "stopped")])
+    t = [threading.Thread(target=lambda n=n: got.__setitem__(n, sh(n, "id -un; echo $HOME; pwd; uname -s"))) for n in ("one", "two")]; got = {}; [x.start() for x in t]; [x.join() for x in t]
+    need(got == {n: "agent\n/home/agent\n/home/agent\nLinux\n" for n in ("one", "two")}, got)
+    need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["running"] * 2)
+@test
+def running_things():
+    p = sbx("exec", "one", "sh", "-c", "echo out; echo err >&2; exit 7", ok=False); need((p.returncode, p.stdout, p.stderr) == (7, b"out\n", b"err\n"), p)
+    p = sbx("exec", "one", "sh", "-c", "kill -9 $$", ok=False); need(p.returncode == 137, p)
+    p = sbx("exec", "one", "no-such-thing", ok=False); need(p.returncode != 0 and b"no-such-thing" in p.stderr, p)
+    big = os.urandom(20 << 20); t = time.monotonic(); back = sbx("exec", "-i", "one", "cat", stdin=big, text=False); need(back == big, "20 MB there and back", len(back), next((i for i in range(0, len(back), 4096) if back[i:i + 4096] != big[i:i + 4096]), None)); t = time.monotonic() - t; print(f"     {40 / t:.0f} MB/s through the line")
+    # Nobody reads what is said; the rest goes on. What stays running does not hold the caller up.
+    hang = subprocess.Popen(["sbx", "exec", "one", "sh", "-c", "yes"], stdout=subprocess.PIPE); time.sleep(.5); need(sh("one", "echo still here") == "still here\n"); hang.kill(); hang.wait()
+    t = time.monotonic(); need(sh("one", "sleep 60 & echo done") == "done\n"); need(time.monotonic() - t < 10, "waited for what stays")
+    t = [threading.Thread(target=lambda i=i: res.append(sh("one", 'echo "$1"; sleep .2', str(i)) == f"{i}\n")) for i in range(20)]; res = []; [x.start() for x in t]; [x.join() for x in t]; need(res == [True] * 20, res)
+    need(sh("one", "sudo -n id -u; sudo sh -c 'echo x > /etc/of-root'; stat -c %U /etc/of-root") == "0\nroot\n")
+@test
+def two_know_nothing_of_each_other():
+    sh("one", "echo secret-of-one > ~/mine; echo x > /tmp/x"); need(sh("two", "ls -A ~ /tmp; cat ~/mine 2>&1; true").find("secret-of-one") < 0)
+    need(sh("two", "ls /data /tmp 2>&1; cat /proc/[0-9]*/cmdline | tr '\\0' ' '").find("buckets") < 0)
+    need(sh("two", "hostname; cat /proc/net/tcp | wc -l").startswith("bucket\n")); need(not os.path.exists("/home/agent/mine"))
+@test
+def the_way_out():
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do_GET(s):
+            n = int(s.headers.get("Content-Length") or 0); body = s.rfile.read(n)
+            b = json.dumps({"path": s.path, "method": s.command, "auth": s.headers.get("Authorization"), "token": s.headers.get("Private-Token"), "sum": hashlib.sha256(body).hexdigest()}).encode()
+            s.send_response(200); s.send_header("Content-Length", str(len(b))); s.end_headers(); s.wfile.write(b)
+        do_POST = do_GET
+        def log_message(*a): pass
+    plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); port = plain.server_address[1]; threading.Thread(target=plain.serve_forever, daemon=True).start()
+    safe = http.server.ThreadingHTTPServer(("127.0.0.1", 443), H); c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain("/tmp/srv.pem"); safe.socket = c.wrap_socket(safe.socket, server_side=True); threading.Thread(target=safe.serve_forever, daemon=True).start()
+    url = f"http://host.docker.internal:{port}/a?b=c"; get = 'curl -sS -m 20 -w " %{http_code}" "$@" 2>&1; true'
+    need("403" in sh("one", get, url), "nothing is allowed at first"); need("may not reach" in sh("one", get, url))
+    need("Could not resolve" in sh("one", "curl -sS -m 5 --noproxy '*' http://example.com 2>&1; true"), "past the proxy")
+    need("" == sh("one", "ls /sys/class/net 2>/dev/null | grep -v lo; true"))
+    sbx("policy", "allow", "network", "--sandbox", "one", f"localhost:{port},localhost:443")
+    r = json.loads(sbx("policy", "ls", "--json"))["rules"]; mine = [x for x in r if x["scope"] == "sandbox:one"]; need([x["resources"] for x in mine] == [[f"localhost:{port}"], ["localhost:443"]] and all(x["editable"] and x["decision"] == "allow" for x in mine), r)
+    o = sh("one", get, url); need(o.endswith("200") and '"/a?b=c"' in o, o); need("403" in sh("two", get, url), "a rule of one counts for two")
+    big = os.urandom(5 << 20); o = sh("one", 'head -c 5242880 /dev/urandom > /tmp/b; sha256sum < /tmp/b; ' + get, "-T", "/tmp/b", "-X", "POST", url); need(o.split()[0] in o.split("\n", 1)[1], o)
+    # Encrypted: end to end without a login ...
+    s = "https://host.docker.internal/x"; o = sh("one", get, "-k", s); need(o.endswith("200") and "null" in o, o); need("issuer" not in o)
+    who = "echo | openssl s_client -proxy 127.0.0.1:3128 -connect localhost:443 2>/dev/null | grep -i issuer; true"; need("this bucket" not in sh("one", who))
+    # ... and opened for the hosts of one, where the real one takes the place of the stand-in.
+    open("/tmp/login", "w").write("the-real-one\n"); sbx("secret", "set-custom", "--sandbox", "one", "--host", "localhost", "--placeholder", "fride-guarded-0123456789", "--command", "cat /tmp/login")
+    l = json.loads(sbx("secret", "ls", "--sandbox", "one", "--json")); need(l == {"secrets": [], "custom_secrets": [{"targets": ["localhost"], "placeholder": "fride-guarded-0123456789"}]}, l); need(json.loads(sbx("secret", "ls", "-g", "--json"))["custom_secrets"] == [])
+    need("this bucket" in sh("one", who)); o = sh("one", get, "-H", "Authorization: Bearer fride-guarded-0123456789", "-H", "PRIVATE-TOKEN: fride-guarded-0123456789", s.replace("host.docker.internal", "localhost"), "--noproxy", ""); need('"Bearer the-real-one"' in o and '"token": "the-real-one"' in o, o)
+    o = sh("one", get, "-u", "x:fride-guarded-0123456789", "https://localhost/", "--noproxy", ""); need(base64.b64encode(b"x:the-real-one").decode() in o, o)
+    open("/tmp/login", "w").write("a-renewed-one\n"); time.sleep(2.2); o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", "https://localhost/", "--noproxy", ""); need("token a-renewed-one" in o, o)
+    o = sh("one", get, "-H", "Authorization: token fride-guarded-0123456789", url); need("fride-guarded" in o, "a login went out in the clear", o)
+    for n in ("one", "two"): need("a-renewed-one" not in sh(n, "env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'; cat /etc/ssl/bucket.crt"), "the real one is in the bucket")
+    # Another name inside than outside, and a rule that goes away with a connection open.
+    o = sh("one", get, "-H", "Host: github.com", "https://localhost/", "--noproxy", ""); need("421" in o, o)
+    slow = subprocess.Popen(["sbx", "exec", "one", "python3", "-c", f"import socket,time; s=socket.create_connection(('127.0.0.1',3128)); s.sendall(b'CONNECT localhost:{port} HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); print(s.recv(99)[:12], flush=True); print(len(s.recv(99)), flush=True)"], stdout=subprocess.PIPE); need(b"200" in slow.stdout.readline())
+    sbx("policy", "rm", "network", "--sandbox", "one", "--id", mine[0]["id"], "--force"); need(slow.stdout.readline() == b"0\n", "an open connection outlives its rule"); slow.wait(20); need("403" in sh("one", get, url))
+    sbx("secret", "rm", "--placeholder", "fride-guarded-0123456789", "--sandbox", "one", "-f"); need("this bucket" not in sh("one", who))
+    sbx("policy", "allow", "network", "--sandbox", "one", "this-machine.test:80"); need("this computer" in sh("one", get, "http://this-machine.test/"), "a name that points here")
+@test
+def ports():
+    port = lambda n: next(r["host_port"] for r in json.loads(sbx("ports", n, "--json")) if r["sandbox_port"] == 7788 and r["host_ip"] == "127.0.0.1")
+    for n in ("one", "two"): subprocess.Popen(["sbx", "exec", n, "python3", "-c", f"import http.server,os; os.makedirs('/tmp/w',exist_ok=True); os.chdir('/tmp/w'); open('who','w').write('{n}'); http.server.test(http.server.SimpleHTTPRequestHandler, port=7788, bind='0.0.0.0')"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def ask(n):
+        for _ in range(100):
+            try:
+                s = socket.create_connection(("127.0.0.1", port(n)), 5); s.sendall(b"GET /who HTTP/1.0\r\n\r\n"); b = b""
+                while d := s.recv(4096): b += d
+                if b: return b.rsplit(b"\r\n", 1)[-1]
+            except OSError: pass
+            time.sleep(.1)
+    need([ask("one"), ask("two")] == [b"one", b"two"]); sbx("ports", "one", "--publish", "9000"); need({r["sandbox_port"] for r in json.loads(sbx("ports", "one", "--json"))} == {7788, 9000})
+@test
+def what_stays():
+    sh("one", "echo kept > ~/kept; mkdir -p ~/d; head -c 30000000 /dev/zero > ~/d/big"); t = time.monotonic(); sbx("stop", "one"); a = time.monotonic(); need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["stopped", "running"])
+    b = time.monotonic(); need(sh("one", "cat ~/kept ~/mine; stat -c %s ~/d/big; ls /tmp") == "kept\nsecret-of-one\n30000000\n"); print(f"     switched off in {a - t:.1f} s, on in {time.monotonic() - b:.1f} s")
+    # The keeper of one is killed: the other does not notice, and what was safe is there.
+    sh("one", "echo safe > ~/safe; sync"); pid = [l.split()[0] for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.split("\n") if "/buckets/one/disk" in l]; need(len(pid) == 1, pid); os.kill(int(pid[0]), 9); time.sleep(.5)
+    need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["stopped", "running"]); need(sh("two", "echo here") == "here\n"); need(sh("one", "cat ~/safe ~/kept") == "safe\nkept\n")
+    sbx("rm", "-f", "one"); need([r["name"] for r in json.loads(sbx("ls", "--json"))] == ["two"]); need(not os.path.exists(F + "/one")); sbx("create", "--name", "one", "--memory", "1024m", "shell"); need(sh("one", "ls ~") == "", "a new one of the same name")
+@test
+def the_service_starts_anew():
+    global D
+    D.terminate(); need(D.wait(60) == 0); D = service(); need([(r["name"], r["status"]) for r in json.loads(sbx("ls", "--json"))] == [("one", "stopped"), ("two", "stopped")]); need(sh("two", "echo again") == "again\n")
+    D.kill(); D.wait(); time.sleep(1); left = [l for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.split("\n") if "-wire" in l and "machine" in l]; need(not left, "machines without a keeper", left); D = service(); need(sh("two", "echo again") == "again\n")
+
+def service():
+    p = subprocess.Popen(["/lib/fridolin-os/buckets", "-folder", F], stdout=open("/tmp/buckets.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, SSL_CERT_FILE="/tmp/srv.pem"))
+    for _ in range(200):
+        if os.path.exists(F + "/socket") and subprocess.run(["sbx", "version"], capture_output=True).returncode == 0: return p
+        time.sleep(.05)
+    raise AssertionError("the service does not start")
+subprocess.run("openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem -out /tmp/c.pem -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null && cat /tmp/k.pem /tmp/c.pem > /tmp/srv.pem; echo 127.0.0.1 this-machine.test >> /etc/hosts", shell=True, check=True)
+D = service(); bad = 0
+for f in TESTS:
+    if len(sys.argv) > 1 and f.__name__ not in sys.argv[1:]: continue
+    t = time.monotonic()
+    try: f(); print(f"ok   {f.__name__:32} {(time.monotonic() - t) * 1000:6.0f} ms", flush=True)
+    except BaseException as e:
+        bad += 1; print("FAIL", f.__name__, type(e).__name__, str(e)[:1500], flush=True); print(open("/tmp/buckets.log").read()[-1500:]); [print(n, open(f"{F}/{n}/log").read()[-1200:]) for n in ("one", "two") if os.path.exists(f"{F}/{n}/log")]; break
+D.terminate(); D.wait(60)
+print("SBX FAIL" if bad else "SBX PASS", f"{time.monotonic() - T0:.0f} s"); sys.exit(bool(bad))

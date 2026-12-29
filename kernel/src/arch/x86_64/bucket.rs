@@ -12,6 +12,7 @@ use super::svm::{self, at, exit, Block};
 use super::*;
 use crate::fs::file::{File, Ops};
 use crate::mm::frame::Frame;
+use crate::mm::pagetable::PageTable;
 use crate::mm::user;
 use crate::time::{self, Alarm, TimerId, What};
 use crate::wait::{self, WaitQueue};
@@ -55,7 +56,7 @@ const GP: u64 = 13;
 pub struct Machine {
     space: u64, // of the program
     their_root: usize,
-    _root: Frame, // the machine's first table: only the entry for the slot
+    tables: PageTable, // what the machine has of the program's memory, see `fault`
     changes: Var<u64>, // counts what processors have to forget
     cpus: Vec<Arc<Vcpu>>,
 }
@@ -151,13 +152,15 @@ fn host() -> Res<&'static mut Host> {
 }
 
 // ---- memory ----
-/// Something changed in the page tables of a program: `tlb_flush`. Machines are
-/// out by the time the others are asked to forget; on their way back in they
-/// take a new number, under which nothing is remembered.
+/// Something changed in the page tables of a program: `tlb_flush`. Its machine
+/// loses what it has of that, and gets it anew when it needs it. The processors
+/// are out by the time they are asked to forget; on their way back in they take a
+/// new number, under which nothing is remembered.
 #[inline]
 pub fn forget(root: usize, start: usize, end: usize) {
     if end > SLOT && start < SLOT + SIZE {
         for m in ALL.get().iter().filter_map(|w| w.upgrade()).filter(|m| m.their_root == root) {
+            m.tables.each(start.max(SLOT) - SLOT, end.min(SLOT + SIZE) - SLOT, |_, e| *e = 0);
             m.changes.set(m.changes.get() + 1);
         }
     }
@@ -195,15 +198,12 @@ impl Machine {
             return Err(EINVAL);
         }
         let s = sched::current().space().ok_or(EINVAL)?;
-        // The tables below that one entry are there from now on, and stay until
-        // the program is gone. Its own processor never runs what lies there.
+        // The program's own processor never runs what lies there.
         s.inner.lock().pt.entry(SLOT).ok_or(ENOMEM)?;
-        let first = unsafe { &mut (*(phys_to_virt(s.root) as *mut [u64; 512]))[SLOT >> 39] };
-        *first |= pte::NX;
-        let root = Frame::zeroed().ok_or(ENOMEM)?;
-        unsafe { *(root.ptr() as *mut u64) = *first & !pte::NX };
-        let cpus = (0..cpus).map(|i| Vcpu::new(i, &root)).collect::<Res<Vec<_>>>()?;
-        let m = Arc::new(Machine { space: s.id, their_root: s.root, _root: root, changes: Var::new(1), cpus });
+        unsafe { (*(phys_to_virt(s.root) as *mut [u64; 512]))[SLOT >> 39] |= pte::NX };
+        let tables = PageTable::empty().ok_or(ENOMEM)?;
+        let cpus = (0..cpus).map(|i| Vcpu::new(i, tables.root)).collect::<Res<Vec<_>>>()?;
+        let m = Arc::new(Machine { space: s.id, their_root: s.root, tables, changes: Var::new(1), cpus });
         ALL.get().retain(|w| w.strong_count() > 0);
         ALL.get().push(Arc::downgrade(&m));
         Ok(m)
@@ -395,7 +395,13 @@ impl Machine {
         }
         None
     }
-    /// It touched memory that is not there, or not like that.
+    /// It touched memory that is not there, or not like that. What the program has
+    /// there, the machine gets into tables of its own.
+    ///
+    /// Using the program's tables for both would be simpler, and right by the
+    /// manual. But where we are a guest ourselves, Linux's KVM guards the tables of
+    /// machines against writing; it takes our processor's way through them for
+    /// that, and then the program read an entry of a table instead of its data.
     fn fault(&self, v: &Vcpu, info: u64, address: usize) -> Option<[u64; 5]> {
         let want = if info & 2 != 0 {
             space::W
@@ -409,13 +415,35 @@ impl Machine {
         }
         let r = if address < SIZE { space::serve(SLOT + address, want) } else { Err(space::Fault::NotMapped) };
         match r {
-            Ok(()) => None,
+            Ok(()) => {
+                if !self.show(address) {
+                    proc::out_of_memory();
+                }
+                None
+            }
             Err(space::Fault::NoMemory) => {
                 proc::out_of_memory();
                 None
             }
             Err(_) => Some([OUTSIDE, info, address as u64, v.block.get(at::RIP), 0]),
         }
+    }
+    /// Takes over what the program has at this address and around it.
+    fn show(&self, address: usize) -> bool {
+        const AROUND: usize = 16 * PAGE;
+        let Some(s) = sched::current().space() else { return true };
+        let i = s.inner.lock();
+        let from = SLOT + (address & !(AROUND - 1));
+        let mut enough = true;
+        i.pt.each(from, from + AROUND, |va, e| {
+            if *e & 1 != 0 && enough {
+                match self.tables.entry(va - SLOT) {
+                    Some(t) => *t = *e,
+                    None => enough = false,
+                }
+            }
+        });
+        enough
     }
     /// What the processor says about itself: what is there, without what a
     /// machine cannot have.
@@ -510,7 +538,7 @@ impl Machine {
     }
 }
 impl Vcpu {
-    fn new(id: usize, root: &Frame) -> Res<Arc<Vcpu>> {
+    fn new(id: usize, root: usize) -> Res<Arc<Vcpu>> {
         let page = || Frame::zeroed().ok_or(ENOMEM);
         let block = Block::new().ok_or(ENOMEM)?;
         // Everything that could change something outside of the machine.
@@ -522,7 +550,7 @@ impl Vcpu {
         block.set(at::IO_MAP, MAPS.get() as u64);
         block.set(at::MSR_MAP, (MAPS.get() + 4 * PAGE) as u64);
         block.set(at::NESTED, 1u64);
-        block.set(at::NESTED_ROOT, root.pa() as u64);
+        block.set(at::NESTED_ROOT, root as u64);
         block.set(at::PAT, 0x0007_0406_0007_0406u64);
         let v = Vcpu {
             id,
