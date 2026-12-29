@@ -13,13 +13,16 @@ const HOT: usize = 256;
 /// References to what is not the allocator's to give: the kernel, the program
 /// image, holes.
 const NEVER: u32 = 1 << 31;
+/// In a bucket: the machine below has the memory of this free block, all but its
+/// first page, where the links are.
+const GIVEN: u8 = 1;
 
 #[derive(Clone, Copy)]
 struct Info {
     refs: u32,
     owner: u16,     // the cell that pays for this frame, 0 if none does
     free_order: u8, // order + 1 when this frame heads a free block
-    class: u8,      // of a page the heap hands out in pieces, plus 1
+    class: u8,      // of a page the heap hands out in pieces, plus 1; GIVEN of a free block
 }
 /// The same for a page of the heap. Nobody counts references to those.
 #[repr(C)]
@@ -55,13 +58,17 @@ struct Link {
 }
 struct Alloc {
     info: &'static mut [Info],
-    heads: [usize; MAX_ORDER], // physical address of the first free block, 0 = none
+    // Physical address of the first free block, 0 = none. In a bucket there are two
+    // lists: what we have, and what the machine below has got back.
+    heads: [[usize; MAX_ORDER]; 2],
+    had: usize, // free pages in the first list
     free: usize,
     total: usize,
     hot: [usize; HOT], // recently freed single frames
     nhot: usize,
+    giving: (usize, usize, usize), // a block that is being given back: where, order, how far
 }
-static A: Global<Alloc> = Global::new(Alloc { info: &mut [], heads: [0; MAX_ORDER], free: 0, total: 0, hot: [0; HOT], nhot: 0 });
+static A: Global<Alloc> = Global::new(Alloc { info: &mut [], heads: [[0; MAX_ORDER]; 2], had: 0, free: 0, total: 0, hot: [0; HOT], nhot: 0, giving: (0, 0, 0) });
 
 // ---- who pays ----
 /// Pages of each cell, and how many it may have.
@@ -166,57 +173,100 @@ fn link(pa: usize) -> &'static mut Link {
     unsafe { &mut *(phys_to_virt(pa) as *mut Link) }
 }
 impl Alloc {
-    fn push(&mut self, pa: usize, order: usize) {
-        let head = self.heads[order];
+    fn push(&mut self, pa: usize, order: usize, given: u8) {
+        let first = &mut self.heads[given as usize][order];
+        let head = core::mem::replace(first, pa);
         *link(pa) = Link { next: head, prev: 0 };
         if head != 0 {
             link(head).prev = pa;
         }
-        self.heads[order] = pa;
-        self.info[pa / PAGE].free_order = order as u8 + 1;
+        if given == 0 {
+            self.had += 1 << order;
+        }
+        let i = &mut self.info[pa / PAGE];
+        (i.free_order, i.class) = (order as u8 + 1, given);
     }
-    fn unlink(&mut self, pa: usize, order: usize) {
+    /// Says whether it was given back.
+    fn unlink(&mut self, pa: usize, order: usize) -> u8 {
+        let i = &mut self.info[pa / PAGE];
+        i.free_order = 0;
+        let given = core::mem::take(&mut i.class);
         let Link { next, prev } = *link(pa);
         if prev != 0 {
             link(prev).next = next;
         } else {
-            self.heads[order] = next;
+            self.heads[given as usize][order] = next;
         }
         if next != 0 {
             link(next).prev = prev;
         }
-        self.info[pa / PAGE].free_order = 0;
+        if given == 0 {
+            self.had -= 1 << order;
+        }
+        if self.giving.0 == pa {
+            self.giving.0 = 0;
+        }
+        given
     }
     fn alloc(&mut self, order: usize) -> Option<usize> {
-        let mut o = order;
-        while o < MAX_ORDER && self.heads[o] == 0 {
-            o += 1;
-        }
-        if o >= MAX_ORDER {
-            return None;
-        }
-        let pa = self.heads[o];
-        self.unlink(pa, o);
+        let (pa, mut o) = self.heads.iter().find_map(|l| (order..MAX_ORDER).find(|o| l[*o] != 0).map(|o| (l[o], o)))?;
+        let given = self.unlink(pa, o);
         while o > order {
             o -= 1;
-            self.push(pa + (PAGE << o), o);
+            self.push(pa + (PAGE << o), o, given);
         }
         self.free -= 1 << order;
         Some(pa)
     }
-    fn release(&mut self, mut pa: usize, mut order: usize) {
+    fn release(&mut self, mut pa: usize, mut order: usize, mut given: u8) {
         self.free += 1 << order;
         while order + 1 < MAX_ORDER {
             let buddy = pa ^ (PAGE << order);
             if buddy / PAGE >= self.info.len() || self.info[buddy / PAGE].free_order != order as u8 + 1 {
                 break;
             }
-            self.unlink(buddy, order);
+            given &= self.unlink(buddy, order);
             pa = pa.min(buddy);
             order += 1;
         }
-        self.push(pa, order);
+        self.push(pa, order, given);
     }
+}
+/// In a bucket: memory that nobody here needs goes back to the machine below, but
+/// for some that will be wanted soon. In steps, so that nobody waits long for the
+/// lock. Says when to come again.
+#[cfg(target_arch = "x86_64")]
+pub fn give_back(give: impl Fn(PhysAddr, usize)) -> u64 {
+    const LEAST: usize = 4;
+    const STEP: usize = 64 << 20;
+    let a = A.get();
+    while a.nhot > HOT / 4 {
+        a.nhot -= 1;
+        a.release(a.hot[a.nhot], 0, 0);
+    }
+    let mut left = STEP;
+    for _ in 0..512 {
+        if left == 0 {
+            break;
+        }
+        if a.giving.0 == 0 {
+            let Some(o) = (LEAST..MAX_ORDER).rev().find(|o| a.heads[0][*o] != 0) else { return 1_000_000_000 };
+            if a.had < a.total / 32 {
+                return 1_000_000_000;
+            }
+            a.giving = (a.heads[0][o], o, PAGE);
+        }
+        let (b, o, at) = a.giving;
+        let n = left.min((PAGE << o) - at);
+        give(b + at, n);
+        left -= n;
+        a.giving.2 = at + n;
+        if at + n == PAGE << o {
+            a.unlink(b, o);
+            a.push(b, o, GIVEN);
+        }
+    }
+    20_000_000
 }
 
 /// Hands all usable memory to the allocator. `ranges` are free physical
@@ -253,7 +303,7 @@ pub fn add(s: usize, e: usize) {
             a.info[f].refs = 0;
         }
         a.total += 1 << o;
-        a.release(s, o);
+        a.release(s, o, if crate::arch::inside() { GIVEN } else { 0 });
         s += PAGE << o;
     }
 }
@@ -283,7 +333,7 @@ fn take(order: usize) -> Option<PhysAddr> {
     if r.is_none() && a.nhot > 0 {
         while a.nhot > 0 {
             a.nhot -= 1;
-            a.release(a.hot[a.nhot], 0);
+            a.release(a.hot[a.nhot], 0, 0);
         }
         return a.alloc(order);
     }
@@ -301,13 +351,13 @@ pub fn free_block(pa: PhysAddr, order: usize) {
         if a.nhot == HOT {
             for _ in 0..HOT / 2 {
                 a.nhot -= 1;
-                a.release(a.hot[a.nhot], 0);
+                a.release(a.hot[a.nhot], 0, 0);
             }
         }
         a.hot[a.nhot] = pa;
         a.nhot += 1;
     } else {
-        a.release(pa, order);
+        a.release(pa, order, 0);
     }
 }
 

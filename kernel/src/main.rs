@@ -50,8 +50,12 @@ pub fn start(boot: Boot) -> ! {
         syscall::TRACE.set(t.parse().unwrap_or(1));
     }
     fs::init(boot.image);
+    arch::be_thrifty();
     if let Some(n) = option("dump").and_then(|n| n.parse::<u64>().ok()) {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Dump(n))));
+    }
+    if let Some(n) = option("panic").and_then(|n| n.parse::<u64>().ok()) {
+        time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Break)));
     }
     smp::STAY.set(option("stay").and_then(|n| n.parse().ok()).unwrap_or(0));
     let n = option("cpus").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
@@ -67,6 +71,7 @@ impl time::Alarm for Dump {
             let ms = |n: u64| n / 1_000_000;
             println!("processor {}: thread {}, idle {} ms, waited {} ms for the lock", c.id.get(), c.current.get().as_ref().map_or(0, |t| t.tid.get()), ms(sched::idle_ns(c)), ms(c.queued_ns.get()));
         }
+        arch::bucket::tell();
         for p in proc::every() {
             let threads = p.threads.lock().clone();
             for t in threads {
@@ -83,6 +88,14 @@ impl time::Alarm for Dump {
             }
         }
         time::add(time::now() + self.0 * 1_000_000_000, time::What::Ring(self));
+    }
+}
+
+/// `panic=N`: breaks after N seconds, to see what that does to others.
+struct Break;
+impl time::Alarm for Break {
+    fn ring(self: alloc::sync::Arc<Self>) {
+        panic!("asked for");
     }
 }
 

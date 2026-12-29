@@ -478,6 +478,7 @@ func (m *machine) transfer(f *os.File, size int64, q task) int {
 				return
 			}
 			if _, err := do(p, at); err != nil {
+				fmt.Fprintf(os.Stderr, "bucket: disk: %d bytes at %d: %v\n", len(p), at, err)
 				ok = false
 				return
 			}

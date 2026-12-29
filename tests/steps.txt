@@ -53,6 +53,8 @@ memory         120   /tests/memory.sh
 holes          120   python3 /tests/holes.py
 store-git      150   disk /tests/on-disk.sh /tests/git.sh
 store-node     120   disk /tests/on-disk.sh node /tests/node.js
+hostile        150   machines mem=3G python3 /tests/hostile.py 60
+bucket         150   machines mem=4G python3 /tests/bucket.py
 in-shell       100   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- /tests/shell.sh
 in-calls       150   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/calls.py'
 in-many        200   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 3'

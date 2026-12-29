@@ -787,6 +787,7 @@ pub fn inside() -> bool {
     false
 }
 pub fn give_way() {}
+pub fn be_thrifty() {}
 pub mod bucket {
     use crate::errno::*;
     use crate::fs::file::Ops;
@@ -794,4 +795,5 @@ pub mod bucket {
     pub fn open() -> Res<Arc<dyn Ops>> {
         Err(ENODEV)
     }
+    pub fn tell() {}
 }

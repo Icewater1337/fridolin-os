@@ -84,6 +84,8 @@ func main() {
 			if !here {
 				continue
 			}
+			// Shortly before its time is up, it says what everybody is doing.
+			options += " dump=" + strconv.Itoa(max(n-8, 5))
 			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far, machines})
 		}
 	}

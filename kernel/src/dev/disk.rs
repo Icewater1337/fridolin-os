@@ -179,8 +179,12 @@ impl Interrupt for Virtual {
         self.v.reason();
         while let Some((i, _)) = self.q.done() {
             let r = self.running.lock()[i as usize].take();
-            let ok = unsafe { self.heads.ptr().add(32 * i as usize + 16).read_volatile() } == 0;
+            let answer = unsafe { self.heads.ptr().add(32 * i as usize + 16).read_volatile() };
+            let ok = answer == 0;
             if let Some(r) = r {
+                if !ok {
+                    println!("disk: {:?} of {} pages at block {}: answer {:#x}", r.op, r.pages.len(), r.block, answer);
+                }
                 r.done.done(&r, ok);
             }
         }

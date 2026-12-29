@@ -91,7 +91,7 @@ def protection_holds_everywhere():
             if x != y: os._exit(1)
             C.mprotect(a, n * P, 3); k += 1
         stop(); os._exit(0 if k > 20 else 2)
-    need(os.waitpid(r, 0)[1] == 0, "written to while read-only")
+    n = os.waitpid(r, 0)[1] >> 8; need(n != 1, "written to while read-only"); need(n == 0, "too few rounds")
 @test
 def wake_ups_are_not_lost():
     # Two processes hand a byte back and forth, on every pair of processors.

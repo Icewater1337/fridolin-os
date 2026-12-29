@@ -7,6 +7,8 @@
 //! The kernel below answers the first few itself. The others go to the program
 //! that keeps the bucket (`init/machine.go`).
 use super::*;
+use crate::time::Alarm;
+use alloc::sync::Arc;
 
 /// Its name, where processors tell whose machine it is.
 pub const NAME: [u32; 3] = [u32::from_le_bytes(*b"frid"), u32::from_le_bytes(*b"olin"), u32::from_le_bytes(*b"OS b")];
@@ -62,5 +64,21 @@ pub fn flush() {
     if l.1 > 0 {
         call(SAY, virt_to_phys(l.0.as_ptr() as usize) as u64, l.1 as u64, 0);
         l.1 = 0;
+    }
+}
+
+/// Looks now and then for memory that is of no use here.
+struct Thrift;
+impl Alarm for Thrift {
+    fn ring(self: Arc<Self>) {
+        let next = crate::mm::frame::give_back(|a, n| {
+            call(GIVE_BACK, a as u64, n as u64, 0);
+        });
+        crate::time::add(crate::time::now() + next, crate::time::What::Ring(self));
+    }
+}
+pub fn be_thrifty() {
+    if inside() {
+        Arc::new(Thrift).ring();
     }
 }

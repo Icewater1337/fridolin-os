@@ -257,7 +257,19 @@ impl Queue {
     pub fn done(&self) -> Option<(u16, usize)> {
         let seen = self.seen.get();
         let (first, len) = unsafe {
-            if get::<u16>(&self.used, 2) == seen {
+            let now = get::<u16>(&self.used, 2);
+            if now == seen {
+                return None;
+            }
+            // More answers than there are questions: the device is out of its mind,
+            // and nothing it says counts.
+            if now.wrapping_sub(seen) > self.size - self.left.get() {
+                println!("ring {}: {} answers seen, but it says {}, with {} of {} places free", self.index, seen, now, self.left.get(), self.size);
+                for k in 1..4 {
+                    let end = arch::now() + 1_000_000 * k;
+                    while arch::now() < end {}
+                    println!("  a moment later: {}, asked {}, page {:#x}: {:x?}", get::<u16>(&self.used, 2), get::<u16>(&self.avail, 2), self.used.pa(), get::<[u32; 8]>(&self.used, 0));
+                }
                 return None;
             }
             fence(SeqCst);

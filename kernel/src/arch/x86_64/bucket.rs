@@ -61,7 +61,7 @@ pub struct Machine {
 }
 static ALL: Global<Vec<Weak<Machine>>> = Global::new(Vec::new());
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Life {
     Off,
     Halted,
@@ -159,6 +159,32 @@ pub fn forget(root: usize, start: usize, end: usize) {
     if end > SLOT && start < SLOT + SIZE {
         for m in ALL.get().iter().filter_map(|w| w.upgrade()).filter(|m| m.their_root == root) {
             m.changes.set(m.changes.get() + 1);
+        }
+    }
+}
+
+/// What all machines are doing.
+pub fn tell() {
+    for m in ALL.get().iter().filter_map(|w| w.upgrade()) {
+        for v in &m.cpus {
+            let (b, set) = (&v.block, |l: [u64; 4]| format!("{:x}.{:x}.{:x}.{:x}", l[3], l[2], l[1], l[0]));
+            println!(
+                "machine {} processor {}: {:?} on {:?} busy {} rip {:#x} flags {:#x} cr3 {:#x} wanted {} served {} offered {:?} least {} clock {:?} in {} us",
+                m.space,
+                v.id,
+                v.life.get(),
+                v.on.get(),
+                v.busy.get(),
+                b.get::<u64>(at::RIP),
+                b.get::<u64>(at::RFLAGS),
+                b.get::<u64>(at::CR3),
+                set(v.wanted.get()),
+                set(v.served.get()),
+                v.offered.get(),
+                v.least.get(),
+                v.clock.get(),
+                v.due.get().map_or(-1, |d| (d.0 as i64 - time::now() as i64) / 1000)
+            );
         }
     }
 }

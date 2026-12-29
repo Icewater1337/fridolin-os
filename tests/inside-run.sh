@@ -4,4 +4,4 @@
 o=(); while [ $# -gt 1 ]; do
   case $1 in --) ;; new:*) truncate -s "${1#new:}M" /tmp/disk; o+=(/tmp/disk) ;; *) o+=("$1") ;; esac; shift
 done
-exec /lib/fridolin-os/machine "${o[@]}" -line "init=/sbin/init args=job,$(printf %s "$1" | base64 -w0) $KERNEL"
+exec /lib/fridolin-os/machine "${o[@]}" -line "init=/sbin/init args=job,$(printf %s "$1" | base64 -w0) ${KERNEL-dump=80}"
