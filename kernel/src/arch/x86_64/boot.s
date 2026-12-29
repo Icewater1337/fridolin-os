@@ -353,6 +353,7 @@ x86_uload:
 // (ptr, expected, new, out *old) -> 0, or not 0 after a fault
 .global x86_ucmpxchg
 x86_ucmpxchg:
+    movq %rcx, %r8                  // the fourth argument: rcx tells of faults
     movl %esi, %eax
     movl $1, %ecx
     lock cmpxchgl %edx, (%rdi)

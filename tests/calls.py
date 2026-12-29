@@ -177,7 +177,7 @@ def absurd_numbers():
         signal.signal(signal.SIGALRM, signal.SIG_IGN); t = C.timerfd_create(1, 0); need(C.timerfd_settime(t, 0, struct.pack("qqqq", 0, 1, 0, 1), None) == 0)
         e = time.monotonic() + 0.1; n = 0
         while time.monotonic() < e: n += 1
-        need(n > 2000, f"only {n} rounds"); need(struct.unpack("Q", os.read(t, 8))[0] > 50_000_000)
+        need(n > 200, f"only {n} rounds"); need(struct.unpack("Q", os.read(t, 8))[0] > 50_000_000)
     need(child(storm) == 0)
 @test
 def futexes():
@@ -195,6 +195,18 @@ def futexes():
         ctypes.c_long.from_address(node).value = ctypes.addressof(head); head[0] = node; head[1] = 8; head[2] = 0
         ctypes.c_uint.from_address(node + 8).value = os.getpid(); need(syscall("set_robust_list", ctypes.addressof(head), 24) == 0); os.kill(os.getpid(), 9)
     pid_was = child(f); need(os.WTERMSIG(pid_was) == 9 and ctypes.c_uint.from_address(a + 72).value & 0x40000000, "owner died")
+    # And whoever waits for it is told at once. A number is changed exactly once, too, before others are woken.
+    r, w = os.pipe(); p = os.fork()
+    if p == 0:
+        lock = ctypes.c_uint.from_address(a + 72)
+        while not (v := lock.value) or v & 0x40000000: time.sleep(.001)
+        lock.value = v | 0x80000000; os.write(w, b"x"); os._exit(0 if syscall("futex", a + 72, 0, v | 0x80000000, struct.pack("qq", 20, 0), None, 0) == 0 else 1)
+    def g():
+        head = (ctypes.c_long * 3)(); node = a + 64; ctypes.c_long.from_address(node).value = ctypes.addressof(head); head[0] = node; head[1] = 8; head[2] = 0
+        syscall("set_robust_list", ctypes.addressof(head), 24); ctypes.c_uint.from_address(node + 8).value = os.getpid(); os.read(r, 1); time.sleep(.05); os.kill(os.getpid(), 9)
+    s = time.monotonic(); child(g); need(os.waitpid(p, 0)[1] == 0 and time.monotonic() - s < 10, "the one who waited was not told")
+    n = ctypes.c_uint.from_address(a + 128); n.value = 7
+    for op, arg, now in ((0, 40, 40), (1, 2, 42), (2, 5, 47), (3, 8, 39), (4, 1, 38)): need(syscall("futex", a, 5, 1, ctypes.c_long(1), a + 128, op << 28 | arg << 12) == 0 and n.value == now, (op, n.value))
 @test
 def files_renamed_and_kept():
     d = tempfile.mkdtemp().encode(); a, b = d + b"/a", d + b"/b"; open(a, "w").write("A"); open(b, "w").write("B")

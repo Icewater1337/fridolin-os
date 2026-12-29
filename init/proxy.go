@@ -499,7 +499,8 @@ func (x *proxy) pass(in *client, q *http.Request, scheme, host string, port int)
 	again := !q.Close && !a.Close && (a.ContentLength >= 0 || len(a.TransferEncoding) > 0)
 	w := bufio.NewWriterSize(in.b, 32<<10)
 	a.Body = flushing{a.Body, w}
-	if a.Write(w) != nil || w.Flush() != nil {
+	// Only its Write: a buffer that reads by itself must not be emptied meanwhile.
+	if a.Write(struct{ io.Writer }{w}) != nil || w.Flush() != nil {
 		return false
 	}
 	return again && (body == nil || body.end.Load())
