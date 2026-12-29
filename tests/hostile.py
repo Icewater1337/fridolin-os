@@ -202,7 +202,7 @@ def main():
     job = base64.b64encode(f"python3 -c '{WITNESS % seconds}'".replace("\n", "\n").encode()).decode()
     decent = subprocess.Popen([MACHINE, "-cpus", "2", "-memory", "512", "-line", f"init=/sbin/init args=job,{job} {os.environ.get('KERNEL', '')}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     outside = subprocess.Popen([sys.executable, "-c", WITNESS % seconds], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    ends, lock, bad, words = {}, threading.Lock(), [], [0]
+    ends, example, lock, bad, words = {}, {}, threading.Lock(), [], [0]
 
     def work(k):
         name, runs = f"/tmp/hostile{k}", 0
@@ -237,6 +237,7 @@ def main():
             why = "stopped from outside" if p.returncode == -9 else "went off" if p.returncode in (7,) else said[-1].split(":")[1].split(" ended")[-1].strip() + ":" + said[-1].split(": ")[-1].split(" 0x")[0] if said else f"result {p.returncode}"
             with lock:
                 ends[why] = ends.get(why, 0) + 1
+                example[why] = (said or [""])[-1].strip()
                 words[0] += text.count("#")
                 if "goroutine " in text or "fatal error" in text or "runtime error" in text or p.returncode in (2, -11, -7, -4, -6):
                     bad.append((first, runs, s, p.returncode, text[-3000:]))
@@ -247,7 +248,7 @@ def main():
         t.join()
     a, b = decent.communicate()[0].decode(), outside.communicate()[0].decode()
     for why, n in sorted(ends.items(), key=lambda x: -x[1]):
-        print(f"{n:6} {why}")
+        print(f"{n:6} {why}", example[why][:200] and f"such as: {example[why][:200]}")
     print("outside:", b.strip(), "\nthe decent machine:", a.strip()[-1500 if decent.returncode else -60:])
     for k in range(2):
         for e in "", ".disk":

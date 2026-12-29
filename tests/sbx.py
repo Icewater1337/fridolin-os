@@ -35,8 +35,12 @@ def running_things():
     p = sbx("exec", "one", "sh", "-c", "kill -9 $$", ok=False); need(p.returncode == 137, p)
     p = sbx("exec", "one", "no-such-thing", ok=False); need(p.returncode != 0 and b"no-such-thing" in p.stderr, p)
     big = os.urandom(20 << 20); t = time.monotonic(); back = sbx("exec", "-i", "one", "cat", stdin=big, text=False); need(back == big, "20 MB there and back", len(back), next((i for i in range(0, len(back), 4096) if back[i:i + 4096] != big[i:i + 4096]), None)); t = time.monotonic() - t; print(f"     {40 / t:.0f} MB/s through the line")
-    # Nobody reads what is said; the rest goes on. What stays running does not hold the caller up.
+    # Nobody reads what is said; the rest goes on, and with the caller goes who only talks. What stays running does not hold the caller up.
     hang = subprocess.Popen(["sbx", "exec", "one", "sh", "-c", "yes"], stdout=subprocess.PIPE); time.sleep(.5); need(sh("one", "echo still here") == "still here\n"); hang.kill(); hang.wait()
+    for _ in range(50):
+        if sh("one", "pgrep -x yes; true") == "": break
+        time.sleep(.1)
+    need(sh("one", "pgrep -x yes; true") == "", "it talks to nobody for ever")
     t = time.monotonic(); need(sh("one", "sleep 60 & echo done") == "done\n"); need(time.monotonic() - t < 10, "waited for what stays")
     t = [threading.Thread(target=lambda i=i: res.append(sh("one", 'echo "$1"; sleep .2', str(i)) == f"{i}\n")) for i in range(20)]; res = []; [x.start() for x in t]; [x.join() for x in t]; need(res == [True] * 20, res)
     need(sh("one", "sudo -n id -u; sudo sh -c 'echo x > /etc/of-root'; stat -c %U /etc/of-root") == "0\nroot\n")

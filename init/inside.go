@@ -300,7 +300,7 @@ func runFor(s *stream, w wish, env []string) {
 				bad := n > 0 && p.put(kind, b[:n]) != nil
 				busy.Add(-1)
 				if bad || err != nil {
-					io.Copy(io.Discard, r) // or the program would wait for ever
+					r.Close() // nobody listens any more: with its next word the program ends
 					return
 				}
 				select {
