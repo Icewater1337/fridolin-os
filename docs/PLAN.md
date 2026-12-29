@@ -126,7 +126,7 @@ memory, and goes away when the system starts from its own disk (M4).
 
 | Check | Result |
 | --- | --- |
-| All 47 checks, 100 runs of Claude Code in a row, x86-64 on GitHub's real AMD processor | 47 of 47 in 530 s, Claude Code 100 of 100 |
+| All 47 checks, 100 runs of Claude Code in a row, x86-64 on GitHub's real AMD processor | 47 of 47 in 538 s, Claude Code 100 of 100 |
 | All 47 checks, x86-64 emulated on the Mac | 47 of 47 in 444 s |
 | All 47 checks, ARM on the Mac | 47 of 47 in 362 s |
 | Our TCP with a real Linux at the other end, over a cable that loses, repeats, delays, damages and makes up packets, both directions | passes |
