@@ -118,7 +118,7 @@ def inside():
     ok("a picture", seen[:8] == b"\x89PNG\r\n\x1a\n" and len(seen) > 2000, len(seen))
     words("sha256sum /dev/ours/system-a >x\n")
     words("cat x\n")
-    until("[0-9a-f]{64} +/dev/ours/system-a")
+    until("[0-9a-f]{64} +/dev/ours/system-a", 150) # one and a half gigabytes
     ok("and the picture is another one", subprocess.run(["pc", "picture", "own"], capture_output=True).stdout != seen)
     words("sync\n")
     time.sleep(1)
