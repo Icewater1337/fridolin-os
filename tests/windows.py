@@ -41,7 +41,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     for part in parts:
         minutes = int(os.environ.get("MINUTES", {"install": 150, "use": 60, "plug": 40, "back": 40}[part]))
-        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", "user", "-time", str(60 * minutes),
+        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", "user", "-up", "-time", str(60 * minutes),
                "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
@@ -172,6 +172,7 @@ def install(memory, cpus, minutes):
     p = pc("new", "win", "--disk", f"{ROOM >> 30}G", "--memory", f"{memory}G", "--cpus", str(cpus), "--installer", "win.iso",
            "--publish", "8000:8000", "--allow", "10.0.2.2:18999", "--answers", answers)
     say(p.stdout + p.stderr)
+    say(subprocess.run("df -h /data/pc", shell=True, capture_output=True, text=True).stdout)
     p = pc("start", "win")
     say(p.stdout + p.stderr)
     wait(minutes - 5, "installed")

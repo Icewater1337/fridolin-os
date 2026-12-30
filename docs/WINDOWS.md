@@ -68,7 +68,13 @@ the next start of the PC.
   [cell](CELLS.md): it has the PC's disk, the installer and one line to the service. It has no
   network of its own. The service on the other side of that line decides about each connection.
 - The page answers only to browsers that came with a link from `pc open`. `pc open --close`
-  sends all of them away again and closes the page to the network.
+  sends all of them away again and closes the page to the network. What a browser shows to
+  be let in is a key that the page keeps, not a cookie: it would send that to a port you
+  published too, which means to the PC.
+- Names of computers go to this system's own name server, but only ordinary questions, one
+  name at a time.
+- A PC cannot stop this system by asking for too much: its memory, its connections, its
+  log, how often its clocks ring and how large its pictures are have limits.
 - What is on the PC's disk lies under `/data/pc`, and is encrypted if the
   [data partition](INSTALL.md) is.
 
@@ -79,7 +85,7 @@ the next start of the PC.
 | Kernel | `kernel/src/arch/x86_64/bucket/pc.rs` | the PC's processors with their interrupts and clocks, and the interface by which Windows knows that it is in a virtual machine |
 | Devices | `pc/` | disk (NVMe), USB with keyboard, pointer and the installer's drive, network card (Intel 82574), screen, and the small network around it. Written in Go, tested by itself with `go test ./pc` |
 | Keeper | `init/pckeeper.go` | one for each PC that runs |
-| Service and command | `init/pcs.go`, `init/pcpage.go` | which PCs there are, the page, the ways out and in |
+| Service and command | `init/pcs.go`, `init/pcpage.go` | which PCs there are, the page, the ways out and in. It sleeps, and takes no memory, until somebody calls `pc`; it stays while a PC runs, a link is valid or a browser is let in |
 | Firmware | `/usr/lib/fridolin-os/pc-firmware` | OVMF (EDK II, BSD licence) as Debian builds it. The only part that is not ours, and it runs only inside the PC |
 
 Windows gets nothing installed by us: no drivers, no tools. Two settings of Microsoft's own
