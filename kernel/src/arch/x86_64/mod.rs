@@ -153,7 +153,7 @@ pub struct PerCpu {
     this: Var<usize>,      // %gs:16, the address of all this
     number: Var<u32>,      // of its interrupt controller
     fault_stack: Var<usize>,
-    machine: Var<u32>, // the cell whose bucket ran here last, plus one
+    whose: Var<u32>, // the cell whose program or bucket ran here last, plus one
     tss: Global<Tss>,
     gdt: Global<[u64; 10]>,
 }
@@ -165,7 +165,7 @@ impl PerCpu {
             this: Var::new(0),
             number: Var::new(0),
             fault_stack: Var::new(0),
-            machine: Var::new(0),
+            whose: Var::new(0),
             tss: Global::new(Tss { r0: 0, rsp0: 0, rsp12: [0; 2], r1: 0, ist: [0; 7], r2: [0; 5], iomap: 104 }),
             gdt: Global::new(GDT),
         }
@@ -242,7 +242,12 @@ unsafe fn features() {
     let l7 = cpuid(7, 0);
     KEYS.set(l7[2] & 1 << 3 != 0);
     let top = cpuid(0x8000_0000, 0)[0];
-    BARRIER.set(top >= 0x8000_0008 && cpuid(0x8000_0008, 0)[1] & 1 << 12 != 0);
+    let more = if top >= 0x8000_0008 { cpuid(0x8000_0008, 0)[1] } else { 0 };
+    BARRIER.set(more & 1 << 12 != 0);
+    if more & 1 << 15 != 0 {
+        // The two halves of a core do not learn about jumps from each other.
+        wrmsr(0x48, 2);
+    }
     if top >= 0x8000_0021 && cpuid(0x8000_0021, 0)[0] & 1 << 8 != 0 {
         // What programs and machines taught it does not count in the kernel.
         wrmsr(0xc000_0080, rdmsr(0xc000_0080) | 1 << 21);
@@ -396,10 +401,8 @@ unsafe fn load(t: &Thread) {
     if t.is_idle() {
         return;
     }
-    let ran = &c.arch.machine;
-    if ran.get() != 0 && ran.get() != t.proc.cell_id() as u32 + 1 {
-        ran.set(0);
-        forget_jumps();
+    if t.proc.pid > 0 {
+        runs_for(t.proc.cell_id()); // the kernel's own threads learn from nobody
     }
     t.tls.load();
     // After a short sleep the registers are often still there.
@@ -409,18 +412,21 @@ unsafe fn load(t: &Thread) {
         t.fpu_cpu.set(c.id.get());
     }
 }
-/// A machine of this cell runs here from now on. Who comes after it, or came
-/// before, must not be led astray by what the processor has learned from it.
-fn machine_runs(cell: u16) {
-    let ran = &smp::me().arch.machine;
-    if ran.replace(cell as u32 + 1) != cell as u32 + 1 {
-        forget_jumps();
-    }
-}
-fn forget_jumps() {
-    if BARRIER.get() {
+/// A program or a machine of this cell runs here from now on. It must not be led
+/// astray by what the processor has learned about jumps from somebody else.
+fn runs_for(cell: u16) {
+    let whose = &smp::me().arch.whose;
+    if whose.replace(cell as u32 + 1) != cell as u32 + 1 && BARRIER.get() {
         unsafe { wrmsr(0x49, 1) };
     }
+}
+/// `i` if it is below `n`, else 0: also while the processor still guesses how a
+/// comparison before this ended. For numbers that come from programs.
+#[inline]
+pub fn below(i: usize, n: usize) -> usize {
+    let r;
+    unsafe { asm!("cmp {i}, {n}", "sbb {r}, {r}", "and {r}, {i}", i = in(reg) i, n = in(reg) n, r = out(reg) r, options(pure, nomem, nostack)) };
+    r
 }
 pub unsafe fn switch(old: &Thread, new: &Thread) {
     old.check_stack();

@@ -300,7 +300,7 @@ impl Machine {
             v.block.set(at::ASID, h.next);
             h.next += 1;
         }
-        machine_runs(sched::current().proc.cell_id());
+        runs_for(sched::current().proc.cell_id());
         if h.last != v.block.pa() {
             h.last = v.block.pa();
             no_keys(); // the one before may have left something there

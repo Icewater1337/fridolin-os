@@ -69,7 +69,7 @@ impl Handlers {
         Handlers([Action::default(); 65])
     }
     pub fn get(&self, s: i32) -> Action {
-        self.0[s as usize]
+        self.0[crate::arch::below(s as usize, 65)]
     }
     pub fn set(&mut self, s: i32, a: Action) {
         self.0[s as usize] = a;

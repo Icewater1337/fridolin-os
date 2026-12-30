@@ -12,9 +12,14 @@ pub fn check(addr: usize, len: usize) -> Res<()> {
         Err(EFAULT)
     }
 }
+/// A checked address, also for a processor that does not wait for the check: it would
+/// fetch the kernel's memory for a program, and that leaves traces.
+fn really(addr: usize) -> usize {
+    arch::below(addr, USER_TOP)
+}
 pub fn read(addr: usize, buf: &mut [u8]) -> Res<()> {
     check(addr, buf.len())?;
-    if arch::copy_user(buf.as_mut_ptr() as usize, addr, buf.len()) == 0 {
+    if arch::copy_user(buf.as_mut_ptr() as usize, really(addr), buf.len()) == 0 {
         Ok(())
     } else {
         Err(failed())
@@ -22,7 +27,7 @@ pub fn read(addr: usize, buf: &mut [u8]) -> Res<()> {
 }
 pub fn write(addr: usize, buf: &[u8]) -> Res<()> {
     check(addr, buf.len())?;
-    if arch::copy_user(addr, buf.as_ptr() as usize, buf.len()) == 0 {
+    if arch::copy_user(really(addr), buf.as_ptr() as usize, buf.len()) == 0 {
         Ok(())
     } else {
         Err(failed())
@@ -62,7 +67,7 @@ pub fn put<T: Plain>(addr: usize, v: T) -> Res<()> {
 }
 pub fn zero(addr: usize, len: usize) -> Res<()> {
     check(addr, len)?;
-    if arch::zero_user(addr, len) == 0 {
+    if arch::zero_user(really(addr), len) == 0 {
         Ok(())
     } else {
         Err(failed())
@@ -177,7 +182,7 @@ impl Buf {
             let n = data.len().min(self.left);
             if self.kernel {
                 unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.at as *mut u8, n) };
-            } else if arch::copy_user(self.at, data.as_ptr() as usize, n) != 0 {
+            } else if arch::copy_user(really(self.at), data.as_ptr() as usize, n) != 0 {
                 return self.broke(start, done);
             }
             self.step(n);
@@ -194,7 +199,7 @@ impl Buf {
             let n = out.len().min(self.left);
             if self.kernel {
                 unsafe { core::ptr::copy_nonoverlapping(self.at as *const u8, out.as_mut_ptr(), n) };
-            } else if arch::copy_user(out.as_mut_ptr() as usize, self.at, n) != 0 {
+            } else if arch::copy_user(out.as_mut_ptr() as usize, really(self.at), n) != 0 {
                 return self.broke(start, done);
             }
             self.step(n);

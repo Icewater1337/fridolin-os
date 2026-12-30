@@ -77,7 +77,11 @@ pub fn handle(f: &mut TrapFrame) {
             return;
         }
     }
-    let nr = if raw == crate::cell::CALL { Some(Nr::cell) } else { arch::call_number(raw) };
+    let nr = match raw {
+        crate::cell::CALL => Some(Nr::cell),
+        0..1024 => arch::call_number(arch::below(raw, 1024)),
+        _ => None,
+    };
     let trace = TRACE.get();
     if trace > 1 {
         println!("[{}] {:?}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})", t.tid.get(), nr, a[0], a[1], a[2], a[3], a[4], a[5]);

@@ -297,7 +297,11 @@ impl FdTable {
         FdTable { slots: Vec::new(), low: 0 }
     }
     pub fn get(&self, fd: i32) -> Res<&Arc<File>> {
-        self.slots.get(fd as usize).and_then(|s| s.as_ref()).map(|s| &s.0).ok_or(EBADF)
+        let (i, n) = (fd as usize, self.slots.len());
+        if i >= n {
+            return Err(EBADF);
+        }
+        self.slots[crate::arch::below(i, n)].as_ref().map(|s| &s.0).ok_or(EBADF)
     }
     /// Puts the file at the lowest free number from `min` on.
     pub fn add(&mut self, f: Arc<File>, min: usize, cloexec: bool) -> Res<i32> {

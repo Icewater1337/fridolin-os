@@ -477,6 +477,14 @@ fn with_access<T>(f: impl FnOnce() -> T) -> T {
         r
     }
 }
+/// `i` if it is below `n`, else 0: also while the processor still guesses how a
+/// comparison before this ended. For numbers that come from programs.
+#[inline]
+pub fn below(i: usize, n: usize) -> usize {
+    let r;
+    unsafe { asm!("cmp {i}, {n}", "csel {r}, {i}, xzr, lo", "hint #20", i = in(reg) i, n = in(reg) n, r = out(reg) r, options(pure, nomem, nostack)) };
+    r
+}
 /// Copies between kernel and program. Returns the bytes not copied.
 pub fn copy_user(dst: usize, src: usize, len: usize) -> usize {
     with_access(|| unsafe { arm_ucopy(dst, src, len) })
