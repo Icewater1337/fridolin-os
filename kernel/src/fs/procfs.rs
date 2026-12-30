@@ -155,7 +155,7 @@ fn uuid() -> String {
 fn meminfo() -> String {
     let (t, f) = frame::seen();
     // A cell cannot make the machine forget files.
-    let files = if crate::cell::here() == 0 { super::store::pages() } else { 0 };
+    let files = if crate::cell::here() == 0 { super::store::pages() + super::image::pages() } else { 0 };
     let (t, f, files) = (t * 4, f * 4, files * 4);
     let mut s = String::new();
     for (n, v) in [

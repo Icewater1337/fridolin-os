@@ -4,6 +4,13 @@
 //	mkimage -o out/root.img tree.tar tests=/tests
 //	mkimage -flat kernel -o out/kernel    turns a kernel into a flat file
 //	mkimage -lean kernel -o out/lean      leaves out what is only for debugging
+//	mkimage -efi loader -o out/loader.efi turns the loader into a program for the firmware
+//	mkimage -system kernel -version v1 -options 'init=/sbin/init' -o out/system root.img
+//	                                      kernel and image in one file, as a slot has it
+//	mkimage -stick out/loader.efi -o out/stick.img out/system
+//	                                      what goes onto a stick to start that
+//	mkimage -disk out/loader.efi -size 8 -o out/disk out/system
+//	                                      a disk of so many GB with that installed
 //
 // The layout is described in kernel/src/fs/image.rs, which reads it.
 package main
@@ -211,7 +218,31 @@ func main() {
 	drop := flag.String("drop", "", "paths to leave out, separated by commas")
 	kernel := flag.String("flat", "", "kernel to turn into a flat file, instead of an image")
 	whole := flag.String("lean", "", "kernel to make smaller, instead of an image")
+	efi := flag.String("efi", "", "loader to turn into a program for the firmware")
+	system := flag.String("system", "", "kernel to put into one file with the image that follows")
+	version := flag.String("version", "", "with -system: its version")
+	options := flag.String("options", "", "with -system: options for the kernel")
+	stick := flag.String("stick", "", "loader to put onto a stick with the system that follows")
+	disk := flag.String("disk", "", "loader to put onto a disk with the system that follows")
+	size := flag.Int64("size", 8, "with -disk: its size in GB")
+	sector := flag.Int64("sector", 512, "with -disk: its sectors, 512 or 4096 bytes")
 	flag.Parse()
+	switch {
+	case *disk != "":
+		replace(*out, func(f *os.File) error { return makeDisk(f, *disk, flag.Arg(0), *size<<30, *sector) })
+		return
+	case *efi != "":
+		b, err := portable(*efi)
+		check(err)
+		replace(*out, func(f *os.File) error { _, err := f.Write(b); return err })
+		return
+	case *system != "":
+		replace(*out, func(f *os.File) error { return wholeSystem(f, *system, flag.Arg(0), *version, *options) })
+		return
+	case *stick != "":
+		replace(*out, func(f *os.File) error { return makeStick(f, *stick, flag.Arg(0)) })
+		return
+	}
 	if *whole != "" {
 		lean(*whole, *out)
 		return

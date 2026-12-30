@@ -69,6 +69,10 @@ pub fn current_arc() -> Arc<Thread> {
 pub fn try_current() -> Option<&'static Thread> {
     smp::me().current.get().as_deref()
 }
+/// Is somebody running who can wait for something?
+pub fn may_sleep() -> bool {
+    try_current().is_some_and(|t| !t.is_idle()) && *crate::sync::HELD.get() == 0
+}
 /// How many threads run or want to, of a cell or (0) of all.
 pub fn running(cell: Option<&Cell>) -> usize {
     let on = smp::all().iter().filter_map(|c| c.current.get().as_ref()).filter(|t| !t.is_idle() && cell.is_none_or(|c| t.proc.cell_id() == c.id)).count();

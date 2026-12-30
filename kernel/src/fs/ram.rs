@@ -19,7 +19,7 @@ struct Meta {
 }
 pub struct Data {
     len: u64,
-    base: (usize, u64), // pages in a row from the image: address, count
+    base: (u64, u64), // pages in a row of the image: the first, how many
     pages: BTreeMap<u64, Frame>, // all others, and those that took the place of one
     named: bool, // else it is a program's memory, only by another way
 }
@@ -43,19 +43,33 @@ pub fn new_dev() -> u64 {
     *NEXT_DEV.get() += 1;
     *NEXT_DEV.get()
 }
+/// What is at a place in a file.
+enum Seen {
+    Here(Frame),
+    Nothing,
+    /// This page of the image, which is still on the disk.
+    Away(u64),
+}
 impl Data {
     /// The page of the image that still counts here.
-    fn original(&self, idx: u64) -> Option<usize> {
-        (idx < self.base.1 && !self.pages.contains_key(&idx)).then(|| self.base.0 + idx as usize * PAGE)
+    fn original(&self, idx: u64) -> Option<u64> {
+        (idx < self.base.1 && !self.pages.contains_key(&idx)).then(|| self.base.0 + idx)
     }
-    /// A page to look at, if there is one.
-    fn look(&self, idx: u64) -> Option<Frame> {
-        self.pages.get(&idx).cloned().or_else(|| self.original(idx).map(Frame::share))
+    fn look(&self, idx: u64) -> Seen {
+        if let Some(f) = self.pages.get(&idx) {
+            return Seen::Here(f.clone());
+        }
+        match self.original(idx) {
+            None => Seen::Nothing,
+            Some(n) => image::page(n).map_or(Seen::Away(n), Seen::Here),
+        }
     }
-    /// The same, or a new one.
+    /// A page to look at, or a new one.
     fn make(&mut self, idx: u64) -> Res<Frame> {
-        if let Some(f) = self.look(idx) {
-            return Ok(f);
+        match self.look(idx) {
+            Seen::Here(f) => return Ok(f),
+            Seen::Away(_) => return Err(EAGAIN),
+            Seen::Nothing => {}
         }
         if self.named && crate::cell::here() != 0 && crate::mm::frame::for_files().1 == 0 {
             return Err(ENOSPC);
@@ -112,9 +126,9 @@ impl Ram {
         f.meta.lock().nlink = 0;
         f
     }
-    /// For the image: a file whose pages are already in memory.
-    pub fn add_image_file(&self, name: &[u8], mode: u32, ids: (u32, u32), mtime: i64, pa: usize, len: u64) -> Arc<Ram> {
-        let d = Data { len, base: (pa, len.div_ceil(PAGE as u64)), pages: BTreeMap::new(), named: true };
+    /// For the image: a file whose pages are in there.
+    pub fn add_image_file(&self, name: &[u8], mode: u32, ids: (u32, u32), mtime: i64, first: u64, len: u64) -> Arc<Ram> {
+        let d = Data { len, base: (first, len.div_ceil(PAGE as u64)), pages: BTreeMap::new(), named: true };
         let f = Ram::make(self.dev, Kind::File(Mutex::new(d)), S_IFREG | mode, ids.0, ids.1);
         {
             let mut m = f.meta.lock();
@@ -148,15 +162,21 @@ impl Ram {
     /// the old one sees the copy from then on.
     fn own(&self, idx: u64) -> Res<Frame> {
         let data = self.data()?;
-        let Some(old) = data.lock().original(idx) else { return data.lock().make(idx) };
-        let f = Frame::copy_of(old).ok_or(ENOMEM)?;
-        data.lock().pages.insert(idx, f.clone());
-        crate::mm::space::let_go(self, &[(idx, old)]);
-        Ok(f)
+        loop {
+            let Some(n) = data.lock().original(idx) else { return data.lock().make(idx) };
+            let Some(old) = image::page(n) else {
+                image::bring(n)?;
+                continue;
+            };
+            let f = Frame::copy_of(old.pa()).ok_or(ENOMEM)?;
+            data.lock().pages.insert(idx, f.clone());
+            crate::mm::space::let_go(self, &[(idx, old.pa())]);
+            return Ok(f);
+        }
     }
     /// Zeros in a page, if it is there.
     fn clear(&self, idx: u64, from: usize, to: usize) -> Res<()> {
-        if self.data()?.lock().look(idx).is_some() {
+        if !matches!(self.data()?.lock().look(idx), Seen::Nothing) {
             unsafe { core::ptr::write_bytes(self.own(idx)?.ptr().add(from), 0, to - from) };
         }
         Ok(())
@@ -323,8 +343,12 @@ impl Inode for Ram {
             };
             let skip = (at % PAGE as u64) as usize;
             let k = match &page {
-                Some(f) => buf.put(unsafe { core::slice::from_raw_parts(f.ptr().add(skip), n) }),
-                None => buf.put_zeros(n),
+                Seen::Here(f) => buf.put(unsafe { core::slice::from_raw_parts(f.ptr().add(skip), n) }),
+                Seen::Nothing => buf.put_zeros(n),
+                Seen::Away(n) => match image::bring(*n) {
+                    Ok(()) => continue,
+                    Err(e) => Err(e),
+                },
             };
             match k {
                 Ok(k) => {
@@ -420,6 +444,10 @@ impl Inode for Ram {
         }
         d.make(idx)
     }
+    fn bring(&self, idx: u64, _write: bool) -> Res<()> {
+        let away = self.data()?.lock().original(idx);
+        away.map_or(Ok(()), image::bring)
+    }
     /// Written to in a way nobody sees: all pages of the image get copies now.
     fn written_soon(&self) -> Res<()> {
         let Kind::File(d) = &self.kind else { return Ok(()) };
@@ -437,7 +465,10 @@ impl Inode for Ram {
         if idx >= d.len.div_ceil(PAGE as u64) {
             return None;
         }
-        d.look(idx)
+        match d.look(idx) {
+            Seen::Here(f) => Some(f),
+            _ => None,
+        }
     }
     fn set_attr(&self, a: Attr) -> Res<()> {
         let mut m = self.meta.lock();

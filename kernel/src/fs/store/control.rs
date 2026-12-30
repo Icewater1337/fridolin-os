@@ -21,11 +21,11 @@ fn store(name: &str) -> Res<Arc<Store>> {
     STORES.lock().iter().find(|s| s.name == name).cloned().ok_or(ENODEV)
 }
 fn disk(name: &str) -> Res<Arc<dyn Disk>> {
-    disk::all().into_iter().find(|d| d.0 == name).map(|d| d.1).ok_or(ENODEV)
+    disk::all().into_iter().find(|d| d.name == name).map(|d| d.disk).ok_or(ENODEV)
 }
 /// Has the disk a file system of ours, or is it in use by one?
 pub fn uses(d: &Arc<dyn Disk>) -> bool {
-    STORES.lock().iter().any(|s| Arc::ptr_eq(&s.disk, d))
+    STORES.lock().iter().any(|s| disk::touch(&s.disk, d))
 }
 fn volume(s: &str) -> Res<(Arc<Store>, &str)> {
     let (d, name) = s.split_once(':').ok_or(EINVAL)?;
@@ -120,7 +120,7 @@ fn run(line: &str) -> Res<()> {
 }
 fn list() -> String {
     let mut out = String::new();
-    for (name, d) in disk::all() {
+    for disk::Known { name, disk: d, .. } in disk::all() {
         let s = store(&name);
         let _ = write!(out, "disk {} blocks {}", name, d.blocks());
         let Ok(s) = s else {

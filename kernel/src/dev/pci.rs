@@ -17,6 +17,7 @@ pub struct Device {
     pub slot: usize,
     pub kind: (u16, u16), // maker and product
     pub sub: u16,
+    pub class: u32, // what it does, in three steps
     pub bars: [(usize, usize); 6], // address in the kernel, length
 }
 pub trait Interrupt: Send + Sync {
@@ -62,12 +63,23 @@ fn scan(base: usize, bus: usize, h: &mut Host, out: &mut Vec<Device>) {
         if r16(regs) == 0xffff {
             continue;
         }
+        let class = r32(regs + 8) >> 8;
+        // Virtual ones, fast disks, wired network, USB.
+        let wanted = r16(regs) == 0x1af4 || [0x0108, 0x0200].contains(&(class >> 8)) || class == 0x0c0330;
         match r8(regs + 14) & 0x7f {
+            0 if !wanted => {
+                // Nobody here talks to it, so it leaves our memory alone, whatever the
+                // firmware did with it. Only the screen stays as it is.
+                if class >> 16 != 3 && class >> 16 != 6 {
+                    w16(regs + 4, r16(regs + 4) & !4);
+                }
+            }
             0 => out.push(Device {
                 regs,
                 slot: n >> 3,
                 kind: (r16(regs), r16(regs + 2)),
                 sub: r16(regs + 0x2e),
+                class,
                 bars: bars(regs, h),
             }),
             1 => {
@@ -163,6 +175,21 @@ impl Device {
                 command |= 1 << 10; // not over the old lines as well
                 w16(self.regs + 4, command);
                 w16(c + 2, 0x8000);
+                line
+            }
+            // The older way for the same, with one message.
+            (Some(line), None) if !self.caps(5).is_empty() => {
+                let c = self.caps(5)[0];
+                let (address, data) = arch::message(line);
+                let wide = r16(c + 2) & 0x80 != 0;
+                w32(c + 4, address as u32);
+                if wide {
+                    w32(c + 8, (address >> 32) as u32);
+                }
+                w16(c + if wide { 12 } else { 8 }, data as u16);
+                command |= 1 << 10;
+                w16(self.regs + 4, command);
+                w16(c + 2, r16(c + 2) & !0x70 | 1);
                 line
             }
             // Or over one of four lines that devices share.

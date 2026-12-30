@@ -733,8 +733,14 @@ extern "C" fn x86_start(info: usize) -> ! {
         for i in 0..nmaps as usize {
             let e = maps + i * 24;
             if r32(e + 16) == 1 {
-                ranges.push(r64(e), r64(e) + r64(e + 8));
-                top = top.max(r64(e) + r64(e + 8));
+                let (s, e) = (r64(e), r64(e) + r64(e + 8));
+                ranges.push(s, e);
+                top = top.max(e);
+                // The highest free page below 640 KB, for the other processors' start.
+                let page = e.min(0xa_0000) & !(PAGE - 1);
+                if page > s.max(PAGE) && page - PAGE > AP_PAGE.get() {
+                    AP_PAGE.set(page - PAGE);
+                }
             }
         }
         let kernel_end = &raw const __kernel_end as usize - KERNEL_BASE;
@@ -884,15 +890,15 @@ static mut x86_ap_stack: usize = 0;
 #[no_mangle]
 static mut x86_ap_id: usize = 0;
 /// Where it starts: 16-bit code in the first megabyte.
-const AP_PAGE: usize = 0x8000;
+static AP_PAGE: Var<usize> = Var::new(0);
 pub fn start_cpu(c: &Cpu, stack: usize) -> bool {
     let Some(s) = frame::alloc_block(2) else { return false };
     c.arch.fault_stack.set(phys_to_virt(s));
     unsafe {
         (x86_ap_root, x86_ap_stack, x86_ap_id) = (kernel_root(), stack, c.id.get());
         let (from, to) = (&raw const x86_ap_first, &raw const x86_ap_last);
-        core::ptr::copy_nonoverlapping(from, phys_to_virt(AP_PAGE) as *mut u8, to as usize - from as usize);
-        machine::start(c.arch.number.get(), AP_PAGE);
+        core::ptr::copy_nonoverlapping(from, phys_to_virt(AP_PAGE.get()) as *mut u8, to as usize - from as usize);
+        machine::start(c.arch.number.get(), AP_PAGE.get());
     }
     true
 }
@@ -908,10 +914,10 @@ extern "C" fn x86_ap_start(id: usize) -> ! {
 /// A short list that needs no heap.
 mod alloc_free {
     #[derive(Clone, Copy)]
-    pub struct List([(usize, usize); 64], usize);
+    pub struct List([(usize, usize); 192], usize);
     impl List {
         pub fn new() -> List {
-            List([(0, 0); 64], 0)
+            List([(0, 0); 192], 0)
         }
         pub fn push(&mut self, a: usize, b: usize) {
             self.0[self.1] = (a, b);

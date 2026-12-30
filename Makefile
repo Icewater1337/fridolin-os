@@ -44,7 +44,27 @@ out/lean-$(ARCH): out/kernel-$(ARCH) out/mkimage
 INSIDE_amd64 = out/lean-amd64=/lib/fridolin-os/kernel
 INSIDE = $(INSIDE_$(ARCH))
 
-out/vm: tools/vm/cut.go tools/vm/cable.go
+# The loader, for the firmware of a real computer or a virtual one.
+out/loader-$(ARCH).efi: FORCE out/mkimage | out
+	@cd loader && cargo build --quiet --release --target $(TARGET)
+	@out/mkimage -efi loader/target/$(TARGET)/release/loader -o $@
+
+# Kernel and image in one file: what a slot of a disk has, and what an update is.
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null)
+OPTIONS = init=/sbin/init
+out/%-$(ARCH).fos: out/%-$(ARCH).img out/kernel-$(ARCH) out/mkimage
+	@out/mkimage -system out/kernel-$(ARCH) -version "$(VERSION)" -options "$(OPTIONS)" -o $@ $<
+# And what goes onto a stick.
+out/%-$(ARCH).stick: out/%-$(ARCH).fos out/loader-$(ARCH).efi
+	@out/mkimage -stick out/loader-$(ARCH).efi -o $@ $<
+
+# A disk on which the system is installed already, for tests.
+out/%-$(ARCH).disk0: out/%-$(ARCH).fos out/loader-$(ARCH).efi
+	@out/mkimage -disk out/loader-$(ARCH).efi -size $(DISK) -o $@ $<
+DISK = 8
+
+out/vm: tools/vm/cut.go tools/vm/cable.go $(wildcard parts/*.go)
+out/mkimage: $(wildcard tools/mkimage/*.go parts/*.go)
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
 
@@ -142,8 +162,11 @@ out:
 
 lint:
 	cd kernel && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
-	go vet ./tools/...
+	cd loader && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
+	go vet ./tools/... ./parts
 	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
+# Large, and used again.
+.SECONDARY:
 FORCE:
 .PHONY: all system fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE

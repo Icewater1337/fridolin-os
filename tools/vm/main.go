@@ -69,6 +69,9 @@ func main() {
 	machines := flag.Bool("machines", false, "the system starts virtual machines of its own in there")
 	monitor := flag.String("monitor", "none", "where QEMU takes commands, such as unix:FILE,server,nowait")
 	raw := flag.Bool("raw", false, "show the firmware's messages too")
+	uefi := flag.Bool("uefi", false, "start as a real computer does, from the first disk: firmware, our loader, our system")
+	nvme := flag.Bool("nvme", false, "the disks are fast ones (NVMe), not virtual ones")
+	sector := flag.Int("sector", 512, "bytes in a sector of the disks")
 	flag.Parse()
 
 	var ending []func() error
@@ -107,6 +110,9 @@ func main() {
 		}
 		fmt.Fprintln(os.Stderr, "vm: emulated, for want of a processor that lends its support")
 	}
+	if *uefi {
+		*image = os.DevNull
+	}
 	if *image == "" {
 		*image = *out + "/root-" + *arch + ".img"
 	}
@@ -118,6 +124,13 @@ func main() {
 	}
 	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *image,
 		"-append", line, "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none"}
+	if *uefi {
+		args = append(args[:slices.Index(args, "-kernel")], "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none", line)
+		if err := startsFrom(disks, line); err != nil {
+			fail(err)
+		}
+		args = append(args, firmware(*arch)...)
+	}
 	args = append(args, "-device", "virtio-rng-pci")
 	common, at := len(args), slices.Index(args, line)
 	// No start over the network: that would only cost time.
@@ -169,7 +182,11 @@ func main() {
 				}
 			}
 		}
-		args = append(args, "-drive", fmt.Sprintf("if=none,id=d%d,format=raw,file=%s", i, d), "-device", fmt.Sprintf("virtio-blk-pci,drive=d%d", i))
+		kind := fmt.Sprintf("virtio-blk-pci,drive=d%d,logical_block_size=%d,physical_block_size=%d", i, *sector, *sector)
+		if *nvme {
+			kind = fmt.Sprintf("nvme,serial=d%d,drive=d%d,logical_block_size=%d,physical_block_size=%d", i, i, *sector, *sector)
+		}
+		args = append(args, "-drive", fmt.Sprintf("if=none,id=d%d,format=raw,discard=unmap,file=%s", i, d), "-device", kind)
 	}
 	if *record != "" {
 		args = append(args, "-object", "filter-dump,id=record,netdev=n0,file="+*record)
@@ -183,6 +200,9 @@ func main() {
 		bin, machine = "qemu-system-aarch64", []string{"-M", "virt,gic-version=3"}
 	}
 	args = append(args, machine...)
+	if *uefi {
+		args[at] = "-nodefaults" // that was only the place of the options
+	}
 	if second != nil {
 		// The same system, with a job of its own and what it says marked.
 		second = append(append([]string{}, args[:common]...), append(second, machine...)...)
@@ -238,7 +258,7 @@ func main() {
 	go func() { <-quit; c.Process.Kill() }()
 
 	r := bufio.NewReader(pipe)
-	if *arch == "amd64" && !*raw {
+	if (*arch == "amd64" || *uefi) && !*raw {
 		// Everything up to the kernel's first line is the firmware's.
 		var head bytes.Buffer
 		for !bytes.Contains(head.Bytes(), []byte("fridolin-os kernel")) {

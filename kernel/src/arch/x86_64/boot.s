@@ -9,7 +9,33 @@
 .quad pvh_start
 
 .section .boot, "awx"
+// Entry from our loader, in the 64 bits of the firmware: rdi = address of the same
+// start information, below 4 GB. Back to 32 bits first, so that nothing is left of
+// how the firmware had set up the processor.
+.code64
+.global uefi_start
+uefi_start:
+    cli
+    cld
+    movl %edi, %ebx
+    lgdt boot_gdtr
+    pushq $0x18
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
 .code32
+1:  movl $0x10, %eax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $0x11, %eax            // paging off
+    movl %eax, %cr0
+    movl $0xc0000080, %ecx      // and the 64 bits with it
+    xorl %eax, %eax
+    xorl %edx, %edx
+    wrmsr
+    movl %eax, %cr4
+
 .global pvh_start
 pvh_start:
     cld
@@ -74,7 +100,7 @@ boot_gdt:
     .quad 0x00cf9b000000ffff
 boot_gdtr:
     .word 31
-    .long boot_gdt
+    .quad boot_gdt
 
 // First page tables: 4 GB, seen at 0, at the direct map and at the kernel's base.
 .section .boot.data, "aw"
@@ -111,15 +137,14 @@ boot_stack_top:
 
 .section .text
 // ---- the start of a further processor ----
-// The piece from x86_ap_first to x86_ap_last is copied to 0x8000.
+// The piece from x86_ap_first to x86_ap_last is copied to a page of the first
+// megabyte. The processor starts there with cs = its address / 16.
 .code16
 .global x86_ap_first
 x86_ap_first:
     cli
     cld
-    xorw %ax, %ax
-    movw %ax, %ds
-    lgdtl 0x8000 + ap_gdtr - x86_ap_first
+    lgdtl %cs:(ap_gdtr - x86_ap_first)
     movl %cr0, %eax
     orb $1, %al
     movl %eax, %cr0

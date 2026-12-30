@@ -1,6 +1,8 @@
 //! Devices, and /dev with the small ones.
 pub mod disk;
 pub mod net;
+mod nvme;
+mod parts;
 pub mod pci;
 pub mod virtio;
 pub mod wire;
@@ -12,9 +14,10 @@ use crate::mm::user::Buf;
 use crate::random;
 use crate::tty;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// The small devices, those that are nobody's first: a cell gets only them.
-const SMALL: [(&str, u64, u64); 14] = [
+const SMALL: [(&str, u64, u64); 15] = [
     ("null", 1, 3),
     ("zero", 1, 5),
     ("full", 1, 7),
@@ -29,6 +32,7 @@ const SMALL: [(&str, u64, u64); 14] = [
     ("bucket", 10, 202),
     ("image", 10, 203),
     ("wire", 10, 204),
+    ("system", 10, 205),
 ];
 const NOBODYS: usize = 7;
 /// Makes the names in a /dev.
@@ -42,19 +46,54 @@ pub fn fill(dir: &Arc<dyn Inode>, all: bool) -> Res<()> {
     for (name, to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
         node(name, New::Link(to.as_bytes()), 0o777)?;
     }
-    for (i, (name, _)) in disk::all().iter().enumerate().filter(|_| all) {
-        node(name, New::Node(fs::S_IFBLK, disk::MAJOR << 8 | 16 * i as u64), 0o600)?;
+    Ok(())
+}
+/// The disks and their partitions in /dev. In /dev/ours are links to those of the disk
+/// that we were started from, by what they are: loader, state, system-a, system-b, data.
+pub fn name_disks() -> Res<()> {
+    let dev = fs::folder("/dev").inode.clone();
+    if dev.lookup(b"ours").is_err() {
+        dev.create(b"ours", New::Dir, 0o755, 0, 0)?;
+    }
+    let ours = dev.lookup(b"ours")?;
+    for (dir, kind) in [(&dev, fs::S_IFBLK), (&ours, fs::S_IFLNK)] {
+        for e in dir.list()?.iter().filter(|e| e.mode & fs::S_IFMT == kind && dir.lookup(&e.name).is_ok_and(|i| kind == fs::S_IFLNK || i.stat().rdev >> 8 == disk::MAJOR)) {
+            dir.unlink(&e.name, false)?;
+        }
+    }
+    for k in disk::all() {
+        dev.create(k.name.as_bytes(), New::Node(fs::S_IFBLK, disk::MAJOR << 8 | k.minor), 0o600, 0, 0)?;
+        if !k.ours.is_empty() {
+            ours.create(k.ours.as_bytes(), New::Link(format!("../{}", k.name).as_bytes()), 0o777, 0, 0)?;
+        }
     }
     Ok(())
 }
 pub fn populate(dev: &Spot) {
     fill(&dev.inode, true).expect("/dev");
-    fs::mount(&dev.child(b"pts").expect("/dev/pts"), Dentry::new(Arc::new(tty::PtsFolder), None, alloc::vec::Vec::new()));
+    name_disks().expect("the disks in /dev");
+    fs::mount(&dev.child(b"pts").expect("/dev/pts"), Dentry::new(Arc::new(tty::PtsFolder), None, Vec::new()));
 }
 /// Finds the machine's devices. Before the other processors start: they get to
 /// know the devices' memory by then.
 pub fn start() {
-    for d in virtio::find() {
+    let (mut virtual_ones, mut others) = (virtio::in_buckets(), Vec::new());
+    for d in if crate::arch::inside() { Vec::new() } else { pci::find() } {
+        match virtio::on_pci(d) {
+            Ok(v) => virtual_ones.push(v),
+            Err(d) => others.push(d),
+        }
+    }
+    for d in others {
+        let r = match d.class >> 8 {
+            0x0108 if d.class & 0xff == 2 => nvme::start(&d),
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
+            println!("device {:04x}:{:04x} is of no use: {}", d.kind.0, d.kind.1, e);
+        }
+    }
+    for d in virtual_ones {
         match d.kind {
             1 => net::start_virtual(&d),
             2 => disk::start_virtual(&d),
@@ -70,7 +109,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
     }
     Ok(match (rdev >> 8, rdev & 0xff) {
         (1, n @ (3 | 5 | 7 | 8 | 9 | 11)) => Arc::new(Mem(n as u8)),
-        (disk::MAJOR, n) => Arc::new(disk::Raw(disk::get(n as usize / 16).ok_or(ENXIO)?)),
+        (disk::MAJOR, n) => Arc::new(disk::Raw(disk::get(n).ok_or(ENXIO)?.disk, n)),
         (5, 0) => return tty::open_own(flags),
         (5, 1) => return tty::open_console(flags),
         (5, 2) => return tty::open_ptmx(),
@@ -78,6 +117,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         (10, 201) => Arc::new(crate::net::wire::Control),
         (10, 202) => return crate::arch::bucket::open(),
         (10, 203) => Arc::new(fs::image::Whole),
+        (10, 205) => return fs::image::system(),
         (10, 204) => return wire::open(),
         _ => return Err(ENXIO),
     })

@@ -320,14 +320,14 @@ func (e *end) deliver(mu *sync.Mutex) {
 
 // ---- what is inside a packet ----
 
-type parts struct {
+type pieces struct {
 	v4     bool
 	ip, up int // where they begin
 	end    int
 	proto  byte
 }
 
-func look(b []byte) (p parts, ok bool) {
+func look(b []byte) (p pieces, ok bool) {
 	if len(b) < 34 {
 		return
 	}

@@ -3,6 +3,7 @@
 //! A disk is a row of blocks of 4 KB. Requests are answered in any order, and
 //! what was written is safe only after a flush that was asked for after the
 //! write was answered.
+use super::parts;
 use super::pci::{r32, Interrupt};
 use super::virtio::{Piece, Place, Queue, Virtio};
 use crate::errno::*;
@@ -22,6 +23,8 @@ pub enum Op {
     Read,
     Write,
     Flush,
+    /// So many blocks are free now: the disk need not keep them.
+    Forget(u64),
 }
 pub struct Request {
     pub op: Op,
@@ -38,6 +41,12 @@ pub trait Disk: Send + Sync {
     /// The most pages one request can have.
     fn longest(&self) -> usize;
     fn send(&self, r: Request);
+    /// The unit in which partitions are counted.
+    fn sector(&self) -> usize {
+        512
+    }
+    /// Looks for answers without an interrupt, while the kernel starts or breaks.
+    fn poll(&self);
 }
 
 /// Waits for a number of requests together.
@@ -74,30 +83,124 @@ impl Done for Group {
     }
 }
 
-static DISKS: Mutex<Vec<(String, Arc<dyn Disk>)>> = Mutex::new(Vec::new());
-pub fn all() -> Vec<(String, Arc<dyn Disk>)> {
-    DISKS.lock().clone()
+/// Reads while nobody can sleep yet, or no more.
+pub fn read_now(d: &dyn Disk, block: u64, pages: Vec<Frame>) -> bool {
+    struct Answer(Var<Option<bool>>);
+    impl Done for Answer {
+        fn done(&self, _: &Request, ok: bool) {
+            self.0.set(Some(ok));
+        }
+    }
+    let a = Arc::new(Answer(Var::new(None)));
+    d.send(Request { op: Op::Read, block, pages, done: a.clone() });
+    let end = crate::time::now() + 10_000_000_000;
+    while a.0.get().is_none() && crate::time::now() < end {
+        d.poll();
+        core::hint::spin_loop();
+    }
+    a.0.get() == Some(true)
 }
-pub fn get(n: usize) -> Option<Arc<dyn Disk>> {
-    DISKS.lock().get(n).map(|d| d.1.clone())
+/// A few bytes from anywhere on a disk.
+pub fn bytes_now(d: &Arc<dyn Disk>, at: u64, len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    let mut at = at;
+    while out.len() < len {
+        let f = Frame::zeroed()?;
+        let ok = if crate::sched::may_sleep() {
+            let g = Group::new();
+            g.send(&**d, Op::Read, at / PAGE as u64, vec![f.clone()]);
+            g.wait(0).is_ok()
+        } else {
+            read_now(&**d, at / PAGE as u64, vec![f.clone()])
+        };
+        if !ok {
+            return None;
+        }
+        let skip = (at % PAGE as u64) as usize;
+        let n = (PAGE - skip).min(len - out.len());
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(f.ptr().add(skip), n) });
+        at += n as u64;
+    }
+    Some(out)
 }
-/// Device number of the first disk: major 254, minor 0, 16 apart.
-pub const MAJOR: u64 = 254;
-fn add(d: Arc<dyn Disk>) {
+
+struct Whole {
+    name: String,
+    disk: Arc<dyn Disk>,
+    parts: Vec<parts::Found>,
+    home: bool, // we were started from it
+}
+static DISKS: Mutex<Vec<Whole>> = Mutex::new(Vec::new());
+/// A disk or a partition, with its name and number among the devices, and what it
+/// is to us if it is on the disk that we were started from.
+pub struct Known {
+    pub name: String,
+    pub disk: Arc<dyn Disk>,
+    pub minor: u64,
+    pub ours: &'static str,
+}
+pub fn all() -> Vec<Known> {
+    let mut out = Vec::new();
+    for (i, d) in DISKS.lock().iter().enumerate() {
+        let first = 16 * i as u64;
+        out.push(Known { name: d.name.clone(), disk: d.disk.clone(), minor: first, ours: "" });
+        out.extend(d.parts.iter().map(|p| Known { name: parts::name(&d.name, p.number), disk: p.part.clone(), minor: first + p.number as u64, ours: if d.home { p.name } else { "" } }));
+    }
+    out
+}
+pub fn get(minor: u64) -> Option<Known> {
+    all().into_iter().find(|k| k.minor == minor)
+}
+/// A partition of the disk that we were started from.
+pub fn ours(name: &str) -> Option<Arc<dyn Disk>> {
+    all().into_iter().find(|k| k.ours == name).map(|k| k.disk)
+}
+/// Are these the same, or is one a part of the other?
+pub fn touch(a: &Arc<dyn Disk>, b: &Arc<dyn Disk>) -> bool {
+    Arc::ptr_eq(a, b) || DISKS.lock().iter().any(|d| {
+        let part = |x| d.parts.iter().any(|p| Arc::ptr_eq(&p.part, x));
+        Arc::ptr_eq(&d.disk, a) && part(b) || Arc::ptr_eq(&d.disk, b) && part(a)
+    })
+}
+/// Looks at the partitions again. Those of before are gone, but for whoever has them
+/// open.
+pub fn look_again(minor: u64) -> Res<()> {
+    let i = minor as usize / 16;
+    let d = DISKS.lock().get(i).map(|d| d.disk.clone()).ok_or(ENXIO)?;
+    let (id, found) = parts::find(&d).unwrap_or_default();
     let mut l = DISKS.lock();
-    let name = format!("vd{}", (b'a' + l.len() as u8) as char);
-    println!("disk {}: {} MB", name, d.blocks() / 256);
-    l.push((name, d));
+    l[i].home = parts::home().is_some_and(|h| h == id);
+    l[i].parts = found;
+    Ok(())
+}
+/// Device number of the first disk: major 254, minor 0, 16 apart. The partitions
+/// have those between.
+pub const MAJOR: u64 = 254;
+/// A disk is found. `kind` begins its name.
+pub fn add(kind: &str, disk: Arc<dyn Disk>, what: &str) {
+    let n = DISKS.lock().iter().filter(|d| d.name.starts_with(kind)).count();
+    let name = if kind == "vd" { format!("vd{}", (b'a' + n as u8) as char) } else { format!("{}{}", kind, n) };
+    println!("disk {}: {} MB {}", name, disk.blocks() / 256, what);
+    let i = {
+        let mut l = DISKS.lock();
+        l.push(Whole { name, disk, parts: Vec::new(), home: false });
+        l.len() - 1
+    };
+    let _ = look_again(16 * i as u64);
 }
 
 // ---- the virtual disk ----
 const F_RO: u64 = 1 << 5;
+const F_SECTOR: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
+const F_FORGET: u64 = 1 << 13;
 struct Virtual {
     v: Virtio,
     q: Queue,
     blocks: u64,
+    sector: usize,
     heads: Frame, // for each place in the ring: 16 bytes of request, 1 of answer
+    ranges: Frame, // and 16 bytes to say what is to be forgotten
     running: Mutex<Vec<Option<Request>>>,
     waiting: Mutex<VecDeque<Request>>,
 }
@@ -119,6 +222,7 @@ impl Virtual {
                 Op::Read => 0u32,
                 Op::Write => 1,
                 Op::Flush => 4,
+                Op::Forget(_) => 11,
             };
             unsafe {
                 let p = self.heads.ptr().add(head);
@@ -134,6 +238,14 @@ impl Virtual {
                     Some(l) if pieces_join(l, f.pa(), r.op) => l.1 += PAGE,
                     _ => pieces.push((f.pa(), PAGE, r.op == Op::Read)),
                 }
+            }
+            if let Op::Forget(n) = r.op {
+                unsafe {
+                    let p = self.ranges.ptr().add(16 * i);
+                    (p as *mut u64).write_volatile(r.block * (PAGE as u64 / 512));
+                    (p.add(8) as *mut u64).write_volatile(n * (PAGE as u64 / 512));
+                }
+                pieces.push((self.ranges.pa() + 16 * i, 16, false));
             }
             pieces.push((self.heads.pa() + head + 16, 1, true));
             match self.q.send(&pieces) {
@@ -164,14 +276,24 @@ impl Disk for Virtual {
         128.min(self.q.longest() - 2)
     }
     fn send(&self, r: Request) {
-        if r.op != Op::Flush && r.block.checked_add(r.pages.len() as u64).is_none_or(|e| e > self.blocks) {
+        let len = if let Op::Forget(n) = r.op { n } else { r.pages.len() as u64 };
+        if r.op != Op::Flush && r.block.checked_add(len).is_none_or(|e| e > self.blocks) {
             return r.done.done(&r, false);
+        }
+        if matches!(r.op, Op::Forget(n) if !self.v.has(F_FORGET) || n == 0 || n > 1 << 20) {
+            return r.done.done(&r, true);
         }
         if r.op == Op::Flush && !self.v.has(F_FLUSH) {
             return r.done.done(&r, true); // it writes through
         }
         self.waiting.lock().push_back(r);
         self.push();
+    }
+    fn sector(&self) -> usize {
+        self.sector
+    }
+    fn poll(&self) {
+        self.interrupt();
     }
 }
 impl Interrupt for Virtual {
@@ -192,21 +314,23 @@ impl Interrupt for Virtual {
     }
 }
 pub fn start_virtual(d: &Place) {
-    let Some(v) = Virtio::new(d, F_FLUSH | F_RO) else { return println!("a virtual disk does not start") };
+    let Some(v) = Virtio::new(d, F_FLUSH | F_RO | F_SECTOR | F_FORGET) else { return println!("a virtual disk does not start") };
     let own = v.own();
     let sectors = r32(own) as u64 | (r32(own + 4) as u64) << 32;
     let Some(q) = v.queue(0, 128) else { return };
-    let Some(heads) = Frame::zeroed() else { return };
+    let (Some(heads), Some(ranges)) = (Frame::zeroed(), Frame::zeroed()) else { return };
+    let sector = if v.has(F_SECTOR) { r32(own + 20) as usize } else { 512 };
+    let sector = if [1024, 2048, 4096].contains(&sector) { sector } else { 512 };
     let running = Mutex::new((0..q.size()).map(|_| None).collect());
-    let disk = Arc::new(Virtual { v, q, blocks: sectors / 8, heads, running, waiting: Mutex::new(VecDeque::new()) });
+    let disk = Arc::new(Virtual { v, q, blocks: sectors / 8, sector, heads, ranges, running, waiting: Mutex::new(VecDeque::new()) });
     d.start(disk.clone());
     disk.v.ready();
-    add(disk);
+    add("vd", disk, "");
 }
 
 // ---- a disk as a file, /dev/vda ----
 /// Everything goes straight to the disk; nothing is kept in memory.
-pub struct Raw(pub Arc<dyn Disk>);
+pub struct Raw(pub Arc<dyn Disk>, pub u64);
 impl Raw {
     fn bytes(&self) -> u64 {
         self.0.blocks() * PAGE as u64
@@ -259,7 +383,7 @@ impl Ops for Raw {
         self.each(off, buf, false)
     }
     fn write(&self, _: &File, buf: &mut Buf, off: u64) -> Res {
-        if crate::fs::store::control::uses(&self.0) {
+        if crate::fs::store::control::uses(&self.0) || crate::fs::image::uses(&self.0) {
             return Err(EBUSY);
         }
         self.each(off, buf, true)
@@ -277,8 +401,14 @@ impl Ops for Raw {
         match cmd {
             0x8008_1272 => user::put(arg, self.bytes())?,
             0x1260 => user::put(arg, self.bytes() / 512)?,
-            0x1268 => user::put(arg, 512u32)?,
+            0x1268 => user::put(arg, self.0.sector() as u32)?,
             0x127b => user::put(arg, PAGE as u32)?,
+            // The table of partitions is new.
+            0x125f => {
+                crate::proc::right(crate::proc::cap::SYS_ADMIN)?;
+                look_again(self.1)?;
+                super::name_disks()?;
+            }
             _ => return Err(ENOTTY),
         }
         Ok(0)

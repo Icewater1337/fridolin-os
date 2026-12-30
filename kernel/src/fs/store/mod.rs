@@ -868,7 +868,7 @@ fn most_unsaved() -> usize {
     (crate::mm::frame::total_pages() / 10).clamp(1024, 65536)
 }
 /// How much memory stays free when files are read.
-fn low() -> usize {
+pub fn low() -> usize {
     crate::mm::frame::total_pages() / 16
 }
 /// So many pages may be on their way to the disk at a time: each is a copy.
@@ -879,7 +879,7 @@ impl Store {
     /// Before a further page of a file goes into memory. Not with the trees
     /// locked.
     pub fn keep_free(&self) {
-        if crate::mm::frame::free_pages() < low() && shrink(256) == 0 && self.unsaved.get() > 256 && !self.dead.get() {
+        if crate::mm::frame::free_pages() < low() && shrink(256) + super::image::shrink(256) == 0 && self.unsaved.get() > 256 && !self.dead.get() {
             // Nothing is left that could be read again: save, then it is.
             let _ = self.save(false);
             shrink(1024);
@@ -933,6 +933,7 @@ fn keeper() {
         let _ = crate::wait::until(|a| a(&HURRY), Some(crate::time::now() + 1_000_000_000), || None::<()>);
         if crate::mm::frame::free_pages() < low() {
             shrink(low() / 4);
+            super::image::shrink(low() / 4);
         }
         let all = STORES.lock().clone();
         let mut files = 0;

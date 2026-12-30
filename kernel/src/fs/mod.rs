@@ -302,7 +302,7 @@ impl Drop for Dentry {
 }
 /// Memory is short: gives back what can be read again. Not with a lock held.
 pub fn make_room() -> bool {
-    let mut n = store::shrink(1024);
+    let mut n = store::shrink(1024) + image::shrink(1024);
     if n == 0 && store::sync_all().is_ok() {
         n = store::shrink(1024);
     }
@@ -619,7 +619,7 @@ pub fn at(path: &str) -> Res<Spot> {
     let p = root_place();
     follow(&p, p.root.clone(), path.as_bytes(), true)?.get()
 }
-fn folder(path: &str) -> Spot {
+pub fn folder(path: &str) -> Spot {
     let p = root_place();
     let f = follow(&p, p.root.clone(), path.as_bytes(), true).expect(path);
     match &f.spot {

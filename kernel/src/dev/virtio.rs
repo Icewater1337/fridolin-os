@@ -28,17 +28,15 @@ enum Bus {
     Pci(Device),
     Bucket(usize),
 }
-pub fn find() -> Vec<Place> {
-    if arch::inside() {
-        return (0..16).filter_map(in_bucket).collect();
-    }
-    pci::find().into_iter().filter_map(on_pci).collect()
+pub fn in_buckets() -> Vec<Place> {
+    (0..16).filter(|_| arch::inside()).filter_map(in_bucket).collect()
 }
-fn on_pci(d: Device) -> Option<Place> {
+/// Gives a device back that is none of these.
+pub fn on_pci(d: Device) -> Result<Place, Device> {
     let kind = match d.kind {
         (0x1af4, p @ 0x1040..=0x107f) => p - 0x1040,
         (0x1af4, 0x1000..=0x103f) => d.sub,
-        _ => return None,
+        _ => return Err(d),
     };
     let (mut parts, mut step) = ([0; 5], 0);
     for c in d.caps(9) {
@@ -50,7 +48,7 @@ fn on_pci(d: Device) -> Option<Place> {
             }
         }
     }
-    Some(Place { kind, parts, step, bus: Bus::Pci(d) })
+    Ok(Place { kind, parts, step, bus: Bus::Pci(d) })
 }
 /// The bus of a bucket: every 4 KB a device, its parts in fixed places, the last
 /// two registers our own: its kind, and which interrupt it is to use.

@@ -3,14 +3,22 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 )
 
-// The data disk: the first one there is. It has one volume, "data", at /data.
-// In a bucket it has others, see inside.go.
-const dataDisk = "vda"
+// The data disk: the partition for it on the disk that we were started from, else
+// the first disk there is. It has one volume, "data", at /data. In a bucket it has
+// others, see inside.go.
+var dataDisk = "vda"
+
+func init() {
+	if to, err := os.Readlink("/dev/ours/data"); err == nil {
+		dataDisk = filepath.Base(to)
+	}
+}
 
 type place struct{ volume, at string }
 
