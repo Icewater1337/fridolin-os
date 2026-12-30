@@ -108,3 +108,11 @@ the kernel:
 
 Inside the system, `/proc/cells` lists the cells and what each uses, `/proc/slabinfo` what
 the kernel keeps for itself.
+
+## Thanks
+
+To [Capybara](https://github.com/adrianliechti/capybara), an operating system in Go that
+came before this one. It showed that a small system of one's own can run ordinary Linux
+programs, and several ideas here come from it, such as two versions of the system side by
+side with an automatic way back. None of its code is in here. The list of what we owe it is in
+[docs/PLAN.md](docs/PLAN.md#what-we-take-from-capybara).
