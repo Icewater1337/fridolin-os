@@ -464,7 +464,8 @@ impl Machine {
         let r = if address < SIZE { space::serve(SLOT + address, want) } else { Err(space::Fault::NotMapped) };
         match r {
             Ok(()) => {
-                if !self.show(address) {
+                let around = if self.pc.is_some() { self.more(address, want) } else { 16 * PAGE };
+                if !self.show(address, around) {
                     proc::out_of_memory();
                 }
                 None
@@ -480,13 +481,12 @@ impl Machine {
         }
     }
     /// Takes over what the program has at this address and around it.
-    fn show(&self, address: usize) -> bool {
-        const AROUND: usize = 16 * PAGE;
+    fn show(&self, address: usize, around: usize) -> bool {
         let Some(s) = sched::current().space() else { return true };
         let i = s.inner.lock();
-        let from = SLOT + (address & !(AROUND - 1));
+        let from = SLOT + (address & !(around - 1));
         let mut enough = true;
-        i.pt.each(from, from + AROUND, |va, e| {
+        i.pt.each(from, from + around, |va, e| {
             if *e & 1 != 0 && enough {
                 match self.tables.entry(va - SLOT) {
                     Some(t) => *t = *e,

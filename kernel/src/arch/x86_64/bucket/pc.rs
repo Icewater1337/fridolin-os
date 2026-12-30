@@ -649,6 +649,21 @@ impl Machine {
         }
         Some(None)
     }
+    /// Such a system takes all of its memory sooner or later, to wipe it. So it gets a
+    /// larger piece at once where it writes to a new place, and does not come out for
+    /// each page. Returns the size of the piece.
+    pub(super) fn more(&self, address: usize, want: u8) -> usize {
+        const PIECE: usize = 64 * PAGE;
+        let from = SLOT + (address & !(PIECE - 1));
+        if want == space::W {
+            for va in (from..from + PIECE).step_by(PAGE) {
+                if !frame::enough(frame::payer()) || space::serve(va, want).is_err() {
+                    break;
+                }
+            }
+        }
+        PIECE
+    }
     fn whole(&self) -> &Whole {
         self.pc.as_ref().expect("only of a PC")
     }
