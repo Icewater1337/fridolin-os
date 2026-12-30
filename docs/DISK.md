@@ -12,8 +12,11 @@ For whoever changes `kernel/src/fs/store`. How it is used is at the end.
 - **Wrong data is never handed out.** Every block has a checksum, kept with
   whoever points to it. A block that is damaged, old or in the wrong place is an
   error, not data.
-- **A damaged disk still opens**, but only for reading, so that the rest can be
-  copied away.
+- **One bad spot does not cost more than the page of the file it is in.** What
+  holds everything together, the blocks of the trees, is there twice, far apart. If
+  one of the two is damaged, the other one is used and puts it right.
+- **A disk that is damaged worse still opens**, but only for reading, so that the
+  rest can be copied away.
 
 ## How
 
@@ -31,6 +34,12 @@ the root of a tree; the last step is one block that names the new root.
   one after the next is made, so there is always one to fall back to.
 - **Everything is in B+ trees** of 4 KB blocks: one for the disk (volumes,
   snapshots) and one for each volume (files, names, where the data is).
+- **Pointers name two places** and one checksum. The second place is 0 if the disk
+  was full, or if the block is from before M4: such disks are read as they are, and
+  every block that changes gets its second one.
+- **What is free is told to the disk** (`TRIM`): ten minutes after it is opened all
+  of it, piece by piece, then every ten minutes what became free. A piece counts as
+  used while the disk forgets it.
 - **What is free is not stored.** Opening a disk goes through the trees and finds
   out; so this can never contradict them, and every start checks all trees. It
   costs time with very many files, see below.
@@ -52,6 +61,9 @@ The worst ones, because they show what kind of test is needed:
   the power cut test missed it: its disk answered at once and in order. Now every
   request takes a random time and answers come in any order. **When something in
   the way a state is saved changes, run many cuts with different disk speeds.**
+- A test for the reports of free blocks passed although blocks were reported too
+  early, on purpose: it never got as far as the case. Since then the disk of that test
+  fills with garbage what it forgets, and does so between any two cuts.
 - Reading ahead with no memory left handed out an error for good data.
 - Disconnecting a disk without saving left its files in memory for ever.
 
@@ -59,11 +71,9 @@ The worst ones, because they show what kind of test is needed:
 
 | Gap | Matters when |
 | --- | --- |
-| Trees are kept once. One bad spot in them makes the disk read-only | Real disk, M4: keep them twice |
 | Opening reads all trees: about 1 s for a million files on a fast disk (estimate, not measured) | Large disks, M4: store the list of free blocks |
 | No encryption | M2 to M4, with the disk key |
 | No quota for a volume | M2, cells |
-| Freed blocks are not reported to the disk (`TRIM`) | Real disk, M4 |
 | Extra file attributes, `O_DIRECT` (accepted, but goes through memory) | When a program needs it |
 
 ## Using it

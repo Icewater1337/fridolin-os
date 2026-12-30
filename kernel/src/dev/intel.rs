@@ -119,7 +119,8 @@ fn cable(regs: usize, at: u32, write: Option<u32>) -> Option<u32> {
 }
 pub fn start(d: &Device) -> Result<(), &'static str> {
     let regs = d.bars[0].0;
-    if regs == 0 || d.caps(17).is_empty() {
+    // Its interrupts are messages, which are only used on a PC here.
+    if regs == 0 || d.caps(17).is_empty() || !cfg!(target_arch = "x86_64") {
         return Err("it has no address or no interrupts");
     }
     let set = |at: usize, bits: u32| w32(regs + at, r32(regs + at) | bits);

@@ -9,6 +9,7 @@ def need(ok, *what):
     if not ok: raise SystemExit("VOLUMES FAIL " + " ".join(map(str, what)))
 def state():
     w = open("/dev/store").read().split(); need(w[w.index("state") + 2] == "good", "the disk", open("/dev/store").read()); return int(w[w.index("free") + 1]) + int(w[w.index("held") + 1])
+def told(): global forgot; w = open("/dev/store").read().split(); forgot += int(w[w.index("forgot") + 1])
 def fails(c, *codes):
     try: do(c)
     except OSError as e: need(e.errno in codes, c, e); return
@@ -24,7 +25,7 @@ def wrong(d, want): # files that are not as they should be; one after the other,
 seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 30
 seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 print("numbers from", seed, flush=True); r = random.Random(seed); start = time.monotonic()
-do("format vda erase"); do("open vda"); do("create vda:one"); base = state(); numbers = 0
+do("format vda erase"); do("open vda"); do("create vda:one"); base = state(); numbers = forgot = 0
 def path(v): return "/v/" + v
 def mount(v): os.makedirs(path(v), exist_ok=True); do(f"mount vda:{v} {path(v)}")
 vols = {"one": {}}; snaps = {}; origin = {}; mount("one"); steps = 0
@@ -95,10 +96,11 @@ while time.monotonic() - start < seconds:
             with open(d + p, "r+b", 0) as f: k = f.write(b)
             have[p] = b[:k] + have[p][k:]
         except OSError as e: need(e.errno == errno.ENOSPC, "changing on a full disk:", e)
-    if full % 3 == 0: do("check vda data"); do("close vda"); do("open vda"); mount("full")
+    if full % 3 == 0: do("check vda data"); told(); do("close vda"); do("open vda"); mount("full")
     l = wrong(d, have); need(not l, "full disk: differs", l)
     for p in r.sample(list(have), r.choice([1, len(have) // 2, len(have)])): os.unlink(d + p); del have[p]
     state()
 for p in have: os.unlink(d + p)
 do("unmount " + d); do("delete vda:full"); do("check vda data"); need(base - state() <= 4, "blocks got lost:", base, "were free, now", state())
-print(f"VOLUMES PASS, {steps} steps, {full} times full")
+told(); need(forgot > 0 or "trim=0" not in open("/proc/cmdline").read(), "the disk was never told what is free")
+print(f"VOLUMES PASS, {steps} steps, {full} times full, {forgot} free blocks forgotten")

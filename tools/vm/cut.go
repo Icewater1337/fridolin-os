@@ -6,6 +6,7 @@ package main
 //	cut N SEED   cut the power at the Nth request from now
 //	on           switch it on again
 //	flip N SEED  change N single bits somewhere in what was written so far
+//	half 0 SEED  damage one of the two of each block of the trees
 //	keep         remember what is on the disk
 //	back         and put that back
 //
@@ -156,6 +157,22 @@ func (d *cutDisk) order(s string) {
 		copy(d.safe, d.kept)
 		copy(d.now[:d.top], d.safe[:d.top])
 		d.top, d.pending = uint64(len(d.kept)), nil
+	case "half":
+		fmt.Sscan(rest, &n, &seed)
+		for at := uint64(0); at < d.top; at += 4096 {
+			b := d.now[at : at+4096]
+			if string(b[:4]) != "FNOD" {
+				continue
+			}
+			// Both name the first one's place and when they were made.
+			first, made := binary.LittleEndian.Uint64(b[24:]), binary.LittleEndian.Uint64(b[16:])
+			r := rand.New(rand.NewSource(seed ^ int64(first*1000003+made)))
+			if (r.Intn(2) == 0) == (first*4096 == at) {
+				o := at + uint64(r.Intn(4096))
+				d.now[o] ^= 1
+				d.safe[o] ^= 1
+			}
+		}
 	case "flip":
 		fmt.Sscan(rest, &n, &seed)
 		r := rand.New(rand.NewSource(seed))
@@ -211,7 +228,7 @@ func (d *cutDisk) serve(c net.Conn) error {
 		return err
 	}
 	const haveOpt = uint64(0x49484156454F5054)
-	const flags = uint16(1 | 1<<2) // has flags, takes flushes
+	const flags = uint16(1 | 1<<2 | 1<<5) // has flags, takes flushes and is told what is free
 	put(uint64(0x4e42444d41474943), haveOpt, uint16(3))
 	var clientFlags uint32
 	if err := binary.Read(r, be, &clientFlags); err != nil {
@@ -285,6 +302,13 @@ func (d *cutDisk) serve(c net.Conn) error {
 		if h.Kind == 1 {
 			if _, err := io.ReadFull(r, data); err != nil {
 				return err
+			}
+		}
+		if h.Kind == 4 {
+			// What is free may contain anything afterwards.
+			h.Kind = 1
+			for i := range data {
+				data[i] = 0xdb
 			}
 		}
 		ok := h.Kind == 0 || h.Kind == 1 || h.Kind == 3

@@ -127,7 +127,7 @@ fn list() -> String {
             out.push_str(" closed\n");
             continue;
         };
-        let _ = writeln!(out, " free {} held {} state {} {}", s.counts.free.get(), s.counts.held.get(), s.safe.get(), if s.dead.get() { "failed" } else { "good" });
+        let _ = writeln!(out, " free {} held {} state {} {} mended {} forgot {}", s.counts.free.get(), s.counts.held.get(), s.safe.get(), if s.dead.get() { "failed" } else { "good" }, s.counts.mended.get(), s.counts.forgot.get());
         let _ = writeln!(out, "memory {} pages {} unsaved {}", name, s.pages.get(), s.unsaved.get());
         for v in s.core.lock().vols.values() {
             let _ = writeln!(out, "{} {}:{} used {} time {}", if v.state != 0 { "snapshot" } else { "volume" }, name, v.name, v.tree.used, v.time / 1_000_000_000);

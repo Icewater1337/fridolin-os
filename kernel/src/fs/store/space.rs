@@ -12,8 +12,20 @@ pub struct Counts {
     pub held: Var<u64>, // freed, but not to be used again yet
     pub changed: Var<bool>,
     pub full: Var<bool>, // too many changed blocks of the trees in memory
+    pub mended: Var<u64>, // damaged blocks that were put right
+    pub forgot: Var<u64>, // free blocks that the disk was told of
+}
+/// What a free block is wanted for. Each has its own place to look first.
+#[derive(Clone, Copy)]
+pub enum For {
+    Files,
+    Trees,
+    Seconds,
 }
 impl Counts {
+    pub fn new(free: u64) -> Arc<Counts> {
+        Arc::new(Counts { free: Var::new(free), held: Var::new(0), changed: Var::new(false), full: Var::new(false), mended: Var::new(0), forgot: Var::new(0) })
+    }
     fn add(&self, free: i64, held: i64) {
         self.free.set(self.free.get().wrapping_add_signed(free));
         self.held.set(self.held.get().wrapping_add_signed(held));
@@ -27,7 +39,11 @@ pub struct Space {
     /// Freed, but part of a state the disk may still fall back to: when that
     /// was, and what.
     waiting: VecDeque<(u64, Vec<(u64, u32)>)>,
-    next: [u64; 2], // where to look first, for files and for the trees
+    next: [u64; 3],
+    /// What the disk does not know to be free: these since the last time, or all that
+    /// is free from some block on.
+    news: Vec<(u64, u32)>,
+    all: Option<u64>,
 }
 impl Space {
     pub fn new(blocks: u64) -> Space {
@@ -35,7 +51,7 @@ impl Space {
         if blocks % 64 != 0 {
             *used.last_mut().unwrap() = u64::MAX << (blocks % 64);
         }
-        Space { used, blocks, counts: Arc::new(Counts { free: Var::new(blocks), held: Var::new(0), changed: Var::new(false), full: Var::new(false) }), waiting: VecDeque::new(), next: [blocks / 8, 0] }
+        Space { used, blocks, counts: Counts::new(blocks), waiting: VecDeque::new(), next: [blocks / 8, 0, blocks / 2], news: Vec::new(), all: Some(0) }
     }
     fn is_used(&self, b: u64) -> bool {
         self.used[(b / 64) as usize] >> (b % 64) & 1 != 0
@@ -63,11 +79,11 @@ impl Space {
     }
     /// Up to `want` blocks in a row: a full piece if there is one near, else
     /// the longest seen.
-    pub fn take(&mut self, want: u32, tree: bool) -> Option<(u64, u32)> {
+    pub fn take(&mut self, want: u32, what: For) -> Option<(u64, u32)> {
         if self.counts.free.get() == 0 {
             return None;
         }
-        let mut at = self.next[tree as usize];
+        let mut at = self.next[what as usize];
         let mut best = (0, 0);
         let mut wrapped = false;
         let mut tries = 0;
@@ -94,7 +110,7 @@ impl Space {
         if n == 0 || !self.mark(s, n) {
             return None;
         }
-        self.next[tree as usize] = s + n as u64;
+        self.next[what as usize] = s + n as u64;
         Some((s, n))
     }
     /// Never written, so nothing can need it: free at once.
@@ -120,8 +136,43 @@ impl Space {
             for (s, n) in self.waiting.pop_front().unwrap().1 {
                 self.counts.add(0, -(n as i64));
                 self.give_back(s, n);
+                if self.news.len() < 1 << 16 {
+                    self.news.push((s, n));
+                } else {
+                    self.news.clear();
+                    self.all = Some(0);
+                }
             }
         }
+    }
+    /// The next free blocks the disk is to be told of. They count as used until
+    /// `forgotten`, so that nobody takes them meanwhile.
+    pub fn take_free(&mut self, most: u64) -> Option<(u64, u64)> {
+        let (from, end) = match self.all {
+            Some(at) => (at, self.blocks),
+            None => self.news.pop().map(|(s, n)| (s, s + n as u64))?,
+        };
+        let start = self.first(from).unwrap_or(self.blocks).min(end);
+        let mut n = 0;
+        while n < most && start + n < end && !self.is_used(start + n) {
+            self.used[((start + n) / 64) as usize] |= 1 << ((start + n) % 64);
+            n += 1;
+        }
+        let rest = start + n;
+        if self.all.is_some() {
+            self.all = (rest < end).then_some(rest);
+        } else if rest < end {
+            self.news.push((rest, (end - rest) as u32));
+        }
+        let free = &self.counts.free;
+        free.set(free.get() - n);
+        Some((start, n))
+    }
+    pub fn forgotten(&mut self, start: u64, n: u64) {
+        (start..start + n).for_each(|b| self.used[(b / 64) as usize] &= !(1 << (b % 64)));
+        let c = &self.counts;
+        c.free.set(c.free.get() + n);
+        c.forgot.set(c.forgot.get() + n);
     }
     /// Is exactly what `walked` found in use here, too, or still waiting?
     /// Else one block where they differ.

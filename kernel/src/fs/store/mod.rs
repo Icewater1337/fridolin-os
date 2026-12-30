@@ -126,6 +126,7 @@ pub struct Store {
     unsaved: Var<usize>,   // of them changed
     pub files: Var<usize>, // changed files
     since: Var<u64>,       // when the first of them changed
+    forget: Var<u64>,      // when the disk is told next what is free
     /// After a mistake of the disk nothing is written any more.
     dead: Var<bool>,
     mounted: Mutex<Vec<Arc<Volume>>>,
@@ -245,6 +246,10 @@ fn known(vols: &BTreeMap<u64, Record>, v: &Record) -> u64 {
 /// Tests let damaged blocks through, to see that nothing crashes on what is in
 /// them (option sums=off).
 static SUMS: Var<bool> = Var::new(true);
+/// May something be written where only a pointer says that it belongs?
+fn sure() -> bool {
+    SUMS.get()
+}
 pub fn intact(b: &[u8], crc: u32) -> bool {
     crc32c(0, b) == crc || !SUMS.get()
 }
@@ -323,6 +328,7 @@ impl Store {
             unsaved: Var::new(0),
             files: Var::new(0),
             since: Var::new(0),
+            forget: Var::new(crate::time::now() + forget_every()),
             dead: Var::new(whole.is_err()),
             mounted: Mutex::new(Vec::new()),
             secret: s.secret,
@@ -365,12 +371,12 @@ impl Store {
     // ---- space ----
     /// Blocks that only deleting may use, so that it is always possible.
     fn reserve(&self) -> u64 {
-        (self.disk.blocks() / 50).clamp(64, 8192)
+        (self.disk.blocks() / 50).clamp(128, 16384)
     }
     /// Every changed page needs its new block and, at worst, new blocks of the
-    /// tree above it.
+    /// tree above it, each of them twice.
     fn wanted(&self, pages: usize) -> u64 {
-        3 * (self.unsaved.get() + pages) as u64 + 5 * self.files.get() as u64
+        5 * (self.unsaved.get() + pages) as u64 + 10 * self.files.get() as u64
     }
     /// All blocks, and those a program can still fill.
     pub fn usage(&self) -> (u64, u64) {
@@ -493,6 +499,10 @@ impl Store {
         self.counts.changed.set(changed);
         c.trees.trim();
         drop(files);
+        if forget_every() == 0 {
+            self.forget.set(0);
+            HURRY.wake();
+        }
         Ok(())
     }
     /// Everything that changed goes into the trees, and the trees to the disk.
@@ -570,6 +580,36 @@ impl Store {
             c.trees.put(&mut c.pool, (DEAD << 60 | d.list, d.start), dead_value(&d))?;
         }
         Ok(())
+    }
+
+    /// Tells the disk about some of what is free now. True if there may be more.
+    fn forget(&self) -> bool {
+        // Nobody else saves, compares or closes meanwhile.
+        let _turn = self.commit.take();
+        if self.dead.get() {
+            return false;
+        }
+        // Programs must not notice that some is missing for a moment.
+        let (mut left, mut l, mut more) = ((self.counts.free.get() / 8).min(1 << 18), Vec::new(), true);
+        {
+            let mut c = self.core.lock();
+            while left > 0 && l.len() < 256 && more {
+                match c.trees.space.take_free(left) {
+                    Some((_, 0)) => {}
+                    Some((s, n)) => {
+                        left -= n;
+                        l.push((s, n));
+                    }
+                    None => more = false,
+                }
+            }
+        }
+        let g = Group::new();
+        l.iter().for_each(|(s, n)| g.send(&*self.disk, Op::Forget(*n), *s, Vec::new()));
+        let _ = g.wait(0); // no harm if it did not
+        let mut c = self.core.lock();
+        l.iter().for_each(|(s, n)| c.trees.space.forgotten(*s, *n));
+        more && !l.is_empty()
     }
 
     // ---- volumes ----
@@ -772,9 +812,10 @@ impl Store {
         let mut c = self.core.lock();
         let c = &mut *c;
         let mut found = start_space(self.disk.blocks());
-        found.counts = Arc::new(Counts { free: Var::new(0), held: Var::new(0), changed: Var::new(false), full: Var::new(false) });
+        found.counts = Counts::new(0);
         let ours = core::mem::replace(&mut c.trees.space, found);
         let mut bad: Vec<String> = Vec::new();
+        c.trees.thorough = true;
         let mut r = c.trees.walk(c.pool.root, 0, &mut |_, _, _| true);
         let mut files = 0;
         for v in c.vols.values() {
@@ -816,7 +857,10 @@ impl Store {
                 }
             }
         }
+        c.trees.thorough = false;
         let mut found = core::mem::replace(&mut c.trees.space, ours);
+        let c1 = &self.counts.mended;
+        c1.set(c1.get() + found.counts.mended.get());
         for v in c.vols.values().filter(|_| data) {
             r = r.and_then(|_| self.read_all(&mut c.trees, v, known(&c.vols, v).max(v.tree.floor), &mut bad));
         }
@@ -926,6 +970,11 @@ pub fn sync_all() -> Res<()> {
     let all = STORES.lock().clone();
     all.iter().try_for_each(|s| s.sync())
 }
+/// How often disks are told what is free. It makes them faster and last longer, and
+/// is not urgent. Tests want it all the time (trim=0).
+fn forget_every() -> u64 {
+    crate::option("trim").and_then(|t| t.parse::<u64>().ok()).unwrap_or(600) * 1_000_000_000
+}
 /// The kernel's own thread: saves what is older than five seconds and looks
 /// after the memory.
 fn keeper() {
@@ -947,6 +996,13 @@ fn keeper() {
             } else if now - s.since.get() > 4_000_000_000 || s.unsaved.get() > most_unsaved() / 2 {
                 s.since.set(0);
                 let _ = s.sync();
+            }
+            while now > s.forget.get() {
+                if !s.forget() {
+                    s.forget.set(now + forget_every());
+                } else if forget_every() > 0 {
+                    break; // the rest in a second
+                }
             }
         }
         if files > crate::mm::frame::total_pages() / 16 {

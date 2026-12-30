@@ -20,9 +20,9 @@ many-numbers   250   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py
 disk            60   disk python3 /tests/disk.py
 store           90   disk python3 /tests/store.py 30
-cuts           @CUTTIME@ cutdisk python3 /tests/cuts.py @CUTS@
+cuts           @CUTTIME@ cutdisk kernel:trim=0 python3 /tests/cuts.py @CUTS@
 ends            60   cpus=4 disk python3 /tests/ends.py
-volumes        150   cutdisk python3 /tests/volumes.py 30
+volumes        150   cutdisk kernel:trim=0 python3 /tests/volumes.py 30
 damage         150   cutdisk python3 /tests/damage.py 60
 big            200   disk mem=1G /tests/big.sh
 damage-in      150   cutdisk kernel:sums=off python3 /tests/damage.py 150
@@ -30,9 +30,9 @@ net-habits     150   far mem=1G python3 /tests/net.py habits
 net-corners    150   far mem=1G python3 /tests/net.py corners
 net-noise      120   far mem=1G python3 /tests/net.py noise45
 net-speed      150   far mem=1G python3 /tests/net.py speed
-chip-habits    150   chip=igb far mem=1G python3 /tests/net.py habits
-chip-noise     120   chip=igb far mem=1G python3 /tests/net.py noise45
-chip-speed     150   chip=igb far mem=1G python3 /tests/net.py speed
+chip-habits    150   amd64 chip=igb far mem=1G python3 /tests/net.py habits
+chip-noise     120   amd64 chip=igb far mem=1G python3 /tests/net.py noise45
+chip-speed     150   amd64 chip=igb far mem=1G python3 /tests/net.py speed
 net-world      170   host: tests/world.sh @ARCH@
 rights          60   python3 /tests/rights.py
 odd             60   python3 /tests/odd.py

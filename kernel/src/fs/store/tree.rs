@@ -3,8 +3,10 @@
 //! Every change makes new blocks from the changed place up to the root, once
 //! for each state; the old ones stay until nobody can need them. Who points to
 //! a block knows its checksum and the number of the state it was made in, so
-//! a block that is damaged, old or in the wrong place is noticed.
-use super::space::Space;
+//! a block that is damaged, old or in the wrong place is noticed. Each block is
+//! there twice, far apart: the second one takes the place of a damaged one, and
+//! puts it right.
+use super::space::{For, Space};
 use crate::arch::crc32c;
 use crate::dev::disk::{Disk, Group, Op};
 use crate::errno::*;
@@ -27,6 +29,8 @@ const CHILDREN: usize = ROOM / CHILD;
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Ptr {
     pub block: u64,
+    /// The same again, or 0: disks from before that, and full ones.
+    pub second: u64,
     pub made: u64,
     pub crc: u32,
 }
@@ -70,6 +74,8 @@ pub struct Trees {
     pub safe: u64, // and of the last one on the disk
     pub dead: Vec<Dead>,
     nodes: BTreeMap<u64, Node>,
+    /// `walk` also looks at the second ones, and at what is in memory already.
+    pub thorough: bool,
 }
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
@@ -83,14 +89,19 @@ pub fn bytes(f: &Frame) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(f.ptr(), PAGE) }
 }
 impl Ptr {
+    /// Both places have 48 bits. Those of the second are where there were zeros once.
     pub fn write(&self, b: &mut [u8]) {
-        b[..8].copy_from_slice(&self.block.to_le_bytes());
+        b[..8].copy_from_slice(&(self.block | self.second << 48).to_le_bytes());
         b[8..16].copy_from_slice(&self.made.to_le_bytes());
         b[16..20].copy_from_slice(&self.crc.to_le_bytes());
-        b[20..24].fill(0);
+        b[20..24].copy_from_slice(&((self.second >> 16) as u32).to_le_bytes());
     }
     pub fn read(b: &[u8]) -> Ptr {
-        Ptr { block: u64_at(b, 0), made: u64_at(b, 8), crc: u32_at(b, 16) }
+        let first = u64_at(b, 0);
+        Ptr { block: first << 16 >> 16, second: first >> 48 | (u32_at(b, 20) as u64) << 16, made: u64_at(b, 8), crc: u32_at(b, 16) }
+    }
+    pub fn places(self) -> impl Iterator<Item = u64> {
+        [self.block, self.second].into_iter().filter(|b| *b != 0)
     }
 }
 impl Node {
@@ -211,7 +222,7 @@ impl Trees {
     }
     pub fn new(disk: Arc<dyn Disk>, now: u64) -> Trees {
         let blocks = disk.blocks();
-        Trees { disk, space: Space::new(blocks), now, safe: now - 1, dead: Vec::new(), nodes: BTreeMap::new() }
+        Trees { disk, space: Space::new(blocks), now, safe: now - 1, dead: Vec::new(), nodes: BTreeMap::new(), thorough: false }
     }
     /// Brings a block into memory. May sleep.
     fn load(&mut self, p: Ptr) -> Res<()> {
@@ -219,27 +230,57 @@ impl Trees {
             n.recent = true;
             return if n.made == p.made { Ok(()) } else { Err(EIO) };
         }
-        let f = Frame::spare();
-        let g = Group::new();
-        g.send(&*self.disk, Op::Read, p.block, vec![f.clone()]);
-        g.wait(0)?;
-        let Some(n) = Node::read(bytes(&f), p) else {
-            println!("disk: block {} is damaged", p.block);
-            return Err(EIO);
-        };
+        let n = self.fetch_node(p)?;
         self.nodes.insert(p.block, n);
         Ok(())
+    }
+    fn read(&self, p: Ptr, place: u64) -> Option<(Node, Frame)> {
+        let f = Frame::spare();
+        let g = Group::new();
+        g.send(&*self.disk, Op::Read, place, vec![f.clone()]);
+        g.wait(0).ok()?;
+        Node::read(bytes(&f), p).map(|n| (n, f))
+    }
+    /// From the first place, or from the second, which then puts the first right.
+    fn fetch_node(&self, p: Ptr) -> Res<Node> {
+        if let Some((n, _)) = self.read(p, p.block) {
+            return Ok(n);
+        }
+        if let Some((n, f)) = Some(p.second).filter(|b| *b != 0).and_then(|b| self.read(p, b)) {
+            self.mend(p.block, f);
+            return Ok(n);
+        }
+        println!("disk: block {} is damaged", p.block);
+        Err(EIO)
+    }
+    /// The one time that something in use is written again: what should be there. If
+    /// the power goes now, the other one is still good.
+    fn mend(&self, place: u64, f: Frame) {
+        println!("disk: block {} was damaged. There is a second one like it, which is good", place);
+        if super::sure() {
+            let c = &self.space.counts;
+            c.mended.set(c.mended.get() + 1);
+            let g = Group::new();
+            g.send(&*self.disk, Op::Write, place, vec![f]);
+            let _ = g.wait(0);
+        }
     }
     fn node(&mut self, block: u64) -> &mut Node {
         self.nodes.get_mut(&block).expect("a loaded block")
     }
     /// A new, empty block that belongs to the state being made.
     fn fresh(&mut self, t: &mut Tree, level: u8) -> Res<Ptr> {
-        let (block, _) = self.space.take(1, true).ok_or(ENOSPC)?;
-        t.used += 1;
+        let p = self.places(t)?;
         let body = if level == 0 { Body::Leaf(Vec::new()) } else { Body::Inner(Vec::new()) };
-        self.nodes.insert(block, Node { made: self.now, level, body, size: 0, recent: true });
-        Ok(Ptr { block, made: self.now, crc: 0 })
+        self.nodes.insert(p.block, Node { made: self.now, level, body, size: 0, recent: true });
+        Ok(p)
+    }
+    /// Two free ones. A single one must do if the disk is full: then somebody deletes.
+    fn places(&mut self, t: &mut Tree) -> Res<Ptr> {
+        let (block, _) = self.space.take(1, For::Trees).ok_or(ENOSPC)?;
+        let second = self.space.take(1, For::Seconds).map_or(0, |b| b.0);
+        t.used += 1 + (second != 0) as u64;
+        Ok(Ptr { block, second, made: self.now, crc: 0 })
     }
     pub fn plant(&mut self, t: &mut Tree) -> Res<()> {
         t.root = self.fresh(t, 0)?;
@@ -257,11 +298,13 @@ impl Trees {
     }
     fn drop_node(&mut self, t: &mut Tree, p: Ptr) {
         self.nodes.remove(&p.block);
-        if p.made == self.now {
-            t.used = t.used.saturating_sub(1);
-            self.space.give_back(p.block, 1); // it was never written
-        } else {
-            self.drop_blocks(t, p.block, 1, p.made);
+        for b in p.places() {
+            if p.made == self.now {
+                t.used = t.used.saturating_sub(1);
+                self.space.give_back(b, 1); // it was never written
+            } else {
+                self.drop_blocks(t, b, 1, p.made);
+            }
         }
     }
     /// The same block, but ours to change: a copy if it belongs to an earlier
@@ -271,20 +314,19 @@ impl Trees {
         if p.made == self.now {
             return Ok(p);
         }
-        let (block, _) = self.space.take(1, true).ok_or(ENOSPC)?;
-        t.used += 1;
+        let new = self.places(t)?;
         let o = self.node(p.block);
         let body = match &o.body {
             Body::Leaf(l) => Body::Leaf(l.clone()),
             Body::Inner(l) => Body::Inner(l.clone()),
         };
         let (level, size) = (o.level, o.size);
-        self.nodes.insert(block, Node { made: self.now, level, body, size, recent: true });
+        self.nodes.insert(new.block, Node { made: self.now, level, body, size, recent: true });
         if p.made > t.shared {
             self.nodes.remove(&p.block); // no snapshot has it
         }
-        self.drop_blocks(t, p.block, 1, p.made);
-        Ok(Ptr { block, made: self.now, crc: 0 })
+        p.places().for_each(|b| self.drop_blocks(t, b, 1, p.made));
+        Ok(new)
     }
     pub fn get(&mut self, t: &Tree, key: Key) -> Res<Option<Vec<u8>>> {
         let mut p = t.root;
@@ -545,7 +587,7 @@ impl Trees {
         }
         let f = self.node(p.block).write(p.block, id);
         let crc = crc32c(0, bytes(&f));
-        out.push((p.block, f));
+        p.places().for_each(|b| out.push((b, f.clone())));
         crc
     }
     /// Goes through a whole tree and marks its blocks as used, those of the
@@ -560,9 +602,16 @@ impl Trees {
             return Ok(());
         }
         self.load(p)?;
-        if !self.space.mark(p.block, 1) {
-            println!("disk: block {} is used twice", p.block);
-            return Err(EIO);
+        for b in p.places() {
+            if !self.space.mark(b, 1) {
+                println!("disk: block {} is used twice", b);
+                return Err(EIO);
+            }
+        }
+        if self.thorough && p.made <= self.safe {
+            let l: Vec<(u64, Option<Frame>)> = p.places().map(|b| (b, self.read(p, b).map(|n| n.1))).collect();
+            let good = l.iter().find_map(|x| x.1.clone()).ok_or(EIO)?;
+            l.iter().filter(|x| x.1.is_none()).for_each(|x| self.mend(x.0, good.clone()));
         }
         let n = &self.nodes[&p.block];
         let own = n.level;
@@ -608,7 +657,7 @@ impl Trees {
             return Ok(());
         }
         self.load(p)?;
-        f(p.block, 1);
+        p.places().for_each(|b| f(b, 1));
         let children = match &self.nodes[&p.block].body {
             Body::Leaf(l) => {
                 for e in l.iter().filter_map(|(k, v)| (k.1 >> 60 == 2).then(|| super::Extent::read(*k, v)).flatten()).filter(|e| e.made > known) {

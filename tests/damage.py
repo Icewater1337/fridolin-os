@@ -14,6 +14,7 @@ def attempt(f, *a):
     global errors
     try: return f(*a)
     except OSError: errors += 1
+def store(word): w = open("/dev/store").read().split(); return w[w.index(word) + 1]
 rounds, seed = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 sums = "sums=off" not in open("/proc/cmdline").read(); print("numbers from", seed, "with" if sums else "without", "checksums", flush=True)
 r = random.Random(seed); errors = refused = fine = 0; start = time.monotonic()
@@ -42,13 +43,26 @@ def look(d, have):
             except OSError: bad(0); continue
             if sums and q[2:] in have: need(b == have[q[2:]], q, "is wrong"); good += 1
     return good
+def half():
+    "one of the two of every block of the trees is damaged, and nobody notices"
+    global mended
+    for again in range(2):
+        order(f"half 0 {r.randrange(1 << 30)}"); do("open vda"); do("mount vda:a /a"); do("mount vda:b /b"); need(look("/a", have) == len(have) and look("/b", have) == len(have), "files are missing or cannot be read")
+        os.sync(); os.mkdir(f"/b/more{again}"); do("check vda data"); need(errors == 0 and "failed" not in open("/dev/store").read(), "after half of the trees"); mended += int(store("mended")); do("check vda data"); do("close vda")
+mended = 0
 for n in range(rounds):
-    if n % 10 == 0: have = make()
+    if n % 10 == 0:
+        was = errors; have = make(); errors = 0
+        if sums: half(); need(mended > 0, "nothing was put right"); order("keep")
+        errors += was
     order("back"); bits = r.choice([1, 1, 5, 50, 500]); order(f"flip {bits} {r.randrange(1 << 30)}")
     try: do("open vda")
-    except OSError as e: need(bits > 1, "one wrong bit, and the disk cannot be opened:", e); refused += 1; continue
+    except OSError as e: need(bits > 5 or not sums, "one wrong bit, and the disk cannot be opened:", e); refused += 1; continue
+    was = errors
     for v in "ab": attempt(do, f"mount vda:{v} /{v}")
     for v in "ab": fine += look("/" + v, have) if os.path.ismount("/" + v) or os.listdir("/" + v) else 0
+    # The trees survive that, so at most one page of one file is lost, in both volumes.
+    if bits == 1 and sums: need(errors - was <= 2 and "failed" not in open("/dev/store").read(), f"one wrong bit, and {errors - was} errors")
     for i in range(r.randrange(20)): # further work on it
         k = r.randrange(6); p = f"/{r.choice('ab')}/{r.randrange(8)}"
         if k == 0: attempt(os.mkdir, p + f"/d{i}")
@@ -61,4 +75,4 @@ for n in range(rounds):
         elif k == 4: attempt(do, r.choice(["delete vda:a@1", "delete vda:b", "delete vda:a@x3", "check vda"]))
         else: attempt(lambda: open(f"{p}/new{i}", "wb").write(b"x" * 9000))
     attempt(do, "check vda"); do("close vda drop")
-print(f"DAMAGE PASS, {rounds} disks, {refused} not opened, {errors} errors reported, {fine} files read and right, {time.monotonic() - start:.0f} s")
+print(f"DAMAGE PASS, {rounds} disks, {refused} not opened, {errors} errors reported, {mended} blocks put right, {fine} files read and right, {time.monotonic() - start:.0f} s")

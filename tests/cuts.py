@@ -135,7 +135,8 @@ def work(parts, seeds, out):
     ts = [threading.Thread(target=one, args=(i, x, random.Random(s))) for i, x, s in zip(range(len(parts)), parts, seeds)]
     [t.start() for t in ts]; [t.join() for t in ts]
 many, seed = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
-print("numbers from", seed, flush=True); r = random.Random(seed); steps = tries = alone = died = 0
+print("numbers from", seed, flush=True); r = random.Random(seed); steps = tries = alone = died = forgot = 0
+def told(): w = open("/dev/store").read().split(); return int(w[w.index("forgot") + 1])
 order("on"); need(state().startswith("on"), "this is not a disk whose power can be cut:", repr(state()[:40]))
 os.makedirs(D, exist_ok=True); do("format vda erase"); do("open vda"); do("create vda:data"); do("mount vda:data /data")
 parts = [Base("wal", "wal", "full"), Base("del", "delete", "extra"), Base("trunc", "truncate", "full"), Files()] + [Count(i) for i in range(4)] + [Mapped(4)]; start = time.monotonic()
@@ -156,10 +157,11 @@ for n in range(1, many + 1):
             else: now[i].hear(*m); tries += m[0] in ("try", "log", "whole")
     end = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]); need(end in (0, -signal.SIGBUS), "the working process ended with", end); died += end != 0
     s = state(); need(s.startswith("off"), "the power should be off after an error:", s)
-    do("close vda drop"); order("on"); when = f"after cut {n} ({s})"
+    forgot += told(); do("close vda drop"); order("on"); when = f"after cut {n} ({s})"
     try: do("open vda"); do("mount vda:data /data"); do("check vda")
     except OSError as e: need(False, when, e)
     for x in parts: x.check(when)
     if n % 500 == 0 or n in (1, 10, 50, 100, 200, 300, 400): print(f"{n} cuts, {steps} steps, {time.monotonic() - start:.0f} s, {free()} MB of memory free", flush=True)
 need(state().endswith(f" {many} cuts"), "the disk counted", state())
-print(f"CUTS PASS, {many} cuts, {steps} steps, {tries} of them to be confirmed, nothing lost, {time.monotonic() - start:.0f} s")
+need(forgot > 0 or "trim=0" not in open("/proc/cmdline").read(), "the disk was never told what is free")
+print(f"CUTS PASS, {many} cuts, {steps} steps, {tries} of them to be confirmed, nothing lost, {forgot} free blocks forgotten, {time.monotonic() - start:.0f} s")

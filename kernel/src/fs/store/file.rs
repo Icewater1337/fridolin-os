@@ -3,6 +3,7 @@
 //! What programs read and write are pages in memory. Changed pages get their
 //! place on the disk only when the state is saved, so they come to lie in a
 //! row, and a page changed often is written once.
+use super::space::For;
 use super::tree::{bytes, u64_at, Key, Tree, Trees};
 use super::{Core, Volume};
 use crate::arch::crc32c;
@@ -436,7 +437,7 @@ impl Ino {
                 let most = disk.longest().min(LONGEST) as u64;
                 (first, (1..most).find(|n| !p.changed.contains(&(first + n))).unwrap_or(most))
             };
-            let (block, n) = trees.space.take(want as u32, false).ok_or(ENOSPC)?;
+            let (block, n) = trees.space.take(want as u32, For::Files).ok_or(ENOSPC)?;
             let size = self.meta.lock().size;
             let mut e = Extent { first, block, made: trees.now, crcs: Vec::with_capacity(n as usize) };
             let mut out = Vec::with_capacity(n as usize);
