@@ -12,6 +12,8 @@ It needs a processor of AMD, as [FrIDE's buckets](BUCKETS.md) do.
    its page [Download Windows 11](https://www.microsoft.com/software-download/windows11).
    **The licence is a matter between you and Microsoft.** To try it out there are versions
    for 90 days in its [Evaluation Center](https://www.microsoft.com/en-us/evalcenter/download-windows-11-enterprise).
+   Such a trial has to reach Microsoft once. Until then it says that its licence is expired,
+   and switches itself off after an hour.
 2. On this system, ask for a link to the page with the PCs:
 
    ```
@@ -23,8 +25,9 @@ It needs a processor of AMD, as [FrIDE's buckets](BUCKETS.md) do.
    computer; the number that the command shows is the one of the right certificate.
 3. On the page: "Add a file from this device" and choose the file. Then give the new PC a
    name, choose the file under "Install from", and "Make it".
-4. Start it and open its screen. Windows' installer asks its questions, as on any PC. It takes
-   a quarter of an hour or so and restarts by itself several times.
+4. Start it and open its screen. Windows' installer asks its questions, as on any PC, and
+   restarts by itself several times. Then it loads its updates before it lets anybody in. If
+   it says "Something went wrong" there, "Try again" goes on.
 5. When it is done, take the file out: `pc set NAME --installer none`. It is not needed
    any more, and `pc drop FILE` gives back its room.
 
@@ -73,6 +76,8 @@ the next start of the PC.
   published too, which means to the PC.
 - Names of computers go to this system's own name server, but only ordinary questions, one
   name at a time.
+- What a PC wanted to reach and may not is in its log: `pc log NAME`. What it does reach is
+  written down nowhere.
 - A PC cannot stop this system by asking for too much: its memory, its connections, its
   log, how often its clocks ring and how large its pictures are have limits.
 - What is on the PC's disk lies under `/data/pc`, and is encrypted if the
@@ -97,6 +102,11 @@ the installer's file of the new version does them.
 
 - `out/check -arch amd64 pc`: our own system in such a PC, with its disk, screen, keyboard, power
   button and pulled plug, the page, and what the keeper can reach.
+- `out/check -arch amd64 ticks single`: the hypervisor's messages and Windows' odd single steps,
+  each with a system of a few hundred bytes.
+- `make guest-check`: an unmodified Linux from Debian in such a PC. Its drivers for the network
+  card and the serial port know nothing of us. Loads of 30 MB each way, a way in, a way out,
+  the walls, switching off.
 - `tests/windows.py`: a real Windows, on GitHub's computers with processors of AMD, by hand:
   `gh workflow run windows.yml`.
 

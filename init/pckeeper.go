@@ -112,7 +112,10 @@ func (k *pcKeeper) Restart() {
 		ioctl(k.fd, bucketRestart, 1)
 	}()
 }
-func (k *pcKeeper) Off() { k.finish(0) }
+func (k *pcKeeper) Off() {
+	k.Log("it has switched itself off")
+	k.finish(0)
+}
 func (k *pcKeeper) finish(code int) {
 	select {
 	case k.end <- code:

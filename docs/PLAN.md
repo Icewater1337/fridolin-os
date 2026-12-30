@@ -1,7 +1,7 @@
 # Plan: a native OS for fridolin
 
-30 December 2026. Status: **milestones 0 and 3 passed**. M1, M2 and M4 are built and
-tested in virtual machines; in each, something is still open that only a person can do (a
+30 December 2026. Status: **milestones 0 and 3 passed**. M1, M2, M4 and M4b (Windows) are
+built and tested in virtual machines; in each, something is still open that only a person can do (a
 login with a real account, a week as a node, the real PC; see their results). Started on 28 December 2026, for one PC model (GMKtec
 EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its own
 (FRIDE-BUCKETS.md).
@@ -405,6 +405,61 @@ the data if wanted, and updates itself with a way back. How to use it:
 | Secure Boot has to be off. Who has the PC in their hands can put another system on it, also one that notes the password | Somebody unknown has access to the PC |
 | No watchdog in hardware: a kernel that stands still without noticing it stays that way | The PC runs where nobody is |
 | On x86-64 a shared interrupt line, as very old chips use, is not supported | Not on the PC |
+
+## Milestone 4b: Windows, the result so far
+
+A PC made of nothing: `pc new`, `pc start`, and its screen is in the browser. Windows 11
+installs itself in it from Microsoft's unchanged file, with the drivers it brings. How to
+use it, what it can do and what not: [WINDOWS.md](WINDOWS.md).
+
+Not finished: the test with a real Windows is running.
+
+| Size and speed | |
+| --- | --- |
+| On the disk | 5.6 MB: 1.4 MB of our program, 4.2 MB of firmware |
+| In memory while no PC runs | nothing: the service sleeps until somebody calls it. While a browser is let in it stays, with about 10 MB |
+| Our code | 10,000 lines: the kernel's part 950, the devices 5,600, the keeper, the service and the page 2,600 |
+| The screen in the browser | only what has changed, compressed |
+
+**What turned out different**
+
+- **An interrupt that came twice was lost, and that hurt buckets too.** When a machine had
+  taken an interrupt, and the same one came again before the kernel looked, the second was
+  forgotten. Windows' processors then waited for each other for ever. Our own system in the
+  bucket never noticed, because it looks around by itself now and then.
+- **After a restart Windows gave up, every second or third time.** It names a page where we leave
+  word when a clock rings, and expects it to be empty. In ours was still the last message of the
+  Windows before, which nobody had read, so no other came. The check `ticks` does this with a
+  system of a hundred bytes.
+- **Windows looks at its processor in ways nobody else does.** It goes step by step through a
+  few odd instructions and expects an exact answer each time. We gave the right exception at
+  the wrong place, and it came back two million times. The check `single` does the same now.
+- **Going out of a machine is what costs**, above all where we are in a virtual machine
+  ourselves: there a trip took 200 microseconds, a hundred times as much as on a real
+  computer. Now it is 40, because the way back in does not repeat what the last way out has
+  done. Memory comes in pieces of 2 MB with one entry. Together that was the difference between a
+  black screen and an installation. On a real computer it saves a few percent.
+- **A clock may not ring as often as it likes.** It rests for a hundred trips at least.
+- **Somebody else read it like an attacker**, and found fifteen things. Nobody could get at
+  foreign memory. But two clocks could be set so that the kernel's arithmetic overflowed,
+  which stops the whole computer; the key of the page went to every port of this computer,
+  also to one that leads into the PC; and a keeper that does not answer could hold up
+  switching off. All of that is corrected.
+- **An ordinary Linux found in minutes what Windows would not say.** Its setup stopped at
+  "Something went wrong". Linux' driver told why there was no network: our card said that the
+  cable had changed each time somebody only looked. Since then such a Linux, Debian's as it
+  is, is a check of its own: `make guest-check`.
+- **The end of a transfer could get lost.** When both sides of a connection had said all, ours
+  forgot it at once. A late, harmless word then got a harsh answer, and what somebody had not
+  read yet was thrown away. A connection is known for three seconds more now.
+- **Windows' disk found a mistake in our file system.** It is one file in 335,000 pieces. After
+  much writing and freeing, a key in the file system's tree that nobody needs was too high; the next
+  start took that for damage, and the disk could only be read. Nothing was lost, and disks
+  that have it open again. No check had made a file like that; `pieces` does.
+- **Two mistakes that the real PC would have met.** Our USB driver did not answer an interrupt
+  for which there was nothing to fetch, and from then on never heard of a key again. And our
+  clock was measured against an old timer chip even where there is none, and ran many times
+  too fast. The check `pc` found both: our own system runs in such a PC there.
 
 ## What we take from Capybara
 

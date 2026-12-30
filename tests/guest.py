@@ -72,6 +72,9 @@ def inside():
     told = "to reach tcp 10.0.2.2:18997, which is not allowed" in pc("log", "guest")
     print("ok  " if told else "BAD ", "what it may not do is in its log")
     bad += [] if told else ["the log"]
+    told = "it has switched itself off" in pc("log", "guest")
+    print("ok  " if told else "BAD ", "and that it switched itself off")
+    bad += [] if told else ["the log, at the end"]
     if bad or want:
         print(pc("log", "guest")[-5000:], open("/tmp/pcs.log").read()[-2000:])
         sys.exit(f"GUEST FAIL {bad} {list(want)}")

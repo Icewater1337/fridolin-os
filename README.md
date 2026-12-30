@@ -6,12 +6,14 @@ drivers, file system, network and updates. No Linux kernel, no Docker.
 It runs in two places: the GMKtec EVO-X1 Pro (AMD Ryzen AI 9 HX 470) and a
 virtual machine.
 
-Status: 30 December 2026, milestone 4. In a virtual machine, on x86-64 and on
+Status: 30 December 2026, milestone 4b. In a virtual machine, on x86-64 and on
 ARM, it runs the unmodified Linux build of Claude Code and the real fridolin with
 its brains, each brain behind walls of its own. It can be a node of a fridolin that
 runs elsewhere. On x86-64 it also runs FrIDE with its buckets, each a virtual machine
 of our own. It installs itself from a USB stick, starts from its disk, encrypts it if you
-want, and updates itself with a way back. **On the real PC nobody has tried it yet.**
+want, and updates itself with a way back. And it makes PCs out of nothing, in which an
+unchanged Windows 11 runs, seen and used in the browser: [WINDOWS.md](docs/WINDOWS.md).
+**On the real PC nobody has tried it yet.**
 What was tested and what comes next is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Try it
