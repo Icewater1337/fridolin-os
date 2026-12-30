@@ -76,6 +76,12 @@ while vols or snaps: # in any order that is possible
     do("check vda data")
 need(base - state() <= 4, "blocks got lost:", base, "were free, now", state())
 print(f"{steps} steps with volumes, {numbers} made, all space free again", flush=True)
+# A file in very many pieces is removed in several rounds. Between them all is in order.
+do("create vda:long"); mount("long")
+with open(path("long/f"), "wb", 0) as f:
+    for i in range(9000): os.pwrite(f.fileno(), b"x", 8192 * i)
+os.sync(); os.unlink(path("long/f")); do("check vda"); do("check vda"); do("close vda"); do("open vda"); mount("long"); do("check vda")
+do("unmount " + path("long")); do("delete vda:long"); do("check vda data"); need(base - state() <= 4, "blocks got lost:", base, "were free, now", state())
 # Full. Nothing that was accepted may get lost, and deleting must always work.
 do("create vda:full"); mount("full"); d = path("full"); have = {}; full = 0; n = 0
 while time.monotonic() - start < seconds:

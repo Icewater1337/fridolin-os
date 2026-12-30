@@ -821,12 +821,14 @@ impl Store {
         for v in c.vols.values() {
             let mut all: BTreeMap<u64, (Option<Meta>, u64, u64, u32)> = BTreeMap::new(); // blocks, end, names
             all.entry(ROOT).or_default().3 = 2;
+            let mut going = BTreeSet::new(); // very long ones are removed in several rounds
             if r.is_ok() {
                 r = walk(&mut c.trees, v, known(&c.vols, v), &mut |_, _| {});
             }
             // The whole tree again, for what is not only this one's.
             let e = c.trees.each(&v.tree, (0, 0), (u64::MAX, u64::MAX), &mut |k, b| match k.1 >> 60 {
                 0 if k.0 != LOST => all.entry(k.0).or_default().0 = Meta::read(b),
+                0 => _ = going.insert(k.1),
                 1 => {
                     for (ino, mode, _) in file::names(b).unwrap_or_default() {
                         let dir = mode == S_IFDIR;
@@ -849,6 +851,9 @@ impl Store {
             files += all.len();
             for (ino, (m, blocks, end, links)) in all {
                 let Some(m) = m else {
+                    if links == 0 && going.contains(&ino) {
+                        continue;
+                    }
                     bad.push(format!("{}: file {} is missing", v.name, ino));
                     continue;
                 };
