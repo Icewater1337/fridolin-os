@@ -298,6 +298,11 @@ func main() {
 	var tail last
 	io.Copy(io.MultiWriter(os.Stdout, &tail), r)
 	err = c.Wait()
+	var e *exec.ExitError
+	if errors.As(err, &e) {
+		w, ok := e.Sys().(syscall.WaitStatus)
+		crashed = ok && w.Signaled() && w.Signal() == syscall.SIGABRT
+	}
 	for _, f := range ending {
 		f()
 	}
@@ -305,8 +310,7 @@ func main() {
 		fmt.Printf("\nvm: stopped after %d seconds\n", *limit)
 		os.Exit(124)
 	}
-	var e *exec.ExitError
-	if errors.As(err, &e) {
+	if e != nil {
 		code := e.ExitCode()
 		if *arch == "amd64" && code > 0 {
 			code >>= 1 // the debug port reports twice the value plus one

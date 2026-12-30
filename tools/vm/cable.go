@@ -59,7 +59,12 @@ type end struct {
 	late   queue
 	wake   chan struct{}
 	number int
+	recent [4][]byte // what it got last, see `crashed`
 }
+
+// crashed: QEMU gave up at a check of its own. Then the packets that came last may tell why.
+var crashed bool
+
 type waiting struct {
 	at     time.Time
 	number int
@@ -174,6 +179,13 @@ func startCable(words string) ([2]string, func() error, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		fmt.Printf("cable: %d packets passed, %d lost, %d damaged, %d made up\n", c.passed, c.lost, c.damaged, c.noisy)
+		for i, e := range c.ends {
+			for _, b := range e.recent {
+				if crashed {
+					fmt.Printf("cable: end %d got %d bytes: %x\n", i, len(b), b[:min(len(b), 120)])
+				}
+			}
+		}
 		return os.Remove(dir)
 	}
 	return out, stop, nil
@@ -291,6 +303,8 @@ func (e *end) put(b []byte, at time.Time) {
 func (e *end) send(b []byte) {
 	e.write.Lock()
 	defer e.write.Unlock()
+	copy(e.recent[:], e.recent[1:])
+	e.recent[len(e.recent)-1] = b
 	out := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(b)), uint32(len(b)))
 	e.c.Write(append(out, b...))
 }
