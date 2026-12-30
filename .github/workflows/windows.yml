@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        try: ${{ fromJSON(inputs.tries || '[1, 2, 3, 4]') }}
+        try: ${{ fromJSON(inputs.tries || '[1, 2, 3, 4, 5, 6]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     steps:

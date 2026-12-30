@@ -728,14 +728,19 @@ impl Vcpu {
         if b.get::<u64>(at::EVENT) & VALID == 0 && !self.steps() && self.nmi.replace(false) {
             b.set(at::EVENT, VALID | 2 << 8 | 2);
         }
+        let n = if self.pc.is_some() { self.urgent() } else { self.next() };
         if self.pc.is_some() {
-            let n = self.urgent();
             self.unasked(n);
-            self.offered.set(n);
+        }
+        // From here on it may take it at any time, and then the same one may be wanted
+        // once more, before we hear of the first: so it is not counted twice.
+        if let Some(n) = n {
+            self.wanted.set(without(self.wanted.get(), n));
+        }
+        self.offered.set(n);
+        if self.pc.is_some() {
             return b.set(at::VIRTUAL_INTERRUPT, self.offer(n));
         }
-        let n = self.next();
-        self.offered.set(n);
         b.set(at::VIRTUAL_INTERRUPT, OURS | n.map_or(0, |n| (n as u64) << 32 | 1 << 20 | 0xf << 16 | OFFER));
     }
     /// It is out again. If it was about to take the interrupt, and something came
@@ -746,11 +751,10 @@ impl Vcpu {
         }
         if let Some(n) = self.offered.replace(None) {
             let lost = event as u32 as u64 == VALID | n as u64;
-            if !lost && self.block.get::<u64>(at::VIRTUAL_INTERRUPT) & OFFER == 0 {
-                self.wanted.set(without(self.wanted.get(), n));
-                if !self.ends_itself(n) {
-                    self.served.set(with(self.served.get(), n));
-                }
+            if lost || self.block.get::<u64>(at::VIRTUAL_INTERRUPT) & OFFER != 0 {
+                self.wanted.set(with(self.wanted.get(), n));
+            } else if !self.ends_itself(n) {
+                self.served.set(with(self.served.get(), n));
             }
         }
         if self.pc.is_some() {
