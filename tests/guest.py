@@ -58,6 +58,8 @@ def inside():
                 s = [int(float(x)) // 1_000_000 for x in how.split()]
                 print(f"     down {max(s[::2])} MB/s, up {max(s[1::2])} MB/s")
                 continue
+            if what == "clock":
+                continue
             good = want.pop(what, None) == " ".join(how.split())
             print(f"{'ok  ' if good else 'BAD '} {time.time() - began:4.0f} s  {what} {how}", flush=True)
             bad += [] if good else [what]
@@ -73,6 +75,17 @@ def inside():
         time.sleep(0.5)
     else:
         bad.append("it is not off")
+    pc("start", "guest")
+    for _ in range(120):
+        clocks = re.findall(r"GUEST clock (\d+)", pc("log", "guest"))
+        if len(clocks) > 1:
+            break
+        time.sleep(0.5)
+    ahead = [int(c) - time.time() for c in clocks]
+    good = len(ahead) == 2 and -400 < ahead[0] < 5 and 7100 < ahead[1] < 7205
+    print("ok  " if good else "BAD ", "its clock is what it was set to, after the next start:", *(round(a) for a in ahead))
+    bad += [] if good else ["clock"]
+    pc("stop", "--force", "guest")
     told = "to reach tcp 10.0.2.2:18997, which is not allowed" in pc("log", "guest")
     print("ok  " if told else "BAD ", "what it may not do is in its log")
     bad += [] if told else ["the log"]

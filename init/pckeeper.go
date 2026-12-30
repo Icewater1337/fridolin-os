@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -330,6 +331,8 @@ func (d *diskFile) zero(at, size int64) error {
 }
 
 // settingsFile keeps what the firmware wants to keep.
+// The firmware's settings, and after them what the PC has set its clock to: Windows sets it to
+// its local time and counts on that, as on any PC.
 type settingsFile struct{ f *os.File }
 
 func (s settingsFile) Load() []byte {
@@ -337,9 +340,21 @@ func (s settingsFile) Load() []byte {
 	if err != nil || n.Size() > 1<<20 {
 		return nil
 	}
-	b := make([]byte, n.Size())
+	b := make([]byte, n.Size()&^4095)
 	s.f.ReadAt(b, 0)
 	return b
+}
+func (s settingsFile) clock() (shift int64, set func(int64)) {
+	var b [8]byte
+	at := int64(len(s.Load()))
+	s.f.ReadAt(b[:], at)
+	if shift = int64(binary.LittleEndian.Uint64(b[:])); shift < -1<<33 || shift > 1<<33 {
+		shift = 0
+	}
+	return shift, func(shift int64) {
+		binary.LittleEndian.PutUint64(b[:], uint64(shift))
+		s.f.WriteAt(b[:], at)
+	}
 }
 func (s settingsFile) Save(at int, b []byte) { s.f.WriteAt(b, int64(at)) }
 
@@ -468,6 +483,7 @@ func runPC(c pc.Config, files []*os.File, wire int) (int, error) {
 		return 0, errors.New("there is no file for its settings")
 	}
 	c.Settings = settingsFile{files[2]}
+	c.Shift, c.Shifted = settingsFile{files[2]}.clock()
 	for i, to := range []*pc.Storage{&c.Disk, &c.Installer} {
 		if f := files[3+i]; f != nil {
 			d, err := newDiskFile(f)

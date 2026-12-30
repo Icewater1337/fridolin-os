@@ -183,7 +183,9 @@ type Config struct {
 	Address       [6]byte                          // of the network card
 	Network       func(frame []byte, checked bool) // takes what the machine sends
 	Serial        string
-	Clock         func() int64 // seconds since 1970, in the machine's own time zone
+	Clock         func() int64 // seconds since 1970
+	Shift         int64        // what the machine has set its clock to, against that
+	Shifted       func(int64)  // it has set it anew; it will expect that after the next start too
 	Said          io.Writer    // what comes out of its serial port, or nil
 }
 

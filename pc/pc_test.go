@@ -507,3 +507,50 @@ func TestHostile(t *testing.T) {
 		m.Pointer.Move(5, 5, 1, 0)
 	}
 }
+
+// The clock with the battery: what Windows sets counts on, also after the next start.
+func TestClock(t *testing.T) {
+	m, _, _ := newPC(t)
+	at := time.Date(2027, 1, 31, 12, 0, 0, 0, time.UTC)
+	saved := int64(-1)
+	m.Clock, m.Shifted = func() int64 { return at.Unix() }, func(s int64) { saved = s }
+	b := &m.board
+	get := func(i uint64) uint64 { b.clockSet(0, 1, i); return b.clockGet(1, 1) }
+	set := func(i, v uint64) { b.clockSet(0, 1, i); b.clockSet(1, 1, v) }
+	is := func(what string, want ...uint64) {
+		t.Helper()
+		for i, r := range []uint64{0x32, 9, 8, 7, 4, 2, 0, 6} {
+			if x := get(r); x != want[i] {
+				t.Errorf("%s: register %#x is %#x, not %#x", what, r, x, want[i])
+			}
+		}
+	}
+	is("at first", 0x20, 0x27, 1, 0x31, 0x12, 0, 0, 1)
+	set(0x0b, 0x82)
+	at = at.Add(3 * time.Second)
+	is("while it is held", 0x20, 0x27, 1, 0x31, 0x12, 0, 0, 1)
+	set(0x0b, 2)
+	is("only looked", 0x20, 0x27, 1, 0x31, 0x12, 0, 3, 1)
+	if saved != -1 {
+		t.Error("it has kept something")
+	}
+	// Month first: there is no 31 February on the way.
+	set(0x0b, 0x82)
+	for r, v := range map[uint64]uint64{8: 2, 7: 0x28, 4: 0x13, 2: 0x59, 0: 0x30} {
+		set(r, v)
+	}
+	set(0x0b, 2)
+	is("set", 0x20, 0x27, 2, 0x28, 0x13, 0x59, 0x30, 1)
+	at = at.Add(time.Minute)
+	is("a minute later", 0x20, 0x27, 2, 0x28, 0x14, 0, 0x30, 1)
+	if want := int64(28*24*3600 + 2*3600 - 33); saved != want {
+		t.Errorf("it is %d s ahead, not %d", saved, want)
+	}
+	// Without holding it, as numbers, with twelve hours.
+	set(0x0b, plain)
+	set(4, 0x80|11)
+	is("eleven at night", 20, 27, 2, 28, 0x80|11, 0, 30, 1)
+	set(4, 12)
+	set(0x0b, hour24)
+	is("midnight", 0x20, 0x27, 2, 0x28, 0, 0, 0x30, 1)
+}

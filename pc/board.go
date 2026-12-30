@@ -30,14 +30,15 @@ type board struct {
 	mu       sync.Mutex
 	index    byte
 	memory   [128]byte
-	settings byte  // register B of the clock
-	shift    int64 // what the machine has set its clock to, against ours
-	status   uint16
-	enable   uint16
-	control  uint16
-	begin    time.Time
-	serial   [8]byte
-	spoken   bool // the serial port could take more, and has not said so yet
+	settings byte // register B of the clock
+	// While the machine sets its clock, the new time as far as it is there, and what it began with.
+	held, before moment
+	status       uint16
+	enable       uint16
+	control      uint16
+	begin        time.Time
+	serial       [8]byte
+	spoken       bool // the serial port could take more, and has not said so yet
 }
 
 func (m *Machine) addBoard() error {
@@ -117,43 +118,74 @@ func (b *board) code(at, size uint64) []byte {
 
 // ---- the clock with the battery ----
 
+// moment is a time as this clock has it: second, minute, hour, day, month, year.
+type moment [6]int
+
+func (b *board) moment() moment {
+	if b.settings&holds != 0 {
+		return b.held
+	}
+	t := time.Unix(b.m.Clock()+b.m.Shift, 0).UTC()
+	return moment{t.Second(), t.Minute(), t.Hour(), t.Day(), int(t.Month()), t.Year()}
+}
+func (b *board) setMoment(t moment) {
+	if b.settings&holds != 0 {
+		b.held = t
+		return
+	}
+	shift := time.Date(t[5], time.Month(t[4]), t[3], t[2], t[1], t[0], 0, time.UTC).Unix() - b.m.Clock()
+	if shift != b.m.Shift {
+		b.m.Shift = shift
+		if b.m.Shifted != nil {
+			b.m.Shifted(shift)
+		}
+	}
+}
+
+// Bits of register B.
+const (
+	holds  = 0x80 // the clock stands still while it is set
+	plain  = 4    // numbers, or else two decimal digits
+	hour24 = 2
+)
+
 func (b *board) clockGet(at uint64, size int) uint64 {
 	if at == 0 {
 		return 0xff
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	t := time.Unix(b.m.Clock()+b.shift, 0).UTC()
+	t := b.moment()
 	n := func(v int) uint64 {
-		if b.settings&4 == 0 {
-			v = v/10<<4 | v%10
+		if b.settings&plain == 0 {
+			v = v/10%10<<4 | v%10
 		}
-		return uint64(v)
+		return uint64(v) & 0xff
 	}
 	switch b.index {
 	case 0:
-		return n(t.Second())
+		return n(t[0])
 	case 2:
-		return n(t.Minute())
+		return n(t[1])
 	case 4:
-		if b.settings&2 == 0 {
-			h, late := (t.Hour()+11)%12+1, uint64(0)
-			if t.Hour() >= 12 {
+		if b.settings&hour24 == 0 {
+			h, late := (t[2]+11)%12+1, uint64(0)
+			if t[2] >= 12 {
 				late = 0x80
 			}
 			return n(h) | late
 		}
-		return n(t.Hour())
+		return n(t[2])
 	case 6:
-		return n(int(t.Weekday()) + 1)
+		return n(int(time.Date(t[5], time.Month(t[4]), t[3], 0, 0, 0, 0, time.UTC).Weekday()) + 1)
 	case 7:
-		return n(t.Day())
+		return n(t[3])
 	case 8:
-		return n(int(t.Month()))
+		return n(t[4])
 	case 9:
-		return n(t.Year() % 100)
+		return n(t[5] % 100)
 	case 0x32:
-		return n(t.Year() / 100)
+		return n(t[5] / 100)
 	case 0x0a:
 		return 0x26
 	case 0x0b:
@@ -172,31 +204,42 @@ func (b *board) clockSet(at uint64, size int, v uint64) {
 		b.index = byte(v) & 0x7f
 		return
 	}
-	now := b.m.Clock() + b.shift
-	t := time.Unix(now, 0).UTC()
-	x := int(v & 0xff)
-	if b.settings&4 == 0 {
-		x = x>>4*10 + x&15
+	t := b.moment()
+	n := func(v uint64) int {
+		if b.settings&plain == 0 {
+			return int(v>>4&15*10 + v&15)
+		}
+		return int(v & 0xff)
 	}
-	y, mo, d := t.Date()
-	h, mi, s := t.Clock()
 	switch b.index {
 	case 0:
-		s = x
+		t[0] = n(v)
 	case 2:
-		mi = x
+		t[1] = n(v)
 	case 4:
-		h = x
+		t[2] = n(v)
+		if b.settings&hour24 == 0 {
+			t[2] = n(v&0x7f)%12 + int(v>>7&1)*12
+		}
 	case 7:
-		d = x
+		t[3] = n(v)
 	case 8:
-		mo = time.Month(x)
+		t[4] = n(v)
 	case 9:
-		y = y/100*100 + x
+		t[5] = t[5]/100*100 + n(v)
 	case 0x32:
-		y = x*100 + y%100
+		t[5] = n(v)*100 + t[5]%100
 	case 0x0b:
+		began := b.settings&holds == 0
 		b.settings = byte(v) &^ 0x70 // it does not interrupt
+		if began {
+			b.before = t
+		} else if t == b.before {
+			return // it has only looked
+		}
+		if began == (b.settings&holds != 0) {
+			b.setMoment(t)
+		}
 		return
 	case 6, 0x0a, 0x0c, 0x0d:
 		return
@@ -204,7 +247,7 @@ func (b *board) clockSet(at uint64, size int, v uint64) {
 		b.memory[b.index] = byte(v)
 		return
 	}
-	b.shift += time.Date(y, mo, d, h, mi, s, 0, time.UTC).Unix() - now
+	b.setMoment(t)
 }
 
 // ---- power ----

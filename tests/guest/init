@@ -4,6 +4,7 @@ export PATH=/bin
 mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
 exec > /dev/ttyS0 2>&1 < /dev/null
 say() { echo "GUEST $*"; }
+say clock $(cat /sys/class/rtc/rtc0/since_epoch)
 for m in /mods/*; do insmod $m; done; sleep 1
 cat > /tmp/up <<'E2'
 #!/bin/sh
@@ -24,4 +25,6 @@ say speed "$(for i in 1 2 3; do curl -s -m 100 -o /dev/null -w '%{speed_download
 for a in "10.0.2.2 18997" "10.77.0.1 17779" "10.77.0.1 22" "127.0.0.1 17779" "169.254.169.254 80"; do nc -w 4 $a < /dev/null > /dev/null 2>&1 && say open $a; done
 cd /sys/class/net/$n/statistics; say lost $(cat rx_errors rx_dropped tx_errors tx_dropped); [ $(cat rx_packets) -gt 1000 ] && say counted
 httpd -p 8000 -h /tmp; say serves
-nc -l -p 8001 > /dev/null; say off; poweroff -f
+nc -l -p 8001 > /dev/null
+date -s @$(($(date +%s) + 7200)) > /dev/null; hwclock -w -u # as Windows does it east of London
+say off; poweroff -f

@@ -50,6 +50,7 @@ pc start windows
 | Keyboard, mouse | in the browser. The keys are those of an American keyboard by their place: choose your layout in Windows |
 | Sound, USB devices, printers | none. A printer in the network: `--allow` |
 | Network | the internet. Not this computer, not fridolin or FrIDE, not another PC, not your local network, unless you say so |
+| Clock | begins with the time in London. Windows corrects it from the internet as soon as it can, and it stays that way |
 | Disk | takes only as much room as is in it |
 | On and off | "Power button", as on a PC: Windows shuts down. When this system is switched off or restarts, it does that with each PC and starts them again afterwards |
 

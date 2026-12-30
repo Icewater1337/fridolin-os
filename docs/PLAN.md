@@ -465,6 +465,9 @@ one of GitHub's.
   check `ticks` counts them.
 - **Windows had no driver for the graphics card** until ours called itself an ordinary VGA
   card. The picture was there before, but Windows listed a device that it did not know.
+- **The clock with the battery forgot what it was set to** when the PC was switched off. Windows
+  keeps its local time there, so outside London's time it would have been wrong after each start.
+  The test never saw it, because its Windows lives in that time zone.
 - **A trial that cannot reach Microsoft says that its licence is expired**, and switches
   itself off after an hour. We looked for the mistake in our clock first. There was none.
 - **Somebody else read it like an attacker**, and found fifteen things. Nobody could get at
