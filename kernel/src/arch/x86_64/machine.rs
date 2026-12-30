@@ -222,13 +222,15 @@ pub fn clocks_init() {
             }
             outb(0x61, inb(0x61) & 0xfc | 1);
             outb(0x43, 0xb0);
+            // Over before it has begun: nobody answers at that place.
+            let over = inb(0x61) & 0x20 != 0;
             outb(0x42, COUNT as u8);
             set_lapic(0x380, u32::MAX);
             outb(0x42, (COUNT >> 8) as u8);
             let (t0, l0) = (tsc(), lapic(0x390));
             while inb(0x61) & 0x20 == 0 && tsc() - t0 < 1 << 31 {}
             let (t1, l1) = (tsc(), lapic(0x390));
-            if inb(0x61) & 0x20 == 0 {
+            if over || inb(0x61) & 0x20 == 0 {
                 best.0 = 0;
             } else if t1 - t0 < best.0 {
                 best = (t1 - t0, (l0 - l1) as u64);

@@ -253,8 +253,9 @@ impl Interrupt for Controller {
                 _ => {}
             }
         }
+        // Also if there was nothing: until it hears this, it never calls again.
+        wide(self.running + 0x38, self.events.pa() + 16 * self.at.get() | 8);
         if any {
-            wide(self.running + 0x38, self.events.pa() + 16 * self.at.get() | 8);
             self.queue.wake();
         }
     }

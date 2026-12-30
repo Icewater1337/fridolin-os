@@ -91,6 +91,7 @@ type usb struct {
 	parts   uint32
 	table   uint64
 	read    uint64 // how far the machine has read them
+	until   uint64 // and where the next one goes
 
 	turn sync.Mutex // who holds this works, and only they use the rest
 
@@ -186,7 +187,7 @@ const (
 func (x *usb) begin() {
 	x.mu.Lock()
 	x.command, x.status, x.notify, x.config, x.orders, x.list = 0, usbHalted, 0, 0, 0, 0
-	x.manage, x.pause, x.parts, x.table, x.read = 0, 4000, 0, 0, 0
+	x.manage, x.pause, x.parts, x.table, x.read, x.until = 0, 4000, 0, 0, 0, 0
 	for i := range x.sockets {
 		x.sockets[i] = hasPower | 5<<5
 		if x.in[i] != nil {
@@ -469,6 +470,9 @@ func (x *usb) say(p uint64, status, control uint32) {
 		x.m.Log("USB: no place for an event")
 		return
 	}
+	x.mu.Lock()
+	x.until = v.at + 16*next
+	x.mu.Unlock()
 	put(b, 8, p)
 	put(b[8:], 4, uint64(status))
 	put(b[12:], 4, uint64(control|v.cycle)) // this makes it count
@@ -485,6 +489,9 @@ func (x *usb) say(p uint64, status, control uint32) {
 // tell interrupts, if there is something that the machine has not heard of.
 func (x *usb) tell() {
 	x.mu.Lock()
+	if x.read&^15 == x.until {
+		x.manage &^= 1 // it has fetched all of them by itself
+	}
 	on := x.manage&3 == 3 && x.command&usbTells != 0 && x.read&8 == 0
 	if on {
 		x.manage &^= 1

@@ -188,6 +188,7 @@ lint:
 	cd kernel && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
 	cd loader && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
 	go vet ./tools/... ./parts ./pc
+	go test ./pc
 	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
 # Large, and used again.

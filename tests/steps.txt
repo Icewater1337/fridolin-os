@@ -66,6 +66,7 @@ store-node     120   disk /tests/on-disk.sh node /tests/node.js
 hostile        150   machines mem=3G python3 /tests/hostile.py 60
 bucket         150   machines mem=4G python3 /tests/bucket.py
 buckets        250   machines mem=4G python3 /tests/sbx.py
+pc             200   machines host: python3 tests/pc.py @ARCH@
 in-shell       100   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- /tests/shell.sh
 in-calls       250   machines mem=3G /tests/inside-run.sh -cpus 2 -memory 1024 -- 'python3 /tests/calls.py'
 in-many        500   machines mem=3G cpus=4 /tests/inside-run.sh -cpus 4 -memory 1024 -- 'python3 /tests/many.py 3'

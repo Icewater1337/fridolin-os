@@ -469,6 +469,8 @@ type listener struct {
 	line []byte
 
 	pressed int
+	from    time.Time // since then so many lines went into the log
+	lines   int
 }
 
 func (l *listener) Write(b []byte) (int, error) {
@@ -480,12 +482,29 @@ func (l *listener) Write(b []byte) (int, error) {
 		if l.cd != nil && bytes.Contains(l.line, []byte("BdsDxe: starting")) && bytes.Contains(l.line, []byte("CD drive")) && l.k.empty() {
 			go l.press()
 		}
+		l.note()
 		l.line = l.line[:0]
 	}
 	if len(l.line) > 1000 {
 		l.line = l.line[:0]
 	}
 	return len(b), nil
+}
+
+// note puts a line into the log: only what can be printed, and not without end.
+func (l *listener) note() {
+	if time.Since(l.from) > time.Minute {
+		l.from, l.lines = time.Now(), 0
+	}
+	text := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < ' ' || r > '~' {
+			return -1
+		}
+		return r
+	}, string(l.line)))
+	if l.lines++; text != "" && l.lines < 300 {
+		l.k.Log("serial: " + text)
+	}
 }
 
 // press until the CD is read in earnest.

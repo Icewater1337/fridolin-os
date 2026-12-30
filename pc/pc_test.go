@@ -203,7 +203,38 @@ func TestUSB(t *testing.T) {
 	if len(k.heard) == 0 || k.heard[0] != 0x41 {
 		t.Errorf("interrupts: %x", k.heard)
 	}
+	k.heard = nil
 	k.mu.Unlock()
+	// Two events and one interrupt, for the machine has not said yet that it is done.
+	// When it has fetched both there is nothing to interrupt it for, but for the next.
+	heard := func(want int, why string) {
+		t.Helper()
+		time.Sleep(5 * time.Millisecond)
+		k.mu.Lock()
+		if len(k.heard) != want {
+			t.Errorf("%s: %d interrupts, not %d", why, len(k.heard), want)
+		}
+		k.mu.Unlock()
+	}
+	ring := func() {
+		o.put(0, 0, 23<<10) // an order to do nothing
+		set(usbBells, 0)
+	}
+	ring()
+	heard(1, "the first event")
+	set(0x1020, 3)
+	ring()
+	heard(1, "one more")
+	seen += 2
+	set(0x1038, events+16*seen|8)
+	set(0x103c, 0)
+	heard(1, "both fetched")
+	ring()
+	heard(2, "the next")
+	ring()
+	set(0x1038, events+16*(seen+1)|8)
+	set(0x103c, 0)
+	heard(3, "one is left")
 }
 
 func TestDisk(t *testing.T) {
