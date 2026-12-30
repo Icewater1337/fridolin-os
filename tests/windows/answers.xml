@@ -35,6 +35,13 @@
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <ComputerName>TEST</ComputerName><TimeZone>UTC</TimeZone>
     </component>
+    <!-- Setup calls SetupComplete.cmd when it is done, whoever logs on afterwards. -->
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>powershell -Command "$e = ([xml](Get-Content -Raw C:\Windows\Panther\unattend.xml)).unattend.Extensions; [IO.File]::WriteAllBytes('C:\agent.ps1', [Convert]::FromBase64String($e.Agent)); md C:\Windows\Setup\Scripts"</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>powershell -Command "$e = ([xml](Get-Content -Raw C:\Windows\Panther\unattend.xml)).unattend.Extensions; [IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\SetupComplete.cmd', [Convert]::FromBase64String($e.Done))"</Path></RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
   </settings>
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -46,15 +53,7 @@
         <Name>test</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password>
       </LocalAccount></LocalAccounts></UserAccounts>
       <AutoLogon><Enabled>true</Enabled><Username>test</Username><LogonCount>999</LogonCount><Password><Value></Value><PlainText>true</PlainText></Password></AutoLogon>
-      <FirstLogonCommands>
-        <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>netsh advfirewall set allprofiles state off</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>2</Order><CommandLine>powershell -Command "[IO.File]::WriteAllBytes('C:\agent.ps1', [Convert]::FromBase64String(([xml](Get-Content -Raw C:\Windows\Panther\unattend.xml)).unattend.Extensions.Agent))"</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>3</Order><CommandLine>schtasks /create /tn agent /sc onlogon /rl highest /f /tr "powershell -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\agent.ps1"</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>4</Order><CommandLine>powershell -Command "Set-ScheduledTask agent -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0)"</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>5</Order><CommandLine>powercfg /change monitor-timeout-ac 0</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>6</Order><CommandLine>schtasks /run /tn agent</CommandLine></SynchronousCommand>
-      </FirstLogonCommands>
     </component>
   </settings>
-  <Extensions xmlns=""><Agent>@AGENT@</Agent></Extensions>
+  <Extensions xmlns=""><Agent>@AGENT@</Agent><Done>@DONE@</Done></Extensions>
 </unattend>

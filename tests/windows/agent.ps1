@@ -1,4 +1,4 @@
-# Runs in the Windows under test, at each logon: does what a line says, answers, goes on.
+# Runs in the Windows under test, from each start: does what a line says, answers, goes on.
 # Only the machine that tests can reach it.
 $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Any), 8000
 $l.Start()

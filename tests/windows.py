@@ -189,16 +189,31 @@ def service():
 def install(memory, cpus, minutes):
     answers = open(f"{HERE}/windows/answers.xml").read()
     answers = answers.replace("@AGENT@", base64.b64encode(open(f"{HERE}/windows/agent.ps1", "rb").read()).decode())
+    answers = answers.replace("@DONE@", base64.b64encode(open(f"{HERE}/windows/done.cmd", "rb").read().replace(b"\n", b"\r\n")).decode())
     p = pc("new", "win", "--disk", f"{ROOM >> 30}G", "--memory", f"{memory}G", "--cpus", str(cpus), "--installer", "win.iso",
            "--publish", "8000:8000", "--allow", "10.0.2.2:18999", "--answers", answers)
     say(p.stdout + p.stderr)
     say(subprocess.run("df -h /data/pc", shell=True, capture_output=True, text=True).stdout)
     p = pc("start", "win")
     say(p.stdout + p.stderr)
-    wait(minutes - 5, "installed")
+    wait(minutes - 25, "installed")
+    logged_on()
     say(ask("[Environment]::OSVersion.VersionString; (Get-CimInstance Win32_OperatingSystem).Caption"))
     picture("desktop")
     stop()
+
+
+def logged_on():
+    """The desktop is there, and the first minutes with it are over."""
+    for i in range(100):
+        if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True":
+            say("the desktop")
+            return time.sleep(60)
+        if i % 10 == 9:
+            picture(f"logon-{i}")
+        time.sleep(10)
+    explain()
+    sys.exit("WINDOWS FAIL no desktop")
 
 
 def stop():
