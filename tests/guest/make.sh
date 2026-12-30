@@ -16,3 +16,4 @@ ukify build --linux=/boot/vmlinuz-$v --initrd=/tmp/initrd --cmdline="quiet conso
 truncate -s 128M /tmp/disk; mkfs.vfat -F 32 /tmp/disk >/dev/null
 mmd -i /tmp/disk ::/EFI ::/EFI/BOOT; mcopy -i /tmp/disk /tmp/B.EFI ::/EFI/BOOT/BOOTX64.EFI
 cp --sparse=always /tmp/disk /w/guest.disk; echo "guest: Linux $v"
+chmod a+rw /w/guest.disk # on Linux it belongs to root
