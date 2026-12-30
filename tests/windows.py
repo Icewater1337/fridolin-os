@@ -104,6 +104,17 @@ def explain():
     print(pc("log", "win").stdout[-20000:], flush=True)
 
 
+def network():
+    """a window for commands, which Windows opens in its setup too, and what the network says there"""
+    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7"}
+    pc("type", "win", "shift+f10")
+    time.sleep(20)
+    line = "ipconfig /all & ping -n 2 10.77.0.1 & curl -m 20 http://www.msftconnecttest.com/connecttest.txt & curl -sim 20 https://www.microsoft.com/robots.txt"
+    pc("type", "win", *[keys.get(c, c) for c in line], "enter")
+    time.sleep(50)
+    picture("network")
+
+
 def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
     while time.time() < begin + 60 * minutes:
@@ -122,6 +133,7 @@ def wait(minutes, what):
             elif now - moved > 120:
                 say("nothing moves")
                 explain()
+                network()
                 moved = now + 400
         if os.environ.get("LOOK") and now - asked > 170:
             asked = now

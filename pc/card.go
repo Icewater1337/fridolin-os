@@ -168,8 +168,10 @@ func (c *Card) set(at uint64, size int, x uint64) {
 			c.begin()
 			return
 		}
-		*reg = v &^ (1 << 31)
-		if v&(1<<6) != 0 || v&(1<<31) != 0 {
+		// The cable comes and goes only with a real change. Drivers write here each time
+		// they look at it: told again then, they begin anew and never get to an end.
+		up := *reg&(1<<6) == 0 && v&(1<<6) != 0
+		if *reg = v &^ (1 << 31); up || v&(1<<31) != 0 {
 			c.cause(causeLink)
 		}
 	case cardStatus, 0x5b54:
@@ -249,6 +251,18 @@ func (c *Card) cause(v uint32) {
 	c.f.interrupt(0)
 }
 
+// count is for the card's own numbers of packets and bytes, which systems show: the
+// good ones, and all.
+func (c *Card) count(good, all, goodBytes, allBytes, n int) {
+	c.reg[good/4]++
+	c.reg[all/4]++
+	for _, at := range []int{goodBytes / 4, allBytes / 4} {
+		x := uint64(c.reg[at]) | uint64(c.reg[at+1])<<32
+		x += uint64(n)
+		c.reg[at], c.reg[at+1] = uint32(x), uint32(x>>32)
+	}
+}
+
 func (c *Card) ring(at int) (from uint64, size uint32) {
 	return uint64(c.reg[at/4]) | uint64(c.reg[at/4+1])<<32, c.reg[at/4+2] / 16
 }
@@ -314,6 +328,9 @@ func (c *Card) sendOne(q int) bool {
 		*head = 0
 	}
 	round := c.round
+	if out != nil {
+		c.count(0x4080, 0x40d4, 0x4090, 0x40c8, len(out))
+	}
 	c.mu.Unlock()
 	if out != nil && c.m.Network != nil {
 		c.m.Network(out, check)
@@ -336,6 +353,7 @@ func (c *Card) Receive(p []byte) bool {
 	if len(p) < 60 {
 		p = append(append(make([]byte, 0, 60), p...), make([]byte, 60-len(p))...)
 	}
+	long := len(p)
 	var until time.Time
 	for first := true; ; first = false {
 		on := c.reg[cardReceive/4]&2 != 0
@@ -394,6 +412,7 @@ func (c *Card) Receive(p []byte) bool {
 			*head = 0
 		}
 	}
+	c.count(0x4074, 0x40d0, 0x4088, 0x40c0, long)
 	c.cause(causeCame | causeCameQ)
 	return true
 }

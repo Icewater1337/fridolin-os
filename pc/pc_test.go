@@ -305,6 +305,41 @@ func TestDisk(t *testing.T) {
 	}
 }
 
+// The network card, in the way of drivers: they look at the cable again and again, and
+// only when it was really gone may there be word of that.
+func TestCard(t *testing.T) {
+	m, _, _ := newPC(t)
+	set := func(at uint64, v uint64) { m.store(0, cardPlace+at, 4, v) }
+	get := func(at uint64) uint64 { return m.load(0, cardPlace+at, 4) }
+	set(cardControl, 1<<26) // anew
+	if get(cardStatus)&2 == 0 {
+		t.Fatal("no cable")
+	}
+	get(cardCauses)
+	for range 3 {
+		set(cardControl, get(cardControl)|1<<6)
+		if x := get(cardCauses); x&causeLink != 0 {
+			t.Fatalf("something is said to have happened to the cable: %#x", x)
+		}
+	}
+	set(0x20, 1<<26|1<<21|0x1340) // now it finds out anew who is at the other end
+	if x := get(cardCauses); x&causeLink == 0 {
+		t.Fatalf("no word of the cable: %#x", x)
+	}
+	const in, buffer = 0x10000, 0x20000
+	m.store(0, in, 8, buffer)
+	set(cardIn, in)
+	set(cardIn+8, 128)
+	set(cardIn+0x18, 7)
+	set(cardReceive, 2)
+	if !m.Card.Receive(content(1000)) || !bytes.Equal(m.At(buffer, 1000), content(1000)) || m.load(0, in+8, 2) != 1000 {
+		t.Fatal("a packet did not arrive")
+	}
+	if n, b := get(0x4074), get(0x4088); n != 1 || b != 1000 || get(0x4074) != 0 {
+		t.Fatalf("counted %d packets and %d bytes", n, b)
+	}
+}
+
 // Instructions that touch a device, as compilers write them.
 func TestInstructions(t *testing.T) {
 	const flags = flagC | flagZ | flagS | flagO
