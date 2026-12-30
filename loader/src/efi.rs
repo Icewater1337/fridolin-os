@@ -15,6 +15,7 @@ pub const BLOCK_IO: Guid = guid(0x964e5b21, 0x6459, 0x11d2, [0x8e, 0x39, 0, 0xa0
 pub const LOADED_IMAGE: Guid = guid(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 pub const DEVICE_PATH: Guid = guid(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 pub const GRAPHICS: Guid = guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+#[cfg(target_arch = "x86_64")]
 pub const ACPI_2: Guid = guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
 #[cfg(target_arch = "aarch64")]
 pub const DEVICE_TREE: Guid = guid(0xb1b621d5, 0xf19c, 0x41a5, [0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0]);
@@ -45,6 +46,7 @@ pub fn pages(bytes: usize, below: usize) -> Option<usize> {
     unsafe { boot!(40, fn(u32, u32, usize, *mut u64), 1, 2, bytes.div_ceil(4096), &mut a) == 0 }.then_some(a as usize)
 }
 /// Exactly this memory.
+#[cfg(target_arch = "x86_64")]
 pub fn pages_at(address: usize, bytes: usize) -> bool {
     let mut a = address as u64;
     unsafe { boot!(40, fn(u32, u32, usize, *mut u64), 2, 2, bytes.div_ceil(4096), &mut a) == 0 }

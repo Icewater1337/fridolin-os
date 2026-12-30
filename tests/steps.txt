@@ -51,9 +51,9 @@ greedy-crowd   240   mem=3G python3 /tests/greedy.py crowd
 greedy-crowded 240   mem=4G python3 /tests/greedy.py crowded
 walls          240   mem=4G cpus=4 python3 /tests/walls.py 30
 system         220   host: tests/system.sh @ARCH@
-install        240   amd64 host: python3 tests/install.py @ARCH@ stick nvme 4096
-update-bad     240   amd64 host: python3 tests/install.py @ARCH@ bad virtio 512
-update-cuts    240   amd64 host: python3 tests/install.py @ARCH@ cuts nvme 512
+install        240   host: python3 tests/install.py @ARCH@ stick nvme 4096
+update-bad     240   host: python3 tests/install.py @ARCH@ bad virtio 512
+update-cuts    240   host: python3 tests/install.py @ARCH@ cuts nvme 512
 screen         120   amd64 host: python3 tests/screen.py @ARCH@
 typing          90   python3 /tests/keyboard.py
 console        240   host: python3 tests/console.py @ARCH@

@@ -208,6 +208,9 @@ func main() {
 	bin, machine := "qemu-system-x86_64", []string{"-M", "q35", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"}
 	if *arch == "arm64" {
 		bin, machine = "qemu-system-aarch64", []string{"-M", "virt,gic-version=3"}
+		if *uefi {
+			machine[1] += ",acpi=off" // then the firmware gives the device tree
+		}
 	}
 	args = append(args, machine...)
 	if *screen {

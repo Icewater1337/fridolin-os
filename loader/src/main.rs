@@ -10,6 +10,8 @@
 #[macro_use]
 mod efi;
 mod start;
+#[cfg(target_arch = "aarch64")]
+mod tree;
 
 use core::fmt::Write;
 use efi::{at, Disk, Guid};
@@ -215,6 +217,9 @@ impl Line {
 /// The screen: address, width, height, pixels in a row in memory, and which color
 /// comes first.
 fn screen(line: &mut Line) {
+    if cfg!(target_arch = "aarch64") {
+        return; // there it can lie in memory that the kernel takes for free
+    }
     let Some(g) = efi::first(&efi::GRAPHICS) else { return };
     unsafe {
         let mode: usize = at(g, 24);

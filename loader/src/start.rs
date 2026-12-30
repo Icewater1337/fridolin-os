@@ -1,6 +1,9 @@
 //! The last step: out of the firmware and into the kernel.
-use crate::{bytes, efi, efi::at, Line, Loaded, PAGE};
+#[cfg(target_arch = "x86_64")]
+use efi::at;
+use crate::{bytes, efi, Line, Loaded, PAGE};
 
+#[cfg(target_arch = "x86_64")]
 /// Memory below 4 GB for what the kernel reads before it has its own page tables.
 fn low(size: usize) -> Result<usize, &'static str> {
     let a = efi::pages(size, u32::MAX as usize).ok_or("no memory below 4 GB")?;
@@ -86,8 +89,52 @@ pub fn kernel(l: &Loaded, line: &Line) -> Result<(), &'static str> {
     }
 }
 
-/// On ARM it gets the firmware's device tree, with our own words added.
+/// On ARM it gets the firmware's device tree, with our own words added, and may lie
+/// anywhere. The memory is as the kernel finds it: nothing of it only in a cache.
 #[cfg(target_arch = "aarch64")]
-pub fn kernel(_l: &Loaded, _line: &Line) -> Result<(), &'static str> {
-    Err("not yet on ARM")
+pub fn kernel(l: &Loaded, line: &Line) -> Result<(), &'static str> {
+    const BORDER: usize = 2 << 20;
+    let level: usize;
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) level) };
+    if level >> 2 != 1 {
+        return Err("the firmware runs with more rights than the kernel can start with");
+    }
+    let (k, (memory, ..)) = (l.kernel(), l.place());
+    let memory = memory.next_multiple_of(PAGE);
+    let place = efi::pages(memory + BORDER, usize::MAX).ok_or("no memory for the kernel")?.next_multiple_of(BORDER);
+    bytes(place, k.len()).copy_from_slice(k);
+    bytes(place + k.len(), memory - k.len()).fill(0);
+    let (from, to) = ((l.at as u64).to_be_bytes(), ((l.at + l.len) as u64).to_be_bytes());
+    let new: [(&[u8], &[u8]); 3] = [(b"bootargs", line.get()), (b"linux,initrd-start", &from), (b"linux,initrd-end", &to)];
+    let (tree, len) = crate::tree::with(efi::table(&efi::DEVICE_TREE), &new)?;
+    efi::leave().ok_or("the firmware does not let go")?;
+    // From here on nothing can be said any more.
+    unsafe {
+        let kind: usize;
+        core::arch::asm!("msr daifset, #15", "mrs {}, ctr_el0", out(reg) kind);
+        let step = 4 << (kind >> 16 & 15);
+        for (from, len) in [(place, memory), (l.at, l.len), (tree, len)] {
+            for a in (from & !(step - 1)..from + len).step_by(step) {
+                core::arch::asm!("dc civac, {}", in(reg) a);
+            }
+        }
+        core::arch::asm!(
+            "dsb sy",
+            "mrs {t}, sctlr_el1",
+            "bic {t}, {t}, #1", // memory management
+            "bic {t}, {t}, #4", // caches for data
+            "bic {t}, {t}, #0x1000", // and for instructions
+            "msr sctlr_el1, {t}",
+            "isb",
+            "ic iallu",
+            "tlbi vmalle1",
+            "dsb sy",
+            "isb",
+            "mov x1, xzr",
+            "mov x2, xzr",
+            "mov x3, xzr",
+            "br {go}",
+            t = in(reg) 0usize, go = in(reg) place, in("x0") tree, options(noreturn)
+        )
+    }
 }
