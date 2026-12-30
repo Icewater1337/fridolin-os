@@ -397,6 +397,7 @@ the data if wanted, and updates itself with a way back. How to use it:
    ([BUCKETS.md](BUCKETS.md)).
 4. Whether it switches off, restarts and keeps its clock; how warm and how loud it is when
    it does nothing. We save power only by letting idle processors sleep.
+5. What a Windows at rest costs, see milestone 4b. `top` shows its keeper, `pc-machine`.
 
 **Known gaps**, besides those in [DISK.md](DISK.md), [CELLS.md](CELLS.md) and [BUCKETS.md](BUCKETS.md)
 
@@ -412,7 +413,26 @@ A PC made of nothing: `pc new`, `pc start`, and its screen is in the browser. Wi
 installs itself in it from Microsoft's unchanged file, with the drivers it brings. How to
 use it, what it can do and what not: [WINDOWS.md](WINDOWS.md).
 
-Not finished: the test with a real Windows is running.
+Tested with Microsoft's two trials, Windows 11 LTSC and the usual 26H2, on GitHub's computers
+with processors of AMD. Our system is a virtual machine there itself, in QEMU, and that in
+one of GitHub's.
+
+| Condition | Result |
+| --- | --- |
+| 1. Installs from Microsoft's unchanged file and comes back after a restart | **Yes**: LTSC in 10 of 10 attempts, after 33 to 67 minutes. A file with answers took the place of a person there. By hand, in the browser, the installer was done on the Mac, emulated, up to the questions of the first start; those **still need a person** once |
+| 2. Screen, keyboard, mouse, network, clock, switching off | **Yes.** Windows has a driver for every device; the clock is right to 0.6 s; the power button takes 10 to 60 s |
+| 3. At rest less than a twentieth of a processor | **Not there: 9.2 %**, 20 minutes after a start, without updates and search. It leaves its machine 234 times a second then. Each time costs 55 microseconds there, and about one on a real computer. **Only the PC can show** what is left |
+| 4. Reaches the internet, but not this computer or its neighbours | **Yes**, tried from Windows and from Linux: addresses of this computer, of the network around it and of a cloud's own services. The keeper sits in an empty cell |
+| 5. Pulled plugs leave a Windows that starts | **Yes**: 5 of 5 pulled in the middle of writing, and 7 of 7 times it was there again by itself after the whole computer had restarted |
+| 6. Less than 10 MB, no memory while none runs | **Yes**, see below |
+
+| Check | Result |
+| --- | --- |
+| All checks, ARM | 67 of 67 in 597 s |
+| All checks, x86-64 on GitHub, AMD EPYC 9V74 | 85 of 85 in 1,158 s, Claude Code 100 of 100 in a row. The first time that all of them ran on one computer |
+| An ordinary Linux in such a PC, `make guest-check`, there | 22 s; 30 MB/s each way |
+| Windows' disk, there | writes and reads back 512 MB with 130 to 260 MB/s |
+| Windows' network, there | 2 to 12 MB/s, while it is busy with its updates |
 
 | Size and speed | |
 | --- | --- |
@@ -626,8 +646,8 @@ I226-V), USB keyboard, screen, installer stick, updates with a way back.
 an update, and runs as a node for two weeks. The same version also installs
 and updates in a virtual machine.
 
-**M4b: Windows in a machine of ours.** Wanted by the owner on 30 December 2026, before the
-PC is there. A program `pc` that makes virtual machines which look like an ordinary PC, so
+**M4b: Windows in a machine of ours. Built on 30 December 2026, see the result above; how little
+it costs at rest, only the PC can show.** Wanted by the owner before the PC is there. A program `pc` that makes virtual machines which look like an ordinary PC, so
 that an unchanged Windows installs itself from Microsoft's own file and runs there. Seen and
 operated in the browser.
 *Done when*, on an AMD processor and in a virtual machine first:

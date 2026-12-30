@@ -26,7 +26,8 @@ It needs a processor of AMD, as [FrIDE's buckets](BUCKETS.md) do.
 3. On the page: "Add a file from this device" and choose the file. Then give the new PC a
    name, choose the file under "Install from", and "Make it".
 4. Start it and open its screen. Windows' installer asks its questions, as on any PC, and
-   restarts by itself several times. Then it loads its updates before it lets anybody in. If
+   restarts by itself several times. On the slow computers of our tests that took 35 to 65
+   minutes. Then it loads its updates before it lets anybody in. If
    it says "Something went wrong" there, "Try again" goes on.
 5. When it is done, take the file out: `pc set NAME --installer none`. It is not needed
    any more, and `pc drop FILE` gives back its room.
@@ -108,7 +109,7 @@ the installer's file of the new version does them.
   card and the serial port know nothing of us. Loads of 30 MB each way, a way in, a way out,
   the walls, switching off.
 - `tests/windows.py`: a real Windows, on GitHub's computers with processors of AMD, by hand:
-  `gh workflow run windows.yml`.
+  `gh workflow run windows.yml`. What came out: [the plan](PLAN.md).
 
 ## Known gaps
 

@@ -4,13 +4,10 @@
 # this. So several try, and those with the wrong one stop at once.
 name: windows
 on:
-  push: # as long as it is not on main, where it can be started by hand
-    branches: [windows]
-    paths: [.github/workflows/windows.yml, tests/windows.py, "tests/windows/**"]
   workflow_dispatch:
     inputs:
       version:
-        description: "ltsc or 26h2"
+        description: "ltsc, or 26h2: the usual one, takes twice as long"
         default: ltsc
       parts:
         description: Which parts of tests/windows.py
@@ -25,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        try: ${{ fromJSON(inputs.tries || '[1, 2, 3, 4, 5, 6]') }}
+        try: ${{ fromJSON(inputs.tries) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     steps:
@@ -45,7 +42,7 @@ jobs:
         run: make all
       - name: the trial, from Microsoft itself
         if: steps.cpu.outputs.amd
-        env: { VERSION: "${{ inputs.version || '26h2' }}" }
+        env: { VERSION: "${{ inputs.version }}" }
         run: |
           case "$VERSION" in
             ltsc) id=2289029; sha=67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68;;
