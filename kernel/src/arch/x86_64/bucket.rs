@@ -471,6 +471,12 @@ impl Machine {
             // They are caught only because a machine can bring them about without
             // end while they are being told, and then nothing else gets through.
             exit::DEBUG => v.raise(1, None),
+            // It asks for that exception, by an instruction. The processor names its place
+            // instead of the next one, and whoever returns there does it again, for ever.
+            exit::ICEBP => {
+                v.jump(b.get::<u64>(at::RIP).wrapping_add(1));
+                v.raise(1, None);
+            }
             exit::ALIGNMENT => v.raise(17, Some(0)),
             exit::BROKEN => panic!("the processor reports that it is broken"),
             exit::SHUTDOWN | exit::TASK_SWITCH => return Some([STOPPED, why, b.get(at::RIP), b.get(at::RSP), b.get(at::CR3)]),
@@ -645,7 +651,7 @@ impl Vcpu {
         block.set(at::INTERCEPT_DR, u32::MAX);
         block.set(at::INTERCEPT_EXCEPTIONS, one(&[1, 17, 18]));
         block.set(at::INTERCEPT_1, one(&[0, 1, 2, 3, 15, 18, 19, 22, 24, 26, 27, 28, 29, 30, 31]));
-        block.set(at::INTERCEPT_2, one(&[0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14]));
+        block.set(at::INTERCEPT_2, one(&[0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14]));
         block.set(at::IO_MAP, MAPS.get() as u64);
         block.set(at::MSR_MAP, (MAPS.get() + 4 * PAGE) as u64);
         block.set(at::NESTED, 1u64);
@@ -739,6 +745,11 @@ impl Vcpu {
     fn jump(&self, to: u64) {
         self.block.set(at::RIP, to);
         self.block.set(at::SHADOW, 0u64); // interrupts held off for one instruction
+        // Whoever goes step by step wants to be told after this instruction as well.
+        if self.block.get::<u64>(at::RFLAGS) >> 8 & 1 != 0 {
+            self.block.set(at::DR6, self.block.get::<u64>(at::DR6) | 1 << 14);
+            self.raise(1, None);
+        }
     }
     // ---- interrupts ----
     fn open(&self) -> bool {

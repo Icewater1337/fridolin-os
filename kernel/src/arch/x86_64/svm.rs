@@ -72,6 +72,7 @@ pub mod exit {
     pub const TASK_SWITCH: u64 = 0x7d;
     pub const SHUTDOWN: u64 = 0x7f;
     pub const CALL: u64 = 0x81;
+    pub const ICEBP: u64 = 0x88;
     pub const WBINVD: u64 = 0x89;
     pub const XSETBV: u64 = 0x8d;
     pub const PAGE: u64 = 0x400;
