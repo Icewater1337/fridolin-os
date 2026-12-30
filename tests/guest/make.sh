@@ -2,7 +2,7 @@
 # An ordinary Linux as a disk for tests/guest.py: Debian's kernel as it is, busybox, curl
 # and tests/guest/init. Runs in a container of Debian; /w is where the disk goes.
 set -e
-apt-get update -qq
+echo "Acquire::Retries 5;" > /etc/apt/apt.conf.d/retries; apt-get update -qq
 apt-get install -y -qq --no-install-recommends linux-image-amd64 busybox-static curl ca-certificates systemd-ukify systemd-boot-efi mtools dosfstools cpio kmod xz-utils >/dev/null 2>&1
 v=$(ls /lib/modules | head -1); r=/tmp/r; mkdir -p $r/{bin,proc,sys,dev,tmp,etc/ssl/certs,mods}
 /bin/busybox --install -s $r/bin; cp --remove-destination /bin/busybox $r/bin/busybox
