@@ -573,7 +573,9 @@ pub fn prctl(a: [usize; 6]) -> Res {
             c.bits = new;
             *t.cred.lock() = Arc::new(c);
         }
-        29 | 30 | 33 | 34 => {}
+        29 => t.slack.set(if a[1] == 0 { sched::SLACK } else { a[1] as u64 }),
+        30 => return Ok(t.slack.get() as usize),
+        33 | 34 => {}
         36 => t.proc.reaper.set(a[1] != 0),
         37 => user::put(a[1], t.proc.reaper.get() as i32)?,
         38 => t.no_new_privs.set(true),

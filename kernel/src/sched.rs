@@ -298,12 +298,12 @@ pub fn breathe() -> bool {
 /// A thread that sleeps for a time may sleep a little longer. Without that,
 /// one that asks for a microsecond again and again takes the processor from
 /// the thread it waits for. Linux uses the same 50 microseconds.
-const SLACK: u64 = 50_000;
+pub const SLACK: u64 = 50_000;
 /// Sleeps until somebody calls `wake`. The caller has set its state to
 /// Sleeping and checked its condition after that.
 pub fn block(deadline: Option<u64>) {
     assert!(*HELD.get() == 0, "sleeping with a lock held");
-    let timer = deadline.map(|d| time::add(d.saturating_add(SLACK), time::What::Wake(current_arc())));
+    let timer = deadline.map(|d| time::add(d.saturating_add(current().slack.get()), time::What::Wake(current_arc())));
     // A chain of threads that wake each other inside the kernel would never
     // leave it.
     smp::let_in();

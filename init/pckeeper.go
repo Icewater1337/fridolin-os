@@ -425,6 +425,10 @@ func pcIntoCell(args []string, ram uint64, bound bool, files []fileAs) error {
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: most, Max: most}); err != nil {
 		return err
 	}
+	// Go's supervisor looks around every 20 microseconds as long as anything runs, and with
+	// a PC something always does. It may take a little longer over that (PR_SET_TIMERSLACK).
+	runtime.LockOSThread()
+	syscall.RawSyscall(syscall.SYS_PRCTL, 29, uintptr(time.Millisecond), 0)
 	me, err := os.Executable()
 	if err != nil {
 		return err

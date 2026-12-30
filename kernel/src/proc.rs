@@ -257,6 +257,7 @@ pub struct Thread {
     pub absent: Var<Option<(usize, u8)>>, // the address a copy could not wait for
     pub death_signal: Var<i32>,
     pub no_new_privs: Var<bool>,
+    pub slack: Var<u64>, // it does not mind sleeping so many nanoseconds longer
     job: Mutex<Option<Job>>, // of a thread that never becomes a program
     pub task: Mutex<Option<cell::Task>>,
     /// The cell that pays for the memory this thread takes, 0 for none.
@@ -570,6 +571,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         absent: Var::new(None),
         death_signal: Var::new(0),
         no_new_privs: Var::new(like.is_some_and(|t| t.no_new_privs.get())),
+        slack: Var::new(like.map_or(sched::SLACK, |t| t.slack.get())),
         job: Mutex::new(None),
         task: Mutex::new(None),
         pays: Var::new(pays),
