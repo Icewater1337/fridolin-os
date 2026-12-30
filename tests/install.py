@@ -1,10 +1,11 @@
 #!/usr/bin/python3
 # From the stick to the disk and through updates, as a person does it: types at the
 # console of a machine that starts with firmware. Runs outside of it.
-# usage: install.py arch stick|bad|cuts [virtio|nvme] [512|4096]
+# usage: install.py arch stick|bad|cuts|whole [virtio|nvme] [512|4096]
 #   stick  install from a stick, update twice, install again and keep the data
 #   bad    updates that do not work, each in its own way
 #   cuts   the power goes in the middle of updates
+#   whole  the same as stick, shorter, with fridolin and all: needs "make system"
 import functools, http.server, os, pty, random, re, select, signal, subprocess, sys, threading, time
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 arch, part, kind, sector = sys.argv[1:] + ["nvme", "512"][len(sys.argv) - 3:]
@@ -17,8 +18,9 @@ def path(n): return f"{out}/{n}"
 # Versions of a small system: out of one breaks, and nothing runs in another.
 if not os.path.exists(path("key")): open(path("key.pub"), "w").write(run("out/mkimage", "-newkey", "-o", path("key")))
 key = open(path("key.pub")).read().strip()
+small, memory = (f"out/small-{arch}.img", "2G") if part != "whole" else (f"out/system-{arch}.img", "6G")
 def make(v, options="", pack=True):
-    run("out/mkimage", "-system", f"out/kernel-{arch}", "-version", v, "-options", f"init=/sbin/init well=3 again=1 {options}".strip(), "-o", path(v), f"out/small-{arch}.img")
+    run("out/mkimage", "-system", f"out/kernel-{arch}", "-version", v, "-options", f"init=/sbin/init well=3 again=1 {options}".strip(), "-o", path(v), small)
     if pack: run("out/mkimage", "-update", path("key"), "-o", path(v + ".update"), path(v))
 def installed(v): run("out/mkimage", "-disk", f"out/loader-{arch}.efi", "-size", "3", "-sector", sector, "-o", disk, path(v))
 disk = path("disk")
@@ -35,7 +37,7 @@ class Machine:
         self.seen = ""
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.execv("out/vm", ["out/vm", "-arch", arch, "-uefi", "-mem", "2G", "-net", "user", "-disk", disk, "-sector", sector, *(["-nvme"] if kind == "nvme" else []), *more])
+            os.execv("out/vm", ["out/vm", "-arch", arch, "-uefi", "-mem", memory, "-net", "user", "-disk", disk, "-sector", sector, *(["-nvme"] if kind == "nvme" else []), *more])
     def pump(self, t):
         if not select.select([self.fd], [], [], t)[0]: return True
         try: b = os.read(self.fd, 65536)
@@ -107,6 +109,19 @@ if part == "stick":
             if mark.encode() in b or any(b[i:i + 4] == b"FNOD" for i in range(0, len(b), 4096)): sys.exit("INSTALL FAIL: the data can be read on the disk")
     log.flush()
     if word in open(path("log")).read() or "correct horse" in open(path("log")).read(): sys.exit("INSTALL FAIL: a password was shown")
+elif part == "whole":
+    make("v1", pack=False); make("v2"); run("out/mkimage", "-stick", f"out/loader-{arch}.efi", "-o", path("stick"), path("v1"))
+    with open(disk, "wb") as f: f.truncate(16 << 30)
+    m = Machine("-stick", path("stick")); word = "correct horse"
+    m.expect("only look at it", 120); m.type("1"); m.expect("On which"); m.type("1"); m.expect("write ERASE"); m.type("ERASE"); m.expect("  2  do not"); m.type("1")
+    m.expect("The new password"); m.type(word); m.expect("once more"); m.type(word); m.expect("The system is installed", 200); m.type(""); m.wait()
+    def works(v):
+        m.open(word); m.prompt(); m.expect("the new version works|fridolin:~# ") if v == "v2" else None
+        m.sh("until python3 -c 'import urllib.request as u; print(\"dashboard\", u.urlopen(\"http://127.0.0.1:18765/\").status)' 2>/dev/null; do sleep 0.3; done", "dashboard 200", 90)
+        m.expect_well(); m.sh("sys; free -m; df -h /data", rf"system: {v} in slot [ab], works(?s:.*)fridolin +runs since(?s:.*)Mem.*\n")
+    m = Machine("-again"); works("v1"); m.sh(f"mkdir -p /data/system; echo {key} > /data/system/update-keys; echo kept > x", "")
+    m.type(f"sys update {url}v2.update"); m.expect("version v2 is on trial", 200); m.expect("a new version is on trial"); works("v2"); m.sh("cat x", "kept")
+    m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
 elif part == "bad":
     make("v2", pack=False); make("v3", "panic=2"); make("v4", "broken trial=6"); installed("v2")
     m = Machine("-again"); m.prompt()

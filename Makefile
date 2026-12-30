@@ -56,7 +56,7 @@ OPTIONS = init=/sbin/init
 out/%-$(ARCH).fos: out/%-$(ARCH).img out/kernel-$(ARCH) out/mkimage
 	@out/mkimage -system out/kernel-$(ARCH) -version "$(VERSION)" -options "$(OPTIONS)" -o $@ $<
 # An update of a running system, signed with a key of whoever builds it. Its public
-# half has to be in the system: see docs/UPDATES.md.
+# half has to be in the system: see docs/INSTALL.md.
 UPDATE_KEY ?= $(HOME)/.config/fridolin-os/update-key
 KNOWN = $(addsuffix =/etc/system/update-keys,$(wildcard $(UPDATE_KEY).pub))
 out/%-$(ARCH).update: out/%-$(ARCH).fos

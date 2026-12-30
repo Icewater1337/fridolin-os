@@ -36,7 +36,7 @@ runuser -u fridolin -- env HOME=/data/home claude auth login
 
 The computer may sleep; the node is back seconds after it wakes up. After a restart of the
 computer do only step 1 again. The rest is on the machine's disk, the file `out/node-arm64.disk`. **That file holds the node's keys and logins and is
-not encrypted.**
+not encrypted.** A machine that is [installed](INSTALL.md) from the stick can encrypt it.
 
 ## What it offers
 
