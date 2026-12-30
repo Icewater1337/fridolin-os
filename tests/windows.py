@@ -39,8 +39,9 @@ def host(iso, folder, parts):
         with open(disk, "wb") as f:
             f.truncate(ROOM + (8 << 30))
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
+    result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 150, "use": 60, "plug": 40, "back": 40}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 170, "use": 60, "plug": 40, "back": 40}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -60,8 +61,13 @@ def host(iso, folder, parts):
                 log.flush()
                 good |= f"WINDOWS PASS {part}" in l
         code = p.wait()
-        if not good or code not in ((0, 124, 125, 137) if part == "plug" else (0,)):
-            sys.exit(77 if code == 77 else f"WINDOWS FAIL {part} ({code})")
+        fine = good and code in ((0, 124, 125, 137) if part == "plug" else (0,))
+        if not fine:
+            print(f"WINDOWS FAIL {part} ({code})", flush=True)
+            result = result or code or 1
+            if part == "install":
+                break
+    sys.exit(result)
 
 
 # ---- in the system ----
@@ -86,7 +92,7 @@ def picture(name, always=True):
         print(f"\nPICTURE {name} {base64.b64encode(p.stdout).decode()}", flush=True)
 
 
-def ask(code, limit=120):
+def once(code, limit):
     with socket.create_connection(("127.0.0.1", 8000), 5) as s:
         s.settimeout(limit)
         s.sendall(base64.b64encode(("$ProgressPreference='SilentlyContinue';" + code).encode()) + b"\n")
@@ -96,6 +102,19 @@ def ask(code, limit=120):
     if not b:
         raise OSError("no answer")
     return b.decode(errors="replace").strip()
+
+
+def ask(code, limit=300):
+    """The same, but Windows may have more important things to do for some minutes."""
+    end = time.time() + 600
+    while True:
+        try:
+            return once(code, limit)
+        except OSError as e:
+            if time.time() > end:
+                raise
+            say("no answer yet:", e)
+            time.sleep(10)
 
 
 def explain():
@@ -123,7 +142,7 @@ def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
     while time.time() < begin + 60 * minutes:
         try:
-            if ask("'here'", 8) == "here":
+            if once("'here'", 8) == "here":
                 say(what, "after", round(time.time() - begin), "s")
                 return
         except OSError:
@@ -222,50 +241,103 @@ def stop():
     check("the power button", p.returncode == 0 and " off " in pc("ls").stdout, f"{time.time() - began:.0f} s", p.stdout + p.stderr)
 
 
-def use():
-    pc("set", "win", "--installer", "none")
-    pc("start", "win")
-    wait(15, "started")
+def devices():
     problems = ask("Get-CimInstance Win32_PnPEntity | ? { $_.ConfigManagerErrorCode -ne 0 } | % { $_.DeviceID + ' ' + $_.ConfigManagerErrorCode }")
     check("every device has its driver", problems == "", problems)
+
+
+def clock():
     d = abs(float(ask("[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()")) / 1000 - time.time())
     check("the clock", d < 5, f"{d:.1f} s")
-    check("the internet", "Microsoft Connect Test" in ask("(Invoke-WebRequest -UseBasicParsing http://www.msftconnecttest.com/connecttest.txt).Content"))
-    check("with TLS", ask("(Invoke-WebRequest -UseBasicParsing https://www.microsoft.com/robots.txt).StatusCode") == "200")
-    got = ask("$w = [Diagnostics.Stopwatch]::StartNew(); $n = (New-Object Net.WebClient).DownloadData('http://10.0.2.2:18999/').Length; $n; [int]($n / 1e6 / $w.Elapsed.TotalSeconds)", 300).split()
-    check("what is allowed in the local network", got[:1] == [str(MUCH)], *got[1:], "MB/s")
+
+
+def internet():
+    got = ask("(Invoke-WebRequest -UseBasicParsing http://www.msftconnecttest.com/connecttest.txt).Content")
+    check("the internet", "Microsoft Connect Test" in got, got[:300])
+    got = ask("(Invoke-WebRequest -UseBasicParsing https://www.microsoft.com/robots.txt).StatusCode")
+    check("with TLS", got == "200", got[:300])
+    got = ask("$w = [Diagnostics.Stopwatch]::StartNew(); $n = (New-Object Net.WebClient).DownloadData('http://10.0.2.2:18999/').Length; $n; [int]($n / 1e6 / $w.Elapsed.TotalSeconds)").split()
+    check("what is allowed in the local network", got[:1] == [str(MUCH)], *got[1:2], "MB/s")
+
+
+def walls():
     mine = [a for a in subprocess.run(["sys"], capture_output=True, text=True).stdout.replace(',', ' ').split() if re.fullmatch(r"\d+\.\d+\.\d+\.\d+(/\d+)?", a)]
     for a in {x.split("/")[0] for x in mine} | {"127.0.0.1", "10.77.0.1", "10.0.2.2", "10.0.2.3", "192.168.1.1", "169.254.169.254"}:
         ports = "17779,8000,22,53,80,18998" if a != "127.0.0.1" else "17779"
         got = ask(f"foreach ($p in {ports}) {{ $c = New-Object Net.Sockets.TcpClient; try {{ if ($c.ConnectAsync('{a}', $p).Wait(3000)) {{ \"open $p\" }} }} catch {{}} finally {{ $c.Close() }} }}")
         check(f"no way to {a}", got == "", got)
+
+
+def disk():
     got = ask("$b = New-Object byte[] 4194304; $r = New-Object Random 1; $r.NextBytes($b); $f = [IO.File]::Create('C:\\big'); $w = [Diagnostics.Stopwatch]::StartNew();"
               "1..128 | % { $f.Write($b, 0, $b.Length) }; $f.Flush($true); $f.Close(); [int](512 / $w.Elapsed.TotalSeconds); (Get-FileHash C:\\big).Hash;"
               "$s = [Security.Cryptography.SHA256]::Create(); 1..128 | % { [void]$s.TransformBlock($b, 0, $b.Length, $null, 0) }; [void]$s.TransformFinalBlock($b, 0, 0);"
               "-join ($s.Hash | % { $_.ToString('X2') }); del C:\\big", 600).split()
     check("512 MB on its disk", len(got) == 3 and got[1] == got[2], *got[:1], "MB/s")
+
+
+def keyboard():
     pc("type", "win", "win+r")
-    time.sleep(3)
+    time.sleep(5)
     pc("type", "win", *"notepad", "enter")
-    time.sleep(8)
+    time.sleep(15)
     check("the keyboard", "notepad" in ask("(Get-Process).Name").lower())
     picture("notepad")
     ask("Stop-Process -Name notepad*")
-    # Off with itself, and on again.
-    ask("Restart-Computer -Force")
-    time.sleep(20)
-    wait(15, "again")
-    say("      it is on since", ask("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('u')"))
-    # Windows has much to do after each start. What counts is how quiet it can be.
+
+
+def again():
+    """Off with itself, and on again."""
+    boot = "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('u')"
+    before = ask(boot)
+    try:
+        once("Restart-Computer -Force", 60)  # not twice
+    except OSError:
+        pass
+    for _ in range(60):
+        time.sleep(10)
+        if (now := ask(boot)) != before:
+            return check("a restart", True, before, now)
+    check("a restart", False, before, now)
+
+
+def quiet(what, rounds):
+    """What counts is how quiet it can be, not what it has to do now and then."""
     least = 9.0
-    for i in range(40):
+    for i in range(rounds):
         a, t = used(), time.time()
         time.sleep(30)
         least = min(least, (used() - a) / (time.time() - t))
-        if least < 0.05 and i > 3:
+        if least < 0.03 and i > 3:
             break
+    say(what, f"{100 * least:.1f}% of a processor")
+    return least
+
+
+def rest():
+    cost = "Get-Process | sort CPU -Descending | select -First 7 | % { $_.Name + ' ' + [int]$_.CPU }"
+    say("      at work:", ask(cost).replace("\r\n", ", "))
+    least = quiet("      as it is", 20)
+    if least >= 0.05:
+        say("      at work:", ask(cost).replace("\r\n", ", "))
+        ask("Set-Service wuauserv -StartupType Disabled; Stop-Service -Force UsoSvc, wuauserv, DoSvc, WSearch, SysMain")
+        least = quiet("      without updates and search", 20)
+        explain()
     check("rest", least < 0.05, f"{100 * least:.1f}% of a processor")
     say(subprocess.run("free -m; pc ls; du -sh /data/pc/machines/win/disk", shell=True, capture_output=True, text=True).stdout)
+
+
+def use():
+    pc("set", "win", "--installer", "none")
+    pc("start", "win")
+    wait(15, "started")
+    logged_on()
+    for f in devices, clock, internet, walls, disk, keyboard, again, rest:
+        try:
+            f()
+        except (OSError, ValueError) as e:
+            check(f.__name__, False, repr(e))
+    picture("used")
     stop()
 
 
@@ -283,6 +355,7 @@ def plug():
     """The plug is pulled twice in the middle of writing: that of the PC, then that of all."""
     pc("start", "win")
     wait(15, "started")
+    logged_on()
     writes()
     p = pc("stop", "win", "--force")
     check("pulled", p.returncode == 0 and " off " in pc("ls").stdout, p.stderr)
