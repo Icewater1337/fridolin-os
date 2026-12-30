@@ -96,8 +96,17 @@ def ask(code, limit=120):
     return b.decode(errors="replace").strip()
 
 
+def explain():
+    """what its processors are at, and what they ask for"""
+    for _ in range(2):
+        os.system("pkill -USR1 pc-machine")
+        time.sleep(11)
+    print(pc("log", "win").stdout[-24000:], flush=True)
+
+
 def wait(minutes, what):
     end, n = time.time() + 60 * minutes, 0
+    moved = time.time()
     while time.time() < end:
         try:
             if ask("'here'", 20) == "here":
@@ -106,8 +115,15 @@ def wait(minutes, what):
         except OSError:
             pass
         n += 1
-        if n % 8 == 0:
+        if n % 4 == 0:
+            before = seen
             picture(f"{what.split()[0]}-{int(time.time() - start):05d}", always=False)
+            if seen != before:
+                moved = time.time()
+            elif time.time() - moved > 120:
+                say("nothing moves")
+                explain()
+                moved = time.time() + 400
         if n % 60 == 0:
             say(pc("ls").stdout.strip())
         if " on " not in pc("ls").stdout:

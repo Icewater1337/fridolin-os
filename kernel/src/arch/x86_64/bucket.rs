@@ -36,6 +36,7 @@ const INTERRUPT: u32 = 0xf504; // the first processor, with this number; a PC: [
 // Only of a PC.
 const RESTART: u32 = 0xf505; // 0: all processors off; 1: as after switching on
 const APIC: u32 = 0xf506; // [processor, register, write it?, value], and the answer there
+const LOOK: u32 = 0xf507; // [processor]: how it is, for whoever looks for a mistake
 const AS_PC: usize = 1 << 16;
 
 /// What comes back from RUN, as numbers in the program's memory.
@@ -116,6 +117,7 @@ struct Vcpu {
     least: Var<u32>,        // "task priority"
     clock: Var<(u32, u32)>, // what to do when it rings, how to divide
     due: Var<Option<TimerId>>,
+    count: Var<[u64; 2]>, // how often it came out, and why the last time
     pc: Option<pc::Side>,
 }
 
@@ -353,6 +355,7 @@ impl Machine {
         let (why, info, more) = (b.get::<u64>(at::EXIT), b.get::<u64>(at::INFO_1), b.get::<u64>(at::INFO_2));
         let r = v.regs.get();
         let system = b.get::<u8>(at::CPL) == 0;
+        v.count.set([v.count.get()[0] + 1, why]);
         if self.pc.is_some() {
             if let Some(done) = self.pc_leave(v, why, info, more) {
                 return done;
@@ -625,6 +628,7 @@ impl Vcpu {
             least: Var::new(0),
             clock: Var::new((1 << 16, 0)),
             due: Var::new(None),
+            count: Var::new([0; 2]),
             pc: as_pc.then(pc::Side::new),
         };
         fpu_init(v.fpu.ptr());
@@ -869,7 +873,7 @@ impl Ops for Control {
                 m.run(&mut r)?;
                 user::put(arg, [r.cpu, r.answer, r.why, r.what, r.a, r.b, r.c])?;
             }
-            RESTART | APIC | INTERRUPT if self.machine()?.pc.is_some() => {
+            RESTART | APIC | INTERRUPT | LOOK if self.machine()?.pc.is_some() => {
                 let m = self.machine()?;
                 match cmd {
                     RESTART => m.restart(arg != 0),
@@ -877,6 +881,12 @@ impl Ops for Control {
                         let [cpu, at, write, x] = user::get::<[u64; 4]>(arg)?;
                         let x = m.apic(cpu as usize, at as usize, (write != 0).then_some(x as u32))?;
                         user::put(arg + 24, x as u64)?;
+                    }
+                    LOOK => {
+                        let v = m.cpus.get(user::get::<u64>(arg)? as usize).ok_or(EINVAL)?;
+                        let [r, x] = v.all();
+                        user::put(arg, r)?;
+                        user::put(arg + 8 * pc::WORDS, x)?;
                     }
                     _ => {
                         let [address, data] = user::get::<[u64; 2]>(arg)?;

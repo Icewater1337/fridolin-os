@@ -30,6 +30,7 @@ import (
 const (
 	bucketRestart = 0xf505
 	bucketApic    = 0xf506
+	bucketLook    = 0xf507
 	asPC          = 1 << 16
 	pcHole        = 0x8000_0000
 	fourGB        = 1 << 32
@@ -38,6 +39,7 @@ const (
 type pcKeeper struct {
 	files   []*os.File // held here, or they would be closed as soon as nobody looks at them
 	fd      int
+	cpus    int
 	low     uint64
 	high    uint64
 	machine *pc.Machine
@@ -179,6 +181,27 @@ func (k *pcKeeper) explain() {
 			k.Log("%d MB of the installer read", d.read.Load()>>20)
 		}
 		k.Log("registers % x", r[8:30])
+		for i := range k.cpus {
+			k.state(i)
+		}
+	}
+}
+
+// state shows how a processor is: kernel/src/arch/x86_64/bucket/pc.rs, "all".
+func (k *pcKeeper) state(cpu int) {
+	var x [2 * len(pc.Registers{})]uint64
+	x[0] = uint64(cpu)
+	if err := ioctlAt(k.fd, bucketLook, unsafe.Pointer(&x)); err != nil {
+		k.Log("processor %d: %v", cpu, err)
+		return
+	}
+	r, s := pc.Registers(x[:len(x)/2]), x[len(x)/2:]
+	k.Log("processor %d: %s, in %d, %d times out, the last for %#x; at %x, flags %x, cr3 %x", cpu, []string{"off", "halted", "runs"}[s[0]%3], s[1], s[2], s[3], r[24], r[25], r[27])
+	k.Log("   offered %x, event %x, shadow %x, priority %x, wanted %x, served %x, timer %x of %d since %d", s[4], s[5], s[6], s[7], s[16:20], s[20:24], s[10], s[11], int64(s[9]-s[12]))
+	k.Log("   now %d, control %x, messages %x, assist %x, clocks %x", s[8], s[13], s[14], s[15], s[24:40])
+	k.Log("   registers %x", r[8:24])
+	for _, l := range k.machine.Trace(&r) {
+		k.Log("   %s", l)
 	}
 }
 func (k *pcKeeper) note(r *pc.Registers, what, a, b uint64) {
@@ -404,7 +427,7 @@ func pcIntoCell(args []string, ram uint64, bound bool, files []fileAs) error {
 }
 
 func runPC(c pc.Config, files []*os.File, wire int) (int, error) {
-	k := &pcKeeper{files: files, fd: int(files[0].Fd()), low: min(c.Memory, pcHole), end: make(chan int, 1), asks: map[[3]uint64]int{}}
+	k := &pcKeeper{cpus: c.CPUs, files: files, fd: int(files[0].Fd()), low: min(c.Memory, pcHole), end: make(chan int, 1), asks: map[[3]uint64]int{}}
 	k.high = c.Memory - k.low
 	if err := ioctl(k.fd, bucketMake, uintptr(c.CPUs|asPC)); err != nil {
 		return 0, fmt.Errorf("make: %w", err)

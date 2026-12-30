@@ -469,6 +469,23 @@ impl Vcpu {
         r[REGS + 28] = b.get::<u16>(at::CS + 2) as u64;
         r[REGS + 29] = b.get::<u8>(at::CPL) as u64;
     }
+    /// The same and more, for whoever looks for a mistake (`pckeeper.go`, `state`). It
+    /// comes out for that; whether it is in again at once does not matter.
+    pub(super) fn all(&self) -> [[u64; WORDS]; 2] {
+        self.look();
+        let (s, mut r, mut x) = (self.side(), [0; WORDS], [0; WORDS]);
+        self.show(&mut r);
+        let b = &self.block;
+        let many = [self.life.get() as u64, self.on.get().map_or(0, |c| c as u64 + 1), self.count.get()[0], self.count.get()[1], b.get(at::VIRTUAL_INTERRUPT), b.get(at::EVENT), b.get(at::SHADOW), self.least.get() as u64,
+            units(), time::now(), self.clock.get().0 as u64, s.first.get().0 as u64, s.first.get().1, s.control.get(), s.messages.get(), s.assist.get()];
+        x[..16].copy_from_slice(&many);
+        x[16..20].copy_from_slice(&self.wanted.get());
+        x[20..24].copy_from_slice(&self.served.get());
+        for (i, c) in s.clocks.iter().enumerate() {
+            x[24 + 4 * i..28 + 4 * i].copy_from_slice(&[c.set.get(), c.count.get(), c.next.get(), c.said.get() as u64]);
+        }
+        [r, x]
+    }
     pub(super) fn change(&self, r: &[u64; WORDS]) {
         if r[CHANGED] == 0 {
             return;

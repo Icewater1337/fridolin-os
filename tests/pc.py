@@ -72,6 +72,11 @@ def inside():
     until("the data is not encrypted")
     until("fridolin")
 
+    # What there is for whoever looks for a mistake.
+    os.system("pkill -USR1 pc-machine")
+    until("processor 1: ", 10)
+    os.system("pkill -USR1 pc-machine")
+
     # Its keeper has nothing around it.
     keeper = subprocess.run("pgrep -o pc-machine", shell=True, capture_output=True, text=True).stdout.strip()
     status = open(f"/proc/{keeper}/status").read()

@@ -57,14 +57,25 @@ jobs:
           esac
           curl -fsSL --retry 5 -o /mnt/windows/trial.iso "https://go.microsoft.com/fwlink/?LinkId=$id&clcid=0x409&culture=en-us&country=us"
           ls -l /mnt/windows; echo "$sha  /mnt/windows/trial.iso" | if [ -n "$sha" ]; then sha256sum -c -; else sha256sum /mnt/windows/trial.iso; fi
+      # In the background, so that there are pictures to look at while it runs.
       - if: steps.cpu.outputs.amd
         env: { PARTS: "${{ inputs.parts }}" }
-        run: python3 tests/windows.py /mnt/windows/trial.iso /mnt/windows/out $PARTS
-      - if: ${{ always() && steps.cpu.outputs.amd }}
+        run: |
+          nohup sh -c 'python3 tests/windows.py /mnt/windows/trial.iso /mnt/windows/out $PARTS; echo $? > /mnt/windows/code' > /mnt/windows/said 2>&1 &
+          for i in $(seq 72); do sleep 6; [ -e /mnt/windows/code ] && break; done; tail -n 40 /mnt/windows/said
+      - &pictures
+        if: ${{ always() && steps.cpu.outputs.amd }}
         uses: actions/upload-artifact@v4
         with:
           name: pictures-${{ inputs.version }}-${{ matrix.try }}
+          overwrite: true
           path: | # never the disk or the trial
             /mnt/windows/out/*.png
             /mnt/windows/out/*.log
           retention-days: 14
+      - if: steps.cpu.outputs.amd
+        run: for i in $(seq 100); do [ -e /mnt/windows/code ] && break; sleep 6; done; tail -n 40 /mnt/windows/said
+      - *pictures
+      - if: steps.cpu.outputs.amd
+        run: while ! [ -e /mnt/windows/code ]; do sleep 5; done; cat /mnt/windows/said; exit $(cat /mnt/windows/code)
+      - *pictures
