@@ -6,11 +6,12 @@ drivers, file system, network and updates. No Linux kernel, no Docker.
 It runs in two places: the GMKtec EVO-X1 Pro (AMD Ryzen AI 9 HX 470) and a
 virtual machine.
 
-Status: 29 December 2026, milestone 3. In a virtual machine, on x86-64 and on
+Status: 30 December 2026, milestone 4. In a virtual machine, on x86-64 and on
 ARM, it runs the unmodified Linux build of Claude Code and the real fridolin with
 its brains, each brain behind walls of its own. It can be a node of a fridolin that
 runs elsewhere. On x86-64 it also runs FrIDE with its buckets, each a virtual machine
-of our own. It does not start on the real PC yet.
+of our own. It installs itself from a USB stick, starts from its disk, encrypts it if you
+want, and updates itself with a way back. **On the real PC nobody has tried it yet.**
 What was tested and what comes next is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Try it
@@ -35,6 +36,9 @@ http://127.0.0.1:17777; its buckets need `ARCH=amd64`, which a Mac emulates slow
 ```bash
 make fridolin
 ```
+
+Installing it from a stick, on the PC or in a virtual machine, and updating it:
+[docs/INSTALL.md](docs/INSTALL.md).
 
 A machine that joins your running fridolin as a node, step by step:
 [docs/NODE.md](docs/NODE.md). Your fridolin itself stays where it is.
@@ -75,11 +79,13 @@ Checks with the real fridolin. They need its checkout, so GitHub does not run th
 | Folder | What |
 | --- | --- |
 | `kernel/` | The kernel, in Rust, without any outside code. Everything that depends on the processor is in `kernel/src/arch/`, one folder each |
-| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys`, `bwrap` and `sbx`, and the service that keeps the buckets |
+| `loader/` | What the firmware starts, in Rust: chooses one of the two versions on the disk and starts it |
+| `parts/` | How the system lies on a disk, in Go: partitions, versions, updates and their signatures, passwords. The builder, the installer and the updater use it |
+| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys`, `bwrap` and `sbx`, the installer, and the service that keeps the buckets |
 | `tools/` | Runs on your computer: builds the program image, starts the virtual machine, runs the checks |
 | `image/` | The list of ordinary programs and a few settings files |
 | `tests/` | The checks. They run on real Linux too, which is how we know what is right |
-| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md), the [cells](docs/CELLS.md) and the [buckets](docs/BUCKETS.md) work, how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
+| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md), the [cells](docs/CELLS.md) and the [buckets](docs/BUCKETS.md) work, how to [install and update](docs/INSTALL.md), how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
 
 ## Looking inside
 

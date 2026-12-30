@@ -1,8 +1,8 @@
 # Plan: a native OS for fridolin
 
-29 December 2026. Status: **milestones 0 and 3 passed**. M1 and M2 are built and
-tested; in each, one condition is still open (a login with a real account, and a week
-as a node, see their results). Started on 28 December 2026, for one PC model (GMKtec
+30 December 2026. Status: **milestones 0 and 3 passed**. M1, M2 and M4 are built and
+tested in virtual machines; in each, something is still open that only a person can do (a
+login with a real account, a week as a node, the real PC; see their results). Started on 28 December 2026, for one PC model (GMKtec
 EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its own
 (FRIDE-BUCKETS.md).
 
@@ -121,8 +121,8 @@ own.
 | From starting the virtual machine to the open dashboard | under 5 s | 0.5 to 1.4 s on ARM; 1.0 to 3.1 s for x86-64, emulated |
 | Memory in use with fridolin running, beside the image | | about 25 MB |
 
-The program image still lies in memory as a whole. That costs its size in
-memory, and goes away when the system starts from its own disk (M4).
+In these checks the program image lies in memory as a whole. Since M4 an installed system
+reads it from its disk instead.
 
 | Check | Result |
 | --- | --- |
@@ -196,8 +196,6 @@ memory, and goes away when the system starts from its own disk (M4).
 
 | Gap | Matters when |
 | --- | --- |
-| The system comes from memory, not from the disk | M4: loader and two system slots |
-| The data disk is not encrypted. A login made in the machine lies readable in its disk file | Before real data is on it: M4 at the latest |
 | One lock around the kernel | When a measurement says so |
 
 ## Milestone 2: the result so far
@@ -256,7 +254,7 @@ be a node of a fridolin that runs elsewhere ([NODE.md](NODE.md)).
 | Gap | Matters when |
 | --- | --- |
 | Voice notes and the site: fridolin's tests for them pass here, but nobody has used them with a real account | While it runs as a node, or as a core in M5 |
-| No update from the core: "Update" on the page Nodes does nothing on this system | M4, with our own updates |
+| No update from the core: "Update" on the page Nodes does nothing on this system | See "What changes in fridolin": it needs a change there |
 | Limits a program sets for itself: only open files, stack and size of a file count. Processor time and address space do not | Cells have limits of their own |
 
 ## Milestone 3: the result
@@ -319,13 +317,93 @@ kernel once more. What they promise and how they are built: [BUCKETS.md](BUCKETS
   processors. There the checks that need machines say "not possible here"; on the others
   they run on real AMD-V.
 
-**What M4 needs**
+## Milestone 4: the result so far
 
-1. The PC. A normal Linux stick started once, to list every chip.
-2. The checks `bucket`, `buckets`, `hostile`, `in-calls` and `in-many` on it: it is the first
-   computer where no other hypervisor is below ours.
-3. The processor's own leaks (Spectre and relatives) between cells, buckets and fridolin.
-4. Loader, NVMe, network chip, USB keyboard, screen, installer, updates.
+Everything that can be built and tested without the PC is there. The system starts through
+UEFI with a loader of our own, installs itself from a stick, runs from its disk, encrypts
+the data if wanted, and updates itself with a way back. How to use it:
+[INSTALL.md](INSTALL.md).
+
+| Condition | Result |
+| --- | --- |
+| The PC installs from the stick | **Still open: it needs the PC.** The stick, the installer and the drivers work with what QEMU has in the place of its parts |
+| Survives pulling the plug during an update | **Yes, in a virtual machine**, at every single write of an update by calculation, and by pulling it for real while it loads, writes, and starts the new version |
+| Two weeks as a node | **Still open**, after that |
+| The same version installs and updates in a virtual machine | **Yes**, on both processor types, with fridolin and FrIDE, encrypted: from the stick to a running fridolin, and through an update |
+
+| Check | Result |
+| --- | --- |
+| All checks, ARM | 66 of 66 in 548 s |
+| All checks, x86-64 on GitHub, Intel processor | 70 of 70 in 872 s, Claude Code 100 of 100 in a row. Ten more need AMD-V |
+| Those ten, and the walls between cells, on real AMD processors | 10 of 10 on an EPYC 9V74 and on an EPYC 7763 |
+| Installing, checks `install`, `update-bad`, `update-cuts` | From the stick with typing errors, a wrong password, a damaged, an unsigned and an old update; a version whose kernel breaks and one whose service does not run; five pulled plugs in each run |
+| The whole system with fridolin and FrIDE, encrypted, from the stick, started, updated (`tests/install.py ARCH whole`) | ARM 63 s; x86-64, emulated, 176 s |
+| Network driver, against the older relative of the PC's chip | 630 and 940 Mbit/s, about twice what the virtual card gives there |
+
+| Size and speed | |
+| --- | --- |
+| Loader | 800 lines, 21 KB (x86-64) and 29 KB (ARM) |
+| Memory for the system itself, started from its disk | about 10 MB. With 512 MB in all, Claude Code runs and 300 MB stay free |
+| From the loader to a shell | 0.05 s on ARM. The firmware before that takes 5 s, and fridolin's dashboard opens about 2 s after it |
+| Encrypted disk, on ARM | writes about 1,300 MB/s, reads 3,000 to 3,400; without encryption reads 3,700 to 4,200 |
+| Opening a disk with 200,000 files and 6 GB | 0.1 s |
+
+**How it is built, in short**
+
+- **The loader does as little as it can**, because an update never touches it. It reads which
+  version counts, counts a trial before it starts it, and hands over.
+- **Two slots.** An update goes into the one that is not in use, signed with a key of
+  whoever builds it. It counts once all services have run for half a minute. If it does not
+  get there twice, or its kernel breaks, the version before starts by itself.
+- **A page of the system is read when it is needed**, and compared with its checksum each
+  time. If it is wrong on the disk, it is an error, never a wrong program.
+- **The drivers**: NVMe, USB (controller, hubs, keyboards), Intel's network chips from the
+  igb family to the I226, and text on the screen that UEFI has set up.
+- **The trees of the file system are there twice.** With one of each two blocks damaged, no
+  file was lost.
+
+**What turned out different**
+
+- **The list of free blocks is not stored.** The plan wanted it for large disks. Opening one
+  by going through its trees takes a tenth of a second with 200,000 files, and checks them
+  all on the way. So there is nothing that could contradict them.
+- **ARM starts through firmware as well.** That was not planned. It makes the installer and
+  the updates testable at full speed on a Mac, and a virtual machine there is installed like
+  the PC.
+- **Somebody else read it like an attacker again**, and found sixteen things. Nobody could
+  get an update in without the signature. But a service with a hole could have typed into
+  root's shell at the console, "erase everything" left options and the old version behind, an
+  old signed version could have been served as new, and Ctrl-D led past the password. All of
+  that is corrected, and what can be checked has a check.
+- **After a kernel that broke, the next one stood still** about 4 times in 10 on ARM: the interrupt
+  controller still remembered a request that nobody finished. Only the check that breaks
+  kernels on purpose found it.
+- **GitHub's older QEMU was the better PC.** Our NVMe driver switched interrupts on a little
+  too late. The QEMU here forgives that; the one there never sent any. A real controller
+  may do either.
+- **A program whose threads all end at the same moment never ended**, in a single run of all.
+  A check now forces that; before the correction it happened every time.
+- **The processor forgets its guesses** when a program of another cell follows, not only
+  between buckets ([CELLS.md](CELLS.md)).
+
+**What only the PC can show**
+
+1. A normal Linux stick started once, to list every chip ([how](INSTALL.md)). Above all: is
+   the network chip Intel's I226-V? Realtek's would need another driver.
+2. The stick: screen, keyboard, disk, network. Then the plug, pulled during an update.
+3. The checks `bucket`, `buckets`, `hostile`, `in-calls` and `in-many`: it is the first
+   computer where no other hypervisor is below ours. And the switch against SRSO
+   ([BUCKETS.md](BUCKETS.md)).
+4. Whether it switches off, restarts and keeps its clock; how warm and how loud it is when
+   it does nothing. We save power only by letting idle processors sleep.
+
+**Known gaps**, besides those in [DISK.md](DISK.md), [CELLS.md](CELLS.md) and [BUCKETS.md](BUCKETS.md)
+
+| Gap | Matters when |
+| --- | --- |
+| Secure Boot has to be off. Who has the PC in their hands can put another system on it, also one that notes the password | Somebody unknown has access to the PC |
+| No watchdog in hardware: a kernel that stands still without noticing it stays that way | The PC runs where nobody is |
+| On x86-64 a shared interrupt line, as very old chips use, is not supported | Not on the PC |
 
 ## What we take from Capybara
 
@@ -432,6 +510,8 @@ Small, and each a normal pull request to `main` once milestone 2 needs it:
 1. Nothing for cells: our `bwrap` makes them (this was a pull request in the
    first plan).
 2. The host secrets store of the new system (`internal/hostsecrets`).
+   And "Update" on the page Nodes: here it has to call `sys update` with the address of a
+   signed file, because fridolin comes with the system.
 3. Running as a core without a container: service handling, `core`
    commands and the move (`internal/cli/core.go`, `internal/nodeagent/coremove_native.go`).
 4. FrIDE buckets instead of FrIDE instances: see the FrIDE plan. FrIDE itself needs
@@ -476,7 +556,8 @@ wall, never the workspace.
 the other's files, secrets or network, and a deliberately crashed bucket
 leaves fridolin untouched.
 
-**M4: the GMKtec EVO-X1 Pro.** Loader, fast disks (NVMe), wired network (Intel
+**M4: the GMKtec EVO-X1 Pro. Built on 30 December 2026, see the result above; the PC itself
+and the two weeks are still to come.** Loader, fast disks (NVMe), wired network (Intel
 I226-V), USB keyboard, screen, installer stick, updates with a way back.
 *Done when* the PC installs from the stick, survives pulling the plug during
 an update, and runs as a node for two weeks. The same version also installs
@@ -504,8 +585,9 @@ image with Claude Code, FrIDE and tools under 1.5 GB (today's core image is
 - QEMU also emulates AMD's virtualization with its nested page tables, well enough to
   develop buckets on the Mac (`make fride-check`). It forgives more than a real
   processor. The final check is on the PC.
-- QEMU emulates NVMe and USB, but not the PC's network chip (I226-V), only an
-  older relative (`igb`). That one driver needs the PC to be tested.
+- QEMU emulates firmware, NVMe and USB, but not the PC's network chip (I226-V), only an
+  older relative (`igb`). Our driver runs with that one; whether it does with the PC's,
+  only the PC can say.
 - On every change: start in a virtual machine and run the checks of the
   milestones passed so far (`make check`). The same checks run on real Linux in
   a container, which tells us what is right.
@@ -526,13 +608,13 @@ spec lists, not yet from such a machine:
 | Processor | 12 cores, 24 threads, two kinds of core (Zen 5 and Zen 5c) | AMD-V for buckets, not Intel's VT-x. The kernel must save the large AVX-512 registers for each thread |
 | Memory | 64 GB, soldered | Plenty for several buckets awake at once |
 | Disk | 1 TB NVMe, second slot free | One NVMe driver |
-| Wired network | 2 ports, 2.5 Gbit/s. Spec lists say Intel I226-V | One driver of our own. **To check on a real one:** a page of the maker names a Realtek 8125BG chip, which would need another driver |
+| Wired network | 2 ports, 2.5 Gbit/s. Spec lists say Intel I226-V | One driver of our own, written. **To check on a real one:** a page of the maker names a Realtek 8125BG chip, which would need another driver |
 | WiFi and Bluetooth | MediaTek MT7925, says one source | Not supported at first: the PC needs a network cable |
 | Graphics, AI unit (NPU), OCuLink | | Not used. The screen shows text through what UEFI sets up |
-| Security chip (TPM) | Not checked | Matters for the disk key, see "Not decided yet" |
+| Security chip (TPM) | Not checked | Could hold the disk key, see "Not decided yet" |
 
 A normal Linux stick started on it once (nothing installed) lists every
-chip. That list decides the drivers for M4. From then on, each new version
+chip ([how](INSTALL.md)). That list decides whether M4's drivers fit. From then on, each new version
 is also started once on the PC, from a stick, without installing anything.
 
 **In a virtual machine** the system uses the usual virtual devices (virtio) for
@@ -555,8 +637,10 @@ and stays the way to use such a PC until M5.
 
 ## Not decided yet
 
-- Restart without a person: either the disk key sits in the PC's security
-  chip (TPM), or somebody types a password after each start. Decision in M4.
+- Restart without a person. What is built: whoever installs chooses between a password,
+  typed after each start, and no encryption. A third way would be the key in the PC's
+  security chip (TPM): it starts alone, and a disk that was taken out is worthless, but who
+  takes the whole PC has the data. It cannot be tested without the PC.
 
 Decided since:
 
