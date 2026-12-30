@@ -241,6 +241,7 @@ pub struct Thread {
     pub sig: Mutex<signal::Own>,
     pub attention: Var<bool>,
     pub dying: Var<bool>,
+    ending: Var<bool>, // already on its way out, see `end_thread`
     pub code: Var<i32>,
     // small things programs set
     pub clear_tid: Var<usize>,
@@ -554,6 +555,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         sig: Mutex::new(signal::Own::new(like.map_or(0, |t| t.sig.lock().mask))),
         attention: Var::new(false),
         dying: Var::new(false),
+            ending: Var::new(false),
         code: Var::new(0),
         clear_tid: Var::new(0),
         robust: Var::new(0),
@@ -961,7 +963,14 @@ pub fn release_parent(t: &Thread) {
 fn end_thread() -> ! {
     let t = sched::current();
     let p = t.proc.clone();
-    let last = p.threads.lock().len() == 1;
+    // Some of what follows may wait for a disk. If several end at the same time, the
+    // last one to begin with it is the last one of the process, and lets the others
+    // finish.
+    t.ending.set(true);
+    let last = p.threads.lock().iter().all(|x| x.ending.get());
+    if last {
+        wait::surely(&p.thread_event, || p.threads.lock().len() == 1);
+    }
     if let Some(c) = p.cell().filter(|c| last && c.begins_with(&p)) {
         c.end();
     }
