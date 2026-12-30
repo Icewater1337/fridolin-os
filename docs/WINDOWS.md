@@ -26,9 +26,10 @@ It needs a processor of AMD, as [FrIDE's buckets](BUCKETS.md) do.
 3. On the page: "Add a file from this device" and choose the file. Then give the new PC a
    name, choose the file under "Install from", and "Make it".
 4. Start it and open its screen. Windows' installer asks its questions, as on any PC, and
-   restarts by itself several times. On the slow computers of our tests that took 35 to 65
-   minutes. Then it loads its updates before it lets anybody in. If
-   it says "Something went wrong" there, "Try again" goes on.
+   restarts by itself several times. On the slow computers of our tests that took 35 to 110
+   minutes. Before it lets anybody in, it loads updates, and it may stop there with one of two
+   pages: at "Why did my PC restart?" go on with "Next", at "Something went wrong" with "Try
+   again". Both come from Windows itself.
 5. When it is done, take the file out: `pc set NAME --installer none`. It is not needed
    any more, and `pc drop FILE` gives back its room.
 

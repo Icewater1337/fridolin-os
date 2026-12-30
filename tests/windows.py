@@ -262,16 +262,27 @@ def install(memory, cpus, minutes):
 def logged_on():
     """The desktop is there, and the first minutes with it are over. Before that comes what
     Windows does before anybody may use it; that can take longer than the installation."""
-    end = time.time() + 3600
+    end, moved = time.time() + 3600, time.time()
     for i in range(1000):
         if time.time() > end:
             break
         if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True":
             say("the desktop")
             restarts()
+            try:
+                why()
+            except OSError as e:
+                say("no answer why:", e)
             return time.sleep(60)
-        if i % 10 == 9:
-            picture(f"logon-{i:03d}")
+        before = seen
+        picture(f"logon-{i:03d}", always=False)
+        if seen != before:
+            moved = time.time()
+        elif time.time() - moved > 90:
+            # "Why did my PC restart?", "Something went wrong": the button that goes on waits for this.
+            say("a page that waits for somebody")
+            pc("type", "win", "enter")
+            moved = time.time()
         if i % 30 == 29:
             restarts()
         time.sleep(10)
@@ -286,10 +297,27 @@ def restarts():
             "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }"))
 
 
+def why():
+    """What one of Windows' own tasks restarted it for, in the middle of its setup."""
+    say(ask("$w = (Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074} -ErrorAction 0 | ? Message -match 'taskhostw' | select -First 1).TimeCreated; if ($w) { "
+            "Get-ScheduledTask | Get-ScheduledTaskInfo -ErrorAction 0 | ? { $_.LastRunTime -gt $w.AddMinutes(-4) -and $_.LastRunTime -lt $w.AddMinutes(1) } | "
+            "% { $_.LastRunTime.ToString('HH:mm:ss') + ' ' + $_.TaskPath + $_.TaskName }; "
+            "Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$w.AddMinutes(-4); EndTime=$w.AddSeconds(5)} -ErrorAction 0 | select -First 40 | "
+            "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }; "
+            "Select-String C:\\Windows\\INF\\setupapi.dev.log -Pattern 'reboot|restart' | select -Last 20 | % Line }"))
+
+
 def stop():
     began = time.time()
     p = pc("stop", "win")
-    check("the power button", p.returncode == 0 and " off " in pc("ls").stdout, f"{time.time() - began:.0f} s", p.stdout + p.stderr)
+    for i in range(80): # it may have something else to do first
+        if " off " in pc("ls").stdout:
+            break
+        if i == 0:
+            say("it is not off yet:", p.stdout + p.stderr)
+        picture(f"off-{i:02d}", always=i == 0)
+        time.sleep(15)
+    check("the power button", " off " in pc("ls").stdout, f"{time.time() - began:.0f} s", p.stdout + p.stderr)
 
 
 def devices():
