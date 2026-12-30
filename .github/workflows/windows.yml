@@ -52,7 +52,7 @@ jobs:
         run: |
           case "$VERSION" in
             ltsc) id=2289029; sha=67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68;;
-            26h2) id=2382600; sha=;;
+            26h2) id=2382600; sha=bc3f24086ebadc94489066b5ad78089e2cf5c3491e90e790bb81a2b199c10e38;;
             *) exit 1;;
           esac
           curl -fsSL --retry 5 -o /mnt/windows/trial.iso "https://go.microsoft.com/fwlink/?LinkId=$id&clcid=0x409&culture=en-us&country=us"
