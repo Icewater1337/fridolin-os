@@ -392,6 +392,34 @@ func TestInstructions(t *testing.T) {
 	}
 }
 
+// While the screen's memory is off for a moment, whoever draws there draws nowhere.
+func TestWide(t *testing.T) {
+	for _, code := range []string{"\x0f\x29\x41\xf0", "\x66\x0f\xe7\x03", "\xf3\x0f\x7f\x44\x8b\x10", "\xc5\xfd\x7f\x03", "\xc4\xc1\x7d\x7f\x03", "\x62\xf1\x7d\x48\x7f\x03"} {
+		for _, on := range []bool{false, true} {
+			m, k, _ := newPC(t)
+			put(k.At(0x1000, 8), 8, 0x2003)
+			for i := range uint64(4) {
+				put(k.At(0x2000+8*i, 8), 8, i<<30|0x83)
+			}
+			if on {
+				m.store(0, ecamPlace+1<<15+0x10, 4, 0xd000_0000)
+				m.store(0, ecamPlace+1<<15+4, 2, commandMemory)
+			}
+			var r Registers
+			r[atWhy], r[atA], r[atIP] = WhyTouched, 0xd000_0000, 0x4000
+			r[atCR0], r[atCR3], r[atCR4], r[atEFER], r[atKind] = 0x8000_0001, 0x1000, 0x20, 0x500, 0xa9b
+			copy(k.At(0x4000, 15), code)
+			want := uint64(0x4000 + len(code))
+			if on {
+				want = 0x4000 // again
+			}
+			if !m.Handle(&r) || r[atIP] != want {
+				t.Errorf("% x, %v: %#x, not %#x", code, on, r[atIP], want)
+			}
+		}
+	}
+}
+
 // Whatever a machine writes into its devices and into the memory they look at, we go
 // on, and it reaches nothing but its own.
 func TestHostile(t *testing.T) {

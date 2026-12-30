@@ -23,6 +23,7 @@ const (
 
 type Screen struct {
 	m     *Machine
+	f     *function
 	block *Block
 
 	mu   sync.Mutex
@@ -61,6 +62,7 @@ func (m *Machine) addScreen() error {
 	m.Screen = s
 	s.edid = monitor(w, h)
 	f := m.addFunction(1<<3, 0x1234, 0x1111, 0x038000, 0x1af4, 0x1100)
+	s.f = f
 	f.space[8] = 2
 	f.withBar(0, bar{size: 16 << 20, block: s.block})
 	f.space[0x10] |= 8
@@ -71,6 +73,14 @@ func (m *Machine) addScreen() error {
 		s.mu.Unlock()
 	}
 	return nil
+}
+
+// covers says whether its memory is at this address now.
+func (s *Screen) covers(at uint64) bool {
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	b := &s.f.bars[0]
+	return b.on && at-b.at < b.size
 }
 func (s *Screen) get(at uint64, size int) uint64 {
 	s.mu.Lock()

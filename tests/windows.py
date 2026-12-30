@@ -42,7 +42,7 @@ def host(iso, folder, parts):
     for part in parts:
         minutes = int(os.environ.get("MINUTES", {"install": 150, "use": 60, "plug": 40, "back": 40}[part]))
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", "user", "-time", str(60 * minutes),
-               "-disk", disk, "-disk", iso, "-job", f"python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
+               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
         with open(f"{folder}/{part}.log", "w") as log:
@@ -100,12 +100,12 @@ def explain():
     """what its processors are at, and what they ask for"""
     for _ in range(2):
         os.system("pkill -USR1 pc-machine")
-        time.sleep(11)
-    print(pc("log", "win").stdout[-24000:], flush=True)
+        time.sleep(5.5)
+    print(pc("log", "win").stdout[-20000:], flush=True)
 
 
 def wait(minutes, what):
-    begin = moved = shown = told = time.time()
+    begin = moved = shown = told = asked = time.time()
     while time.time() < begin + 60 * minutes:
         try:
             if ask("'here'", 8) == "here":
@@ -123,6 +123,9 @@ def wait(minutes, what):
                 say("nothing moves")
                 explain()
                 moved = now + 400
+        if os.environ.get("LOOK") and now - asked > 60:
+            asked = now
+            explain()
         if now - told > 60:
             told = now
             say(pc("ls").stdout.strip())

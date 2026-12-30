@@ -27,6 +27,8 @@ pub const DONE: u64 = 6; // [number]: an interrupt that a line holds was served
 pub const RESET: u64 = 7; // it asks to be started anew
 pub const CRASH: u64 = 8; // its system says why it gave up
 
+/// The usual reasons for coming out, in the order in which they are counted.
+const KINDS: [u64; 10] = [exit::PAGE, exit::MSR, exit::HLT, exit::IO, exit::INTERRUPT, exit::CPUID, exit::CALL, exit::DEBUG, exit::WRITE_CR8, 0x64];
 const APIC: u64 = 0xfee0_0000;
 const TIMER_LINE: usize = 0; // of the five local ones
 const PC_ID: [u32; 3] = [u32::from_le_bytes(*b"Micr"), u32::from_le_bytes(*b"osof"), u32::from_le_bytes(*b"t Hv")];
@@ -471,12 +473,12 @@ impl Vcpu {
     }
     /// The same and more, for whoever looks for a mistake (`pckeeper.go`, `state`). It
     /// comes out for that; whether it is in again at once does not matter.
-    pub(super) fn all(&self) -> [[u64; WORDS]; 2] {
+    pub(super) fn all(&self) -> [[u64; WORDS]; 3] {
         self.look();
         let (s, mut r, mut x) = (self.side(), [0; WORDS], [0; WORDS]);
         self.show(&mut r);
         let b = &self.block;
-        let many = [self.life.get() as u64, self.on.get().map_or(0, |c| c as u64 + 1), self.count.get()[0], self.count.get()[1], b.get(at::VIRTUAL_INTERRUPT), b.get(at::EVENT), b.get(at::SHADOW), self.least.get() as u64,
+        let many = [self.life.get() as u64, self.on.get().map_or(0, |c| c as u64 + 1), self.count.get()[0], b.get(at::EXIT), b.get(at::VIRTUAL_INTERRUPT), b.get(at::EVENT), b.get(at::SHADOW), self.least.get() as u64,
             units(), time::now(), self.clock.get().0 as u64, s.first.get().0 as u64, s.first.get().1, s.control.get(), s.messages.get(), s.assist.get()];
         x[..16].copy_from_slice(&many);
         x[16..20].copy_from_slice(&self.wanted.get());
@@ -484,7 +486,18 @@ impl Vcpu {
         for (i, c) in s.clocks.iter().enumerate() {
             x[24 + 4 * i..28 + 4 * i].copy_from_slice(&[c.set.get(), c.count.get(), c.next.get(), c.said.get() as u64]);
         }
-        [r, x]
+        [r, x, *self.count.get()]
+    }
+    /// Counts why it came out: all, cycles inside, devices, then `KINDS`.
+    pub(super) fn counted(&self, why: u64, info: u64) {
+        let c = self.count.get();
+        c[0] += 1;
+        c[3 + KINDS.iter().position(|k| *k == why).unwrap_or(KINDS.len())] += 1;
+        if why == exit::MSR {
+            // The registers of Microsoft's interface: end, command, priority, clocks; others.
+            let m = self.regs.get()[1] as u32;
+            c[20 + [0x4000_0070, 0x4000_0071, 0x4000_0072, 0x4000_0020].iter().position(|k| *k == m).unwrap_or(if m >> 3 == 0x800_0016 { 4 } else { 5 + (info != 0) as usize })] += 1;
+        }
     }
     pub(super) fn change(&self, r: &[u64; WORDS]) {
         if r[CHANGED] == 0 {

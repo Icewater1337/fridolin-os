@@ -117,7 +117,7 @@ struct Vcpu {
     least: Var<u32>,        // "task priority"
     clock: Var<(u32, u32)>, // what to do when it rings, how to divide
     due: Var<Option<TimerId>>,
-    count: Var<[u64; 2]>, // how often it came out, and why the last time
+    count: Global<[u64; pc::WORDS]>, // how often it came out, and why: see `pc::KINDS`
     pc: Option<pc::Side>,
 }
 
@@ -339,7 +339,9 @@ impl Machine {
                 xsetbv(theirs);
             }
             v.swap_debug(false);
+            let begin = cycles();
             svm::x86_enter_machine(v.block.pa(), v.regs.get(), h.own.pa());
+            v.count.get()[1] += cycles() - begin;
             v.swap_debug(true);
             if ours != theirs {
                 xsetbv(ours);
@@ -355,7 +357,7 @@ impl Machine {
         let (why, info, more) = (b.get::<u64>(at::EXIT), b.get::<u64>(at::INFO_1), b.get::<u64>(at::INFO_2));
         let r = v.regs.get();
         let system = b.get::<u8>(at::CPL) == 0;
-        v.count.set([v.count.get()[0] + 1, why]);
+        v.counted(why, info);
         if self.pc.is_some() {
             if let Some(done) = self.pc_leave(v, why, info, more) {
                 return done;
@@ -471,7 +473,10 @@ impl Machine {
                 proc::out_of_memory();
                 None
             }
-            Err(_) => Some([OUTSIDE, info, address as u64, v.block.get(at::RIP), 0]),
+            Err(_) => {
+                v.count.get()[2] += 1;
+                Some([OUTSIDE, info, address as u64, v.block.get(at::RIP), 0])
+            }
         }
     }
     /// Takes over what the program has at this address and around it.
@@ -628,7 +633,7 @@ impl Vcpu {
             least: Var::new(0),
             clock: Var::new((1 << 16, 0)),
             due: Var::new(None),
-            count: Var::new([0; 2]),
+            count: Global::new([0; pc::WORDS]),
             pc: as_pc.then(pc::Side::new),
         };
         fpu_init(v.fpu.ptr());
@@ -884,9 +889,9 @@ impl Ops for Control {
                     }
                     LOOK => {
                         let v = m.cpus.get(user::get::<u64>(arg)? as usize).ok_or(EINVAL)?;
-                        let [r, x] = v.all();
-                        user::put(arg, r)?;
-                        user::put(arg + 8 * pc::WORDS, x)?;
+                        for (i, part) in v.all().into_iter().enumerate() {
+                            user::put(arg + 8 * pc::WORDS * i, part)?;
+                        }
                     }
                     _ => {
                         let [address, data] = user::get::<[u64; 2]>(arg)?;

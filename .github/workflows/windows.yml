@@ -59,10 +59,10 @@ jobs:
           ls -l /mnt/windows; echo "$sha  /mnt/windows/trial.iso" | if [ -n "$sha" ]; then sha256sum -c -; else sha256sum /mnt/windows/trial.iso; fi
       # In the background, so that there are pictures to look at while it runs.
       - if: steps.cpu.outputs.amd
-        env: { PARTS: "${{ inputs.parts }}" }
+        env: { PARTS: "${{ inputs.parts }}", LOOK: 1 }
         run: |
           nohup sh -c 'python3 tests/windows.py /mnt/windows/trial.iso /mnt/windows/out $PARTS; echo $? > /mnt/windows/code' > /mnt/windows/said 2>&1 &
-          for i in $(seq 72); do sleep 6; [ -e /mnt/windows/code ] && break; done; tail -n 40 /mnt/windows/said
+          for i in $(seq 40); do sleep 6; [ -e /mnt/windows/code ] && break; done; tail -n 40 /mnt/windows/said
       - &pictures
         if: ${{ always() && steps.cpu.outputs.amd }}
         uses: actions/upload-artifact@v4

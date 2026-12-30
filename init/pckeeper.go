@@ -190,17 +190,20 @@ func (k *pcKeeper) explain() {
 
 // state shows how a processor is: kernel/src/arch/x86_64/bucket/pc.rs, "all".
 func (k *pcKeeper) state(cpu int) {
-	var x [2 * len(pc.Registers{})]uint64
+	const words = len(pc.Registers{})
+	var x [3 * words]uint64
 	x[0] = uint64(cpu)
 	if err := ioctlAt(k.fd, bucketLook, unsafe.Pointer(&x)); err != nil {
 		k.Log("processor %d: %v", cpu, err)
 		return
 	}
-	r, s := pc.Registers(x[:len(x)/2]), x[len(x)/2:]
+	r, s, n := pc.Registers(x[:words]), x[words:2*words], x[2*words:]
 	k.Log("processor %d: %s, in %d, %d times out, the last for %#x; at %x, flags %x, cr3 %x", cpu, []string{"off", "halted", "runs"}[s[0]%3], s[1], s[2], s[3], r[24], r[25], r[27])
 	k.Log("   offered %x, event %x, shadow %x, priority %x, wanted %x, served %x, timer %x of %d since %d", s[4], s[5], s[6], s[7], s[16:20], s[20:24], s[10], s[11], int64(s[9]-s[12]))
 	k.Log("   now %d, control %x, messages %x, assist %x, clocks %x", s[8], s[13], s[14], s[15], s[24:40])
 	k.Log("   registers %x", r[8:24])
+	k.Log("   %d million cycles inside; out for: devices %d, all pages %d, registers %d (end %d, command %d, priority %d, time %d, clocks %d, read %d, write %d), rest %d, ports %d, interrupts %d, questions %d, calls %d, steps %d %d, others %d",
+		n[1]/1e6, n[2], n[3], n[4], n[20], n[21], n[22], n[23], n[24], n[25], n[26], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[12]+n[13])
 	for _, l := range k.machine.Trace(&r) {
 		k.Log("   %s", l)
 	}

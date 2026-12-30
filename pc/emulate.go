@@ -317,7 +317,12 @@ func (m *Machine) touch(r *Registers, at uint64) (err error) {
 	if op&1 == 0 {
 		size = 1
 	}
-	if op == 0x0f {
+	// The newer spellings of instructions for wide registers.
+	lead := map[int]int{0xc5: 1, 0xc4: 2, 0x62: 3}[op]
+	if op == 0x0f || c.wide && lead > 0 {
+		for range lead {
+			c.next()
+		}
 		op = 0x0f00 | int(c.next())
 	}
 	// How much of a number beside the instruction there is.
@@ -459,12 +464,27 @@ func (m *Machine) touch(r *Registers, at uint64) (err error) {
 			r[atChange] = 1
 			return nil
 		}
+	case widest[op]:
+		// 16 bytes and more at once, which our devices do not know. But the screen is
+		// drawn with them, by one processor, while another one has switched the screen's
+		// memory off for a moment: then they go nowhere, as in a real PC.
+		if m.Screen != nil && m.Screen.covers(at) {
+			return nil // it is on again
+		}
+		if m.At(at, 1) != nil || m.memory.find(at) != nil {
+			panic(errUnknown)
+		}
+		c.operand()
 	default:
 		panic(errUnknown)
 	}
 	c.leave()
 	return nil
 }
+
+// widest are the moves between memory and the wide registers, without a number behind.
+var widest = map[int]bool{0x0f10: true, 0x0f11: true, 0x0f12: true, 0x0f13: true, 0x0f16: true, 0x0f17: true, 0x0f28: true, 0x0f29: true, 0x0f2b: true,
+	0x0f6e: true, 0x0f6f: true, 0x0f7e: true, 0x0f7f: true, 0x0fd6: true, 0x0fe7: true}
 
 // leave goes on behind the instruction.
 func (c *code) leave() {
