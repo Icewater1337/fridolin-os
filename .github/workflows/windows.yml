@@ -48,7 +48,7 @@ jobs:
         run: make all
       - name: the trial, from Microsoft itself
         if: steps.cpu.outputs.amd
-        env: { VERSION: "${{ inputs.version || 'ltsc' }}" }
+        env: { VERSION: "${{ inputs.version || (matrix.try > 3 && '26h2' || 'ltsc') }}" }
         run: |
           case "$VERSION" in
             ltsc) id=2289029; sha=67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68;;
@@ -73,8 +73,23 @@ jobs:
             /mnt/windows/out/*.png
             /mnt/windows/out/*.log
           retention-days: 14
-      - if: steps.cpu.outputs.amd
+      - &wait
+        if: ${{ !cancelled() && steps.cpu.outputs.amd }}
         run: for i in $(seq 100); do [ -e /mnt/windows/code ] && break; sleep 6; done; tail -n 40 /mnt/windows/said
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
       - *pictures
       - if: steps.cpu.outputs.amd
         run: while ! [ -e /mnt/windows/code ]; do sleep 5; done; cat /mnt/windows/said; exit $(cat /mnt/windows/code)
