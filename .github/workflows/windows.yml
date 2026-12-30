@@ -45,7 +45,7 @@ jobs:
         run: make all
       - name: the trial, from Microsoft itself
         if: steps.cpu.outputs.amd
-        env: { VERSION: "${{ inputs.version || (matrix.try > 3 && '26h2' || 'ltsc') }}" }
+        env: { VERSION: "${{ inputs.version || '26h2' }}" }
         run: |
           case "$VERSION" in
             ltsc) id=2289029; sha=67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68;;

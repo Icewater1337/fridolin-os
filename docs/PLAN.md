@@ -418,7 +418,7 @@ Not finished: the test with a real Windows is running.
 | --- | --- |
 | On the disk | 5.6 MB: 1.4 MB of our program, 4.2 MB of firmware |
 | In memory while no PC runs | nothing: the service sleeps until somebody calls it. While a browser is let in it stays, with about 10 MB |
-| Our code | 10,000 lines: the kernel's part 950, the devices 5,600, the keeper, the service and the page 2,600 |
+| Our code | 9,700 lines: the kernel's part 1,000, the devices 5,900, the keeper, the service and the page 2,800 |
 | The screen in the browser | only what has changed, compressed |
 
 **What turned out different**
@@ -439,7 +439,14 @@ Not finished: the test with a real Windows is running.
   computer. Now it is 40, because the way back in does not repeat what the last way out has
   done. Memory comes in pieces of 2 MB with one entry. Together that was the difference between a
   black screen and an installation. On a real computer it saves a few percent.
-- **A clock may not ring as often as it likes.** It rests for a hundred trips at least.
+- **A clock may not ring as often as it likes.** It rests for a hundred trips at least. And
+  Windows asks for 575 beats a second and leaves it at that while it has nothing to do. A
+  processor that sleeps, and that nothing but its beat wakes, gets 64 now, as in any PC. The
+  check `ticks` counts them.
+- **Windows had no driver for the graphics card** until ours called itself an ordinary VGA
+  card. The picture was there before, but Windows listed a device that it did not know.
+- **A trial that cannot reach Microsoft says that its licence is expired**, and switches
+  itself off after an hour. We looked for the mistake in our clock first. There was none.
 - **Somebody else read it like an attacker**, and found fifteen things. Nobody could get at
   foreign memory. But two clocks could be set so that the kernel's arithmetic overflowed,
   which stops the whole computer; the key of the page went to every port of this computer,

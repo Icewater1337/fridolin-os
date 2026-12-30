@@ -52,6 +52,8 @@
       <UserAccounts><LocalAccounts><LocalAccount wcm:action="add">
         <Name>test</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password>
       </LocalAccount></LocalAccounts></UserAccounts>
+      <!-- Not every version calls SetupComplete.cmd. Twice does no harm. -->
+      <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd /c C:\Windows\Setup\Scripts\SetupComplete.cmd</CommandLine></SynchronousCommand></FirstLogonCommands>
       <AutoLogon><Enabled>true</Enabled><Username>test</Username><LogonCount>999</LogonCount><Password><Value></Value><PlainText>true</PlainText></Password></AutoLogon>
     </component>
   </settings>

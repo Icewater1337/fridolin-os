@@ -136,7 +136,7 @@ def inside():
     pc("type", "win", "win+r")
     time.sleep(10)
     write("cmd")
-    time.sleep(20)
+    time.sleep(60)
     write("dir c:\\agent.ps1 c:\\windows\\setup\\scripts & schtasks /query /tn agent & netstat -an | findstr 8000 & ipconfig & ping -n 2 10.77.0.1")
     time.sleep(40)
     picture("inside")
@@ -168,6 +168,7 @@ def network():
 
 def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
+    stuck = 0
     while time.time() < begin + 60 * minutes:
         try:
             if once("'here'", 30) == "here":
@@ -183,8 +184,15 @@ def wait(minutes, what):
                 moved = now
             elif now - moved > 120:
                 say("nothing moves")
+                stuck += 1
+                if now - begin > 5000 and stuck % 3:
+                    # "Something went wrong" while it loads updates: "Try again" waits for this key.
+                    pc("type", "win", "enter")
+                    moved = now
+                    continue
                 explain()
                 network()
+                write("exit")
                 moved = now + 400
         if os.environ.get("LOOK") and now - asked > 170:
             asked = now
