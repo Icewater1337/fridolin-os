@@ -129,10 +129,12 @@ impl Node {
             Body::Inner(l) => l.first().map_or((0, 0), |e| e.0),
         }
     }
-    /// The child that has `key`, if any has.
+    /// The child that has `key`, if any has. The first one has everything before the
+    /// second. Its own key says nothing: when the one before it was dropped, it is higher
+    /// than what the child may get from then on.
     fn way(&self, key: Key) -> usize {
         match &self.body {
-            Body::Inner(l) => l.partition_point(|e| e.0 <= key).saturating_sub(1),
+            Body::Inner(l) => l.get(1..).unwrap_or_default().partition_point(|e| e.0 <= key),
             _ => 0,
         }
     }
@@ -206,7 +208,7 @@ impl Node {
         let node = Node { made: p.made, level, body, size, recent: true };
         let sorted = match &node.body {
             Body::Leaf(l) => l.windows(2).all(|w| w[0].0 < w[1].0),
-            Body::Inner(l) => l.windows(2).all(|w| w[0].0 < w[1].0),
+            Body::Inner(l) => l[1..].windows(2).all(|w| w[0].0 < w[1].0), // see `way`
         };
         (size <= ROOM && sorted).then_some(node)
     }
