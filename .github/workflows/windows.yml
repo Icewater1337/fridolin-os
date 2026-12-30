@@ -1,0 +1,70 @@
+# Installs Microsoft's trial of Windows in a machine of ours, by itself, and asks it from
+# the inside. Only by hand: it loads gigabytes and takes an hour or two. GitHub's
+# computers have processors of AMD or of Intel, as it happens; only the first can run
+# this. So several try, and those with the wrong one stop at once.
+name: windows
+on:
+  push: # as long as it is not on main, where it can be started by hand
+    branches: [windows]
+    paths: [.github/workflows/windows.yml, tests/windows.py, "tests/windows/**"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "ltsc or 26h2"
+        default: ltsc
+      parts:
+        description: Which parts of tests/windows.py
+        default: "install use plug back"
+      tries:
+        description: How many try, as a list
+        default: "[1, 2, 3, 4]"
+concurrency:
+  group: windows-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        try: ${{ fromJSON(inputs.tries || '[1, 2, 3, 4]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - id: cpu
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; nproc; free -g; df -h / /mnt
+          if grep -qw svm /proc/cpuinfo; then echo amd=yes >> "$GITHUB_OUTPUT"; else echo "::notice::not a processor of AMD"; fi
+      - if: steps.cpu.outputs.amd
+        uses: actions/checkout@v4
+      - if: steps.cpu.outputs.amd
+        run: |
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 >/dev/null
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-none
+          sudo mkdir -p /mnt/windows && sudo chown "$USER" /mnt/windows
+      - if: steps.cpu.outputs.amd
+        run: make all
+      - name: the trial, from Microsoft itself
+        if: steps.cpu.outputs.amd
+        env: { VERSION: "${{ inputs.version || 'ltsc' }}" }
+        run: |
+          case "$VERSION" in
+            ltsc) id=2289029; sha=67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68;;
+            26h2) id=2382600; sha=;;
+            *) exit 1;;
+          esac
+          curl -fsSL --retry 5 -o /mnt/windows/trial.iso "https://go.microsoft.com/fwlink/?LinkId=$id&clcid=0x409&culture=en-us&country=us"
+          ls -l /mnt/windows; echo "$sha  /mnt/windows/trial.iso" | if [ -n "$sha" ]; then sha256sum -c -; else sha256sum /mnt/windows/trial.iso; fi
+      - if: steps.cpu.outputs.amd
+        env: { PARTS: "${{ inputs.parts }}" }
+        run: python3 tests/windows.py /mnt/windows/trial.iso /mnt/windows/out $PARTS
+      - if: ${{ always() && steps.cpu.outputs.amd }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pictures-${{ inputs.version }}-${{ matrix.try }}
+          path: | # never the disk or the trial
+            /mnt/windows/out/*.png
+            /mnt/windows/out/*.log
+          retention-days: 14

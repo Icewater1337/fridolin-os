@@ -1,7 +1,7 @@
 # make run      build everything and start the system on this terminal, with a disk
 # make check    build everything and run all checks in virtual machines
 # make fridolin start the system with fridolin in it, for http://127.0.0.1:18765,
-#               and FrIDE, for http://127.0.0.1:17777
+#               FrIDE, for http://127.0.0.1:17777, and PCs, for http://127.0.0.1:17779
 # make check RUNS=100   the same, with 100 runs of Claude Code in a row
 # make node     a machine that joins your running fridolin, see docs/NODE.md
 # make fridolin-inside  fridolin's own tests and its brains in cells, inside it
@@ -134,7 +134,7 @@ system: out/kernel-$(ARCH) $(SYSTEM) out/vm
 
 MACHINES_amd64 = -machines# for FrIDE's buckets
 fridolin: system
-	@out/vm -arch $(ARCH) -mem 6G $(MACHINES_$(ARCH)) -image $(SYSTEM) -net user,hostfwd=tcp:127.0.0.1:18765-:18765,hostfwd=tcp:127.0.0.1:17777-:17778 -append window=17778:17777 -disk out/fridolin-$(ARCH).disk
+	@out/vm -arch $(ARCH) -mem 6G $(MACHINES_$(ARCH)) -image $(SYSTEM) -net user,hostfwd=tcp:127.0.0.1:18765-:18765,hostfwd=tcp:127.0.0.1:17777-:17778,hostfwd=tcp:127.0.0.1:17779-:17781 -append "window=17778:17777 window=17781:17779" -disk out/fridolin-$(ARCH).disk
 
 # A node of a core that runs elsewhere: see docs/NODE.md. The disk is a file that
 # takes only as much as is in it.

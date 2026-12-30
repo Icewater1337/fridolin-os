@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""A real Windows, installed without anybody and then asked from the inside.
+
+    windows.py ISO FOLDER [part ...]     on a Mac or Linux, with what make has built
+    windows.py inside PART ...           the same in the system
+
+The parts, each a start of our system with the same disk: "install" from the ISO, "use":
+network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
+are switched off in the middle of work, "back": they come back by themselves. The ISO is Microsoft's trial; it
+is never part of anything that is given away. FOLDER gets pictures of the screen."""
+import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOM = 48 << 30
+MUCH = 200_000_000
+
+
+class Much(http.server.BaseHTTPRequestHandler):
+    """Something in the local network, as far as the system can see: 200 MB."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(MUCH))
+        self.end_headers()
+        for _ in range(MUCH // 1_000_000):
+            self.wfile.write(bytes(1_000_000))
+
+    def log_message(self, *a):
+        pass
+
+
+def host(iso, folder, parts):
+    os.makedirs(folder, exist_ok=True)
+    for port in 18998, 18999:
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", port), Much)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    disk = f"{folder}/data.disk"
+    if not os.path.exists(disk):
+        with open(disk, "wb") as f:
+            f.truncate(ROOM + (8 << 30))
+    memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
+    for part in parts:
+        minutes = int(os.environ.get("MINUTES", {"install": 150, "use": 60, "plug": 40, "back": 40}[part]))
+        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", "user", "-time", str(60 * minutes),
+               "-disk", disk, "-disk", iso, "-job", f"python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
+        good = False
+        with open(f"{folder}/{part}.log", "w") as log:
+            for l in p.stdout:
+                if m := re.search(r"PICTURE (\S+) (\S+)", l):
+                    try:
+                        open(f"{folder}/{m[1]}.png", "wb").write(base64.b64decode(m[2]))
+                    except ValueError:
+                        pass  # torn: another line came in between
+                    continue
+                print(l, end="", flush=True)
+                log.write(l)
+                log.flush()
+                good |= f"WINDOWS PASS {part}" in l
+        code = p.wait()
+        if not good or code not in ((0, 124, 125, 137) if part == "plug" else (0,)):
+            sys.exit(77 if code == 77 else f"WINDOWS FAIL {part} ({code})")
+
+
+# ---- in the system ----
+start = time.time()
+seen = None
+
+
+def say(*a):
+    print(f"[{time.time() - start:6.0f}]", *a, flush=True)
+
+
+def pc(*a, **k):
+    return subprocess.run(["pc", *a], capture_output=True, text=True, **k)
+
+
+def picture(name, always=True):
+    global seen
+    p = subprocess.run(["pc", "picture", "win"], capture_output=True)
+    h = hashlib.sha256(p.stdout).digest()
+    if p.returncode == 0 and (always or h != seen):
+        seen = h
+        print(f"\nPICTURE {name} {base64.b64encode(p.stdout).decode()}", flush=True)
+
+
+def ask(code, limit=120):
+    with socket.create_connection(("127.0.0.1", 8000), 5) as s:
+        s.settimeout(limit)
+        s.sendall(base64.b64encode(("$ProgressPreference='SilentlyContinue';" + code).encode()) + b"\n")
+        b = b""
+        while d := s.recv(65536):
+            b += d
+    if not b:
+        raise OSError("no answer")
+    return b.decode(errors="replace").strip()
+
+
+def wait(minutes, what):
+    end, n = time.time() + 60 * minutes, 0
+    while time.time() < end:
+        try:
+            if ask("'here'", 20) == "here":
+                say(what, "after", round(time.time() - start), "s")
+                return
+        except OSError:
+            pass
+        n += 1
+        if n % 8 == 0:
+            picture(f"{what.split()[0]}-{int(time.time() - start):05d}", always=False)
+        if n % 60 == 0:
+            say(pc("ls").stdout.strip())
+        if " on " not in pc("ls").stdout:
+            print(pc("log", "win").stdout[-3000:])
+            sys.exit("WINDOWS FAIL it is off")
+        time.sleep(5)
+    picture("late")
+    print(pc("log", "win").stdout[-3000:])
+    sys.exit(f"WINDOWS FAIL {what}: too late")
+
+
+bad = []
+
+
+def check(name, good, *more):
+    say("good " if good else "BAD  ", name, *more)
+    if not good:
+        bad.append(name)
+
+
+def used():
+    """seconds of processor time that the machine has taken"""
+    n = subprocess.run("pgrep -o pc-machine", shell=True, capture_output=True, text=True).stdout.strip()
+    f = open(f"/proc/{n}/stat").read().rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def service():
+    os.makedirs("/data/pc/files", mode=0o700, exist_ok=True)
+    if not os.path.lexists("/data/pc/files/win.iso"):
+        os.symlink("/dev/vdb", "/data/pc/files/win.iso")
+    subprocess.Popen(["/usr/lib/fridolin-os/pcs"], stdout=open("/tmp/pcs.log", "a"), stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if pc("ls").returncode == 0:
+            return
+        time.sleep(0.1)
+    sys.exit("WINDOWS FAIL no service: " + open("/tmp/pcs.log").read())
+
+
+def install(memory, cpus, minutes):
+    answers = open(f"{HERE}/windows/answers.xml").read()
+    answers = answers.replace("@AGENT@", base64.b64encode(open(f"{HERE}/windows/agent.ps1", "rb").read()).decode())
+    p = pc("new", "win", "--disk", f"{ROOM >> 30}G", "--memory", f"{memory}G", "--cpus", str(cpus), "--installer", "win.iso",
+           "--publish", "8000:8000", "--allow", "10.0.2.2:18999", "--answers", answers)
+    say(p.stdout + p.stderr)
+    p = pc("start", "win")
+    say(p.stdout + p.stderr)
+    wait(minutes - 5, "installed")
+    say(ask("[Environment]::OSVersion.VersionString; (Get-CimInstance Win32_OperatingSystem).Caption"))
+    picture("desktop")
+    stop()
+
+
+def stop():
+    began = time.time()
+    p = pc("stop", "win")
+    check("the power button", p.returncode == 0 and " off " in pc("ls").stdout, f"{time.time() - began:.0f} s", p.stdout + p.stderr)
+
+
+def use():
+    pc("set", "win", "--installer", "none")
+    pc("start", "win")
+    wait(15, "started")
+    problems = ask("Get-CimInstance Win32_PnPEntity | ? { $_.ConfigManagerErrorCode -ne 0 } | % { $_.DeviceID + ' ' + $_.ConfigManagerErrorCode }")
+    check("every device has its driver", problems == "", problems)
+    d = abs(float(ask("[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()")) / 1000 - time.time())
+    check("the clock", d < 5, f"{d:.1f} s")
+    check("the internet", "Microsoft Connect Test" in ask("(Invoke-WebRequest -UseBasicParsing http://www.msftconnecttest.com/connecttest.txt).Content"))
+    check("with TLS", ask("(Invoke-WebRequest -UseBasicParsing https://www.microsoft.com/robots.txt).StatusCode") == "200")
+    got = ask("$w = [Diagnostics.Stopwatch]::StartNew(); $n = (New-Object Net.WebClient).DownloadData('http://10.0.2.2:18999/').Length; $n; [int]($n / 1e6 / $w.Elapsed.TotalSeconds)", 300).split()
+    check("what is allowed in the local network", got[:1] == [str(MUCH)], *got[1:], "MB/s")
+    mine = [a for a in subprocess.run(["sys"], capture_output=True, text=True).stdout.replace(',', ' ').split() if re.fullmatch(r"\d+\.\d+\.\d+\.\d+(/\d+)?", a)]
+    for a in {x.split("/")[0] for x in mine} | {"127.0.0.1", "10.77.0.1", "10.0.2.2", "10.0.2.3", "192.168.1.1", "169.254.169.254"}:
+        ports = "17779,8000,22,53,80,18998" if a != "127.0.0.1" else "17779"
+        got = ask(f"foreach ($p in {ports}) {{ $c = New-Object Net.Sockets.TcpClient; try {{ if ($c.ConnectAsync('{a}', $p).Wait(3000)) {{ \"open $p\" }} }} catch {{}} finally {{ $c.Close() }} }}")
+        check(f"no way to {a}", got == "", got)
+    got = ask("$b = New-Object byte[] 4194304; $r = New-Object Random 1; $r.NextBytes($b); $f = [IO.File]::Create('C:\\big'); $w = [Diagnostics.Stopwatch]::StartNew();"
+              "1..128 | % { $f.Write($b, 0, $b.Length) }; $f.Flush($true); $f.Close(); [int](512 / $w.Elapsed.TotalSeconds); (Get-FileHash C:\\big).Hash;"
+              "$s = [Security.Cryptography.SHA256]::Create(); 1..128 | % { [void]$s.TransformBlock($b, 0, $b.Length, $null, 0) }; [void]$s.TransformFinalBlock($b, 0, 0);"
+              "-join ($s.Hash | % { $_.ToString('X2') }); del C:\\big", 600).split()
+    check("512 MB on its disk", len(got) == 3 and got[1] == got[2], *got[:1], "MB/s")
+    pc("type", "win", "win+r")
+    time.sleep(3)
+    pc("type", "win", *"notepad", "enter")
+    time.sleep(8)
+    check("the keyboard", "notepad" in ask("(Get-Process).Name").lower())
+    picture("notepad")
+    ask("Stop-Process -Name notepad*")
+    # Off with itself, and on again.
+    ask("Restart-Computer -Force")
+    time.sleep(20)
+    wait(15, "again")
+    say("      it is on since", ask("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('u')"))
+    # Windows has much to do after each start. What counts is how quiet it can be.
+    least = 9.0
+    for i in range(12):
+        a, t = used(), time.time()
+        time.sleep(30)
+        least = min(least, (used() - a) / (time.time() - t))
+        if least < 0.05 and i > 3:
+            break
+    check("rest", least < 0.05, f"{100 * least:.1f}% of a processor")
+    say(subprocess.run("free -m; pc ls; du -sh /data/pc/machines/win/disk", shell=True, capture_output=True, text=True).stdout)
+    stop()
+
+
+def writes():
+    ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', '1..100000 | % { [IO.File]::WriteAllBytes(''C:\\file'' + ($_ % 300), (New-Object byte[] 300000)) }'")
+    time.sleep(8)
+
+
+def whole():
+    said = ask("chkdsk C: /scan", 900)
+    check("its disk", "found no problems" in said, "" if "found no problems" in said else said[-800:])
+
+
+def plug():
+    """The plug is pulled twice in the middle of writing: that of the PC, then that of all."""
+    pc("start", "win")
+    wait(15, "started")
+    writes()
+    p = pc("stop", "win", "--force")
+    check("pulled", p.returncode == 0 and " off " in pc("ls").stdout, p.stderr)
+    pc("start", "win")
+    wait(20, "after the plug")
+    whole()
+    writes()
+    end("plug")
+    os.system("sleep 1; echo b > /proc/sysrq-trigger")  # nothing is told, nobody is waited for
+
+
+def back():
+    """After that everything comes back by itself."""
+    wait(20, "back")
+    whole()
+    stop()
+
+
+def end(part):
+    if bad:
+        print(pc("log", "win").stdout[-3000:])
+        sys.exit("WINDOWS FAIL " + ", ".join(bad))
+    print(f"WINDOWS PASS {part}", flush=True)
+
+
+if sys.argv[1] == "inside":
+    part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
+    service()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "plug": plug, "back": back}[part]()
+    end(part)
+else:
+    host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])
