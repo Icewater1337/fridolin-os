@@ -208,6 +208,7 @@ func (m *Machine) devices() []byte {
 			placePorts(0xcf8, 8),
 			placeRange(1, 3, 0, 0xcf7),
 			placeRange(1, 3, 0xd00, 0xffff),
+			placeRange(0, 1, 0xa_0000, 0xb_ffff), // which a VGA card claims
 			placeRange(0, 1, hole, ecamPlace-1),
 			placeEnd))),
 		le(byte(0x14), amlLength(may), may),

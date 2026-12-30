@@ -61,7 +61,9 @@ func (m *Machine) addScreen() error {
 	s := &Screen{m: m, block: b}
 	m.Screen = s
 	s.edid = monitor(w, h)
-	f := m.addFunction(1<<3, 0x1234, 0x1111, 0x038000, 0x1af4, 0x1100)
+	// It calls itself a VGA card, which it is not: Windows' driver for any screen wants that.
+	// Neither the firmware nor Windows uses what such a card would have besides.
+	f := m.addFunction(1<<3, 0x1234, 0x1111, 0x030000, 0x1af4, 0x1100)
 	s.f = f
 	f.space[8] = 2
 	f.withBar(0, bar{size: 16 << 20, block: s.block})

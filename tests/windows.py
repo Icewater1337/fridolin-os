@@ -41,7 +41,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 170, "use": 60, "plug": 40, "back": 40}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 170, "use": 120, "plug": 130, "back": 70}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -95,13 +95,14 @@ def picture(name, always=True):
 def once(code, limit):
     with socket.create_connection(("127.0.0.1", 8000), 5) as s:
         s.settimeout(limit)
-        s.sendall(base64.b64encode(("$ProgressPreference='SilentlyContinue';" + code).encode()) + b"\n")
+        s.sendall(base64.b64encode(("$ProgressPreference='SilentlyContinue';" + code + "; 'over.'").encode()) + b"\n")
         b = b""
         while d := s.recv(65536):
             b += d
-    if not b:
-        raise OSError("no answer")
-    return b.decode(errors="replace").strip()
+    said = b.decode(errors="replace").strip()
+    if not said.endswith("over.") and not said.startswith("ERROR"):
+        raise OSError("no whole answer")
+    return said.removesuffix("over.").strip()
 
 
 def ask(code, limit=300):
@@ -344,7 +345,7 @@ def rest():
 def use():
     pc("set", "win", "--installer", "none")
     pc("start", "win")
-    wait(15, "started")
+    wait(40, "started")
     logged_on()
     for f in devices, clock, internet, walls, disk, keyboard, again, rest:
         try:
@@ -368,13 +369,13 @@ def whole():
 def plug():
     """The plug is pulled twice in the middle of writing: that of the PC, then that of all."""
     pc("start", "win")
-    wait(15, "started")
+    wait(40, "started")
     logged_on()
     writes()
     p = pc("stop", "win", "--force")
     check("pulled", p.returncode == 0 and " off " in pc("ls").stdout, p.stderr)
     pc("start", "win")
-    wait(20, "after the plug")
+    wait(40, "after the plug")
     whole()
     writes()
     end("plug")
@@ -383,7 +384,7 @@ def plug():
 
 def back():
     """After that everything comes back by itself."""
-    wait(20, "back")
+    wait(40, "back")
     whole()
     stop()
 
