@@ -16,8 +16,11 @@ use crate::mm::pagetable::PageTable;
 use crate::mm::user;
 use crate::time::{self, Alarm, TimerId, What};
 use crate::wait::{self, WaitQueue};
+use crate::sync::Mutex;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+
+mod pc;
 
 /// Where the program has the machine's memory: one entry of its first page
 /// table. What it maps there, the machine sees from address 0 on.
@@ -26,10 +29,14 @@ const SIZE: usize = 1 << 39;
 const MOST: usize = 32; // processors of a machine
 
 // What the program can ask for.
-const MAKE: u32 = 0xf501; // with so many processors
+const MAKE: u32 = 0xf501; // with so many processors, and AS_PC
 const START: u32 = 0xf502; // the first one, here: [address, what it finds in rbx]
 const RUN: u32 = 0xf503; // a processor, until there is something to do: `Run`
-const INTERRUPT: u32 = 0xf504; // the first processor, with this number
+const INTERRUPT: u32 = 0xf504; // the first processor, with this number; a PC: [address, data]
+// Only of a PC.
+const RESTART: u32 = 0xf505; // 0: all processors off; 1: as after switching on
+const APIC: u32 = 0xf506; // [processor, register, write it?, value], and the answer there
+const AS_PC: usize = 1 << 16;
 
 /// What comes back from RUN, as numbers in the program's memory.
 #[derive(Clone, Copy, Default)]
@@ -59,6 +66,7 @@ pub struct Machine {
     tables: PageTable, // what the machine has of the program's memory, see `fault`
     changes: Var<u64>, // counts what processors have to forget
     cpus: Vec<Arc<Vcpu>>,
+    pc: Option<pc::Whole>,
 }
 static ALL: Global<Vec<Weak<Machine>>> = Global::new(Vec::new());
 
@@ -73,6 +81,8 @@ enum Life {
 enum Wish {
     Off,
     Start(u64),
+    PowerOn,
+    PowerOff,
 }
 /// The numbers a processor's memory of page tables goes by.
 #[derive(Clone, Copy, PartialEq)]
@@ -106,6 +116,7 @@ struct Vcpu {
     least: Var<u32>,        // "task priority"
     clock: Var<(u32, u32)>, // what to do when it rings, how to divide
     due: Var<Option<TimerId>>,
+    pc: Option<pc::Side>,
 }
 
 // ---- processors that machines run on ----
@@ -194,7 +205,7 @@ pub fn tell() {
 }
 
 impl Machine {
-    fn new(cpus: usize) -> Res<Arc<Machine>> {
+    fn new(cpus: usize, as_pc: bool) -> Res<Arc<Machine>> {
         if cpus == 0 || cpus > MOST {
             return Err(EINVAL);
         }
@@ -203,8 +214,8 @@ impl Machine {
         s.inner.lock().pt.entry(SLOT).ok_or(ENOMEM)?;
         unsafe { (*(phys_to_virt(s.root) as *mut [u64; 512]))[SLOT >> 39] |= pte::NX };
         let tables = PageTable::empty().ok_or(ENOMEM)?;
-        let cpus = (0..cpus).map(|i| Vcpu::new(i, tables.root)).collect::<Res<Vec<_>>>()?;
-        let m = Arc::new(Machine { space: s.id, their_root: s.root, tables, changes: Var::new(1), cpus });
+        let cpus = (0..cpus).map(|i| Vcpu::new(i, tables.root, as_pc)).collect::<Res<Vec<_>>>()?;
+        let m = Arc::new(Machine { space: s.id, their_root: s.root, tables, changes: Var::new(1), cpus, pc: as_pc.then(pc::Whole::default) });
         ALL.get().retain(|w| w.strong_count() > 0);
         ALL.get().push(Arc::downgrade(&m));
         Ok(m)
@@ -252,8 +263,14 @@ impl Machine {
             sched::yield_now(false);
             return None;
         }
+        if v.pc.is_some() {
+            if let Some(n) = self.news(v) {
+                return Some(n);
+            }
+            v.leave_messages();
+        }
         if !v.ready() {
-            return match wait::on(&v.queue, || v.ready().then_some(())) {
+            return match wait::on(&v.queue, || (v.ready() || v.has_messages()).then_some(())) {
                 Ok(()) => None,
                 Err(_) => LATER,
             };
@@ -264,6 +281,12 @@ impl Machine {
                 return None;
             }
             Some(Wish::Start(page)) => v.begin(page),
+            Some(Wish::PowerOn) => v.power_on(),
+            Some(Wish::PowerOff) => {
+                v.power_on();
+                v.life.set(Life::Off);
+                return None;
+            }
             None => {}
         }
         v.deliver();
@@ -313,7 +336,9 @@ impl Machine {
             if ours != theirs {
                 xsetbv(theirs);
             }
+            v.swap_debug(false);
             svm::x86_enter_machine(v.block.pa(), v.regs.get(), h.own.pa());
+            v.swap_debug(true);
             if ours != theirs {
                 xsetbv(ours);
             }
@@ -328,6 +353,11 @@ impl Machine {
         let (why, info, more) = (b.get::<u64>(at::EXIT), b.get::<u64>(at::INFO_1), b.get::<u64>(at::INFO_2));
         let r = v.regs.get();
         let system = b.get::<u8>(at::CPL) == 0;
+        if self.pc.is_some() {
+            if let Some(done) = self.pc_leave(v, why, info, more) {
+                return done;
+            }
+        }
         match why {
             exit::INTERRUPT..=exit::INIT => {}
             exit::PAGE => return self.fault(v, info, more as usize),
@@ -338,7 +368,7 @@ impl Machine {
             exit::MSR => {
                 let m = r[1] as u32;
                 let done = if info == 0 {
-                    v.read(m).map(|x| {
+                    self.read(v, m).map(|x| {
                         b.set(at::RAX, x & 0xffff_ffff);
                         r[2] = x >> 32;
                     })
@@ -347,7 +377,12 @@ impl Machine {
                 };
                 match done {
                     Some(()) => v.skip(2),
-                    None => v.raise(GP, Some(0)),
+                    None => {
+                        if self.pc.is_some() {
+                            self.unknown(m, (info != 0).then_some(r[2] << 32 | b.get::<u64>(at::RAX) & 0xffff_ffff));
+                        }
+                        v.raise(GP, Some(0))
+                    }
                 }
             }
             // Only its kernel may ask, not the programs in there.
@@ -456,6 +491,9 @@ impl Machine {
     /// What the processor says about itself: what is there, without what a
     /// machine cannot have.
     fn cpuid(&self, v: &Vcpu, leaf: u32, sub: u32) -> [u32; 4] {
+        if let Some(x) = self.pc.as_ref().and_then(|_| self.pc_cpuid(v, leaf, sub)) {
+            return x;
+        }
         let [a, b, c, d] = cpuid(leaf, sub);
         let id = v.id as u32;
         let mask = XMASK.get();
@@ -495,8 +533,14 @@ impl Machine {
             _ => [0; 4],
         }
     }
+    fn read(&self, v: &Vcpu, m: u32) -> Option<u64> {
+        self.pc.as_ref().and_then(|_| self.pc_read(v, m)).unwrap_or_else(|| v.read(m))
+    }
     /// Writes a register of the model. None: there is no such thing.
     fn write(&self, v: &Arc<Vcpu>, m: u32, x: u64) -> Option<()> {
+        if let Some(done) = self.pc.as_ref().and_then(|_| self.pc_write(v, m, x)) {
+            return done;
+        }
         match m {
             0xc000_0080 => {
                 const SCE: u64 = 1;
@@ -546,7 +590,7 @@ impl Machine {
     }
 }
 impl Vcpu {
-    fn new(id: usize, root: usize) -> Res<Arc<Vcpu>> {
+    fn new(id: usize, root: usize, as_pc: bool) -> Res<Arc<Vcpu>> {
         let page = || Frame::zeroed().ok_or(ENOMEM);
         let block = Block::new().ok_or(ENOMEM)?;
         // Everything that could change something outside of the machine.
@@ -581,6 +625,7 @@ impl Vcpu {
             least: Var::new(0),
             clock: Var::new((1 << 16, 0)),
             due: Var::new(None),
+            pc: as_pc.then(pc::Side::new),
         };
         fpu_init(v.fpu.ptr());
         Ok(Arc::new(v))
@@ -596,6 +641,9 @@ impl Vcpu {
         self.clean();
         b.set(at::CR0, 0x10u64);
         b.set(at::RIP, 0u64);
+        if self.pc.is_some() {
+            self.after_start();
+        }
     }
     /// The state in which a machine's first program starts, as the PVH protocol
     /// has it: 32 bits, all of the memory, no page tables.
@@ -671,6 +719,11 @@ impl Vcpu {
         if b.get::<u64>(at::EVENT) & VALID == 0 && self.nmi.replace(false) {
             b.set(at::EVENT, VALID | 2 << 8 | 2);
         }
+        if self.pc.is_some() {
+            let n = self.urgent();
+            self.offered.set(n);
+            return b.set(at::VIRTUAL_INTERRUPT, self.offer(n));
+        }
         let n = self.next();
         self.offered.set(n);
         b.set(at::VIRTUAL_INTERRUPT, OURS | n.map_or(0, |n| (n as u64) << 32 | 1 << 20 | 0xf << 16 | OFFER));
@@ -678,11 +731,16 @@ impl Vcpu {
     /// It is out again. If it was about to take the interrupt, and something came
     /// in between, that is the event that did not get through.
     fn taken(&self, event: u64) {
+        if self.pc.is_some() {
+            self.note_priority();
+        }
         if let Some(n) = self.offered.replace(None) {
             let lost = event as u32 as u64 == VALID | n as u64;
             if !lost && self.block.get::<u64>(at::VIRTUAL_INTERRUPT) & OFFER == 0 {
                 self.wanted.set(without(self.wanted.get(), n));
-                self.served.set(with(self.served.get(), n));
+                if !self.ends_itself(n) {
+                    self.served.set(with(self.served.get(), n));
+                }
             }
         }
     }
@@ -739,6 +797,9 @@ impl Alarm for Vcpu {
         if what >> 16 & 1 == 0 {
             self.interrupt(what as usize & 0xff);
         }
+        if self.pc.is_some() {
+            self.timer_again();
+        }
     }
 }
 fn highest(l: &[u64; 4]) -> Option<usize> {
@@ -776,7 +837,7 @@ impl Ops for Control {
                 if self.0.lock().is_some() {
                     return Err(EBUSY);
                 }
-                let m = Machine::new(arg)?;
+                let m = Machine::new(arg & !AS_PC, arg & AS_PC != 0)?;
                 *self.0.lock() = Some(m);
             }
             START => {
@@ -791,8 +852,37 @@ impl Ops for Control {
             RUN => {
                 let [cpu, answer] = user::get::<[u64; 2]>(arg)?;
                 let mut r = Run { cpu, answer, ..Run::default() };
-                self.machine()?.run(&mut r)?;
+                let m = self.machine()?;
+                if m.pc.is_some() {
+                    let v = m.cpus.get(cpu as usize).ok_or(EINVAL)?;
+                    if v.busy.get() {
+                        return Err(EBUSY);
+                    }
+                    let mut all = user::get::<[u64; pc::WORDS]>(arg)?;
+                    v.change(&all);
+                    m.run(&mut r)?;
+                    v.show(&mut all);
+                    all[..7].copy_from_slice(&[r.cpu, 0, r.why, r.what, r.a, r.b, r.c]);
+                    user::put(arg, all)?;
+                    return Ok(0);
+                }
+                m.run(&mut r)?;
                 user::put(arg, [r.cpu, r.answer, r.why, r.what, r.a, r.b, r.c])?;
+            }
+            RESTART | APIC | INTERRUPT if self.machine()?.pc.is_some() => {
+                let m = self.machine()?;
+                match cmd {
+                    RESTART => m.restart(arg != 0),
+                    APIC => {
+                        let [cpu, at, write, x] = user::get::<[u64; 4]>(arg)?;
+                        let x = m.apic(cpu as usize, at as usize, (write != 0).then_some(x as u32))?;
+                        user::put(arg + 24, x as u64)?;
+                    }
+                    _ => {
+                        let [address, data] = user::get::<[u64; 2]>(arg)?;
+                        m.message(address, data);
+                    }
+                }
             }
             INTERRUPT => self.machine()?.cpus[0].interrupt(arg),
             _ => return Err(ENOTTY),

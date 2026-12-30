@@ -31,6 +31,8 @@ func main() {
 		os.Exit(cellMain(os.Args[1:]))
 	case "machine":
 		os.Exit(machineMain(os.Args[1:]))
+	case "pc-machine":
+		os.Exit(pcMachineMain(os.Args[1:]))
 	case "buckets":
 		os.Exit(bucketsMain(os.Args[1:]))
 	case "sbx":

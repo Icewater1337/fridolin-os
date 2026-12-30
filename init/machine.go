@@ -77,6 +77,19 @@ func ioctl(fd int, cmd, arg uintptr) error {
 	}
 }
 
+// ioctlAt is the same with a place in memory, which stays where it is meanwhile.
+func ioctlAt(fd int, cmd uintptr, p unsafe.Pointer) error {
+	for {
+		_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), cmd, uintptr(p))
+		if e == 0 {
+			return nil
+		}
+		if e != syscall.EINTR {
+			return e
+		}
+	}
+}
+
 // numbers have a place that does not move while the kernel writes there: a stack
 // of Go's might.
 func numbers(n ...uint64) *[8]uint64 {
