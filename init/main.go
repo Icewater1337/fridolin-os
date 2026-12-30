@@ -58,6 +58,10 @@ func main() {
 	}
 	if whole {
 		syscall.Sethostname([]byte("fridolin"))
+		// Also while it waits for a password.
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM, syscall.SIGINT)
+		go func() { shutDown(0, <-term == syscall.SIGINT) }()
 		if !fromStick() {
 			openData()
 		}
@@ -74,9 +78,6 @@ func main() {
 		}
 		go listen()
 		go proveWell()
-		term := make(chan os.Signal, 1)
-		signal.Notify(term, syscall.SIGTERM, syscall.SIGINT)
-		go func() { shutDown(0, <-term == syscall.SIGINT) }()
 	}
 	if _, err := os.Stat(home); err != nil {
 		home = "/"

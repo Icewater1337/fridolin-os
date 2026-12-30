@@ -13,10 +13,12 @@ import (
 // the first disk there is. It has one volume, "data", at /data. In a bucket it has
 // others, see inside.go.
 var dataDisk = "vda"
+var dataStore = dataDisk // the same, or what is behind its encryption
 
 func init() {
 	if to, err := os.Readlink("/dev/ours/data"); err == nil {
 		dataDisk = filepath.Base(to)
+		dataStore = dataDisk
 	}
 }
 
@@ -34,10 +36,15 @@ func openDisk(want []place) {
 		say("no disk: everything is gone after switching off")
 		return
 	}
-	err := store("open " + dataDisk)
+	var err error
+	if dataStore, err = unlock(dataDisk); err != nil {
+		say("the disk is left alone: %v", err)
+		return
+	}
+	err = store("open " + dataStore)
 	if err != nil {
 		// Only a disk with nothing on it is formatted; the kernel makes sure.
-		switch e := store("format " + dataDisk); {
+		switch e := store("format " + dataStore); {
 		case errors.Is(e, syscall.EEXIST):
 			say("the disk holds something that is not ours, or is damaged. It is left alone (%v)", err)
 			return
@@ -46,13 +53,13 @@ func openDisk(want []place) {
 			return
 		}
 		say("the empty disk is formatted")
-		if err = store("open " + dataDisk); err != nil {
+		if err = store("open " + dataStore); err != nil {
 			say("the disk cannot be opened: %v", err)
 			return
 		}
 	}
 	for _, p := range want {
-		v := dataDisk + ":" + p.volume
+		v := dataStore + ":" + p.volume
 		if p.volume == scratch {
 			store("delete " + v) // new each time
 		}
@@ -80,7 +87,7 @@ func closeData() {
 			say("the disk is still in use: %v", err)
 		}
 	}
-	if err := store("close " + dataDisk); err != nil {
+	if err := store("close " + dataStore); err != nil {
 		// Everything that was confirmed is safe anyway; so is the rest now.
 		syscall.Sync()
 		say("the disk is not closed: %v", err)

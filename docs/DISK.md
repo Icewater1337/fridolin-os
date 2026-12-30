@@ -52,6 +52,26 @@ the root of a tree; the last step is one block that names the new root.
   first, then unsaved ones are saved, then mapped ones are taken back. Names of files
   and blocks of the trees go too, as long as that helps, before a program is ended.
 
+## Encryption
+
+The part of the disk with the data can be encrypted; the installer asks. The layer is
+under the file system (`kernel/src/dev/sealed.rs`): AES with 256 bits in the mode XTS,
+with the processor's own instructions. It costs about a sixth of the speed of a very
+fast disk.
+
+- **The key is random and never changes.** It lies in the first megabyte of the part,
+  itself encrypted, once for each password (`parts/locks.go`: PBKDF2, most of a second
+  for each guess, then AES-GCM). That is there twice, and only one of the two is
+  written at a time.
+- **The password is asked for at the console after every start**, before anything else
+  runs. So a machine that lost its power does not come back alone. A key in the PC's
+  security chip would change that; it is not built.
+- **Without the password the data is lost.** `sys password add` makes a second one, for
+  a safe place.
+- What is not hidden: how much is written and where, which blocks are free (`TRIM`),
+  and the system itself, which is the same for all.
+- An update on trial has all the time it needs while it waits for the password.
+
 ## Faults that testing found
 
 The worst ones, because they show what kind of test is needed:
@@ -72,7 +92,6 @@ The worst ones, because they show what kind of test is needed:
 | Gap | Matters when |
 | --- | --- |
 | Opening reads all trees: about 1 s for a million files on a fast disk (estimate, not measured) | Large disks, M4: store the list of free blocks |
-| No encryption | M2 to M4, with the disk key |
 | No quota for a volume | M2, cells |
 | Extra file attributes, `O_DIRECT` (accepted, but goes through memory) | When a program needs it |
 
@@ -91,7 +110,8 @@ copy vda:data@monday vda:other        mount vda:data /data  unmount /data
 everything with everything; with `data` it also reads all contents.
 
 The checks: `store` (random changes against a model), `cuts` (power cuts),
-`volumes` (snapshots, copies, a full disk), `damage` and `damage-in` (flipped
+`volumes` (snapshots, copies, a full disk), `sealed` (encryption, against what Node's
+own computes), `damage` and `damage-in` (flipped
 bits, with and without checksums), `big` (more data than memory), and the usual
 programs with their files on such a disk (`store-git`, `store-python`, ...).
 More power cuts: `out/check -arch arm64 -cuts 5000 cuts`.

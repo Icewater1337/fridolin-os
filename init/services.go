@@ -435,6 +435,7 @@ sys update FROM     a new version of the system, a file or an address. It is on
                     trial after the start that follows. "later" leaves that start to
                     you, "unsigned" takes what nobody has signed
 sys keys [LAYOUT]   the layout of a keyboard at this machine: us, uk, de, ch
+sys password [add]  another password for the encrypted data, or one more
 sys off             switch the machine off
 sys reboot          start it anew
 `
@@ -530,6 +531,9 @@ func status() string {
 	data := "nowhere: gone after switching off"
 	if mounted("/data") {
 		data = "on the disk " + dataDisk
+		if dataStore != dataDisk {
+			data += ", encrypted"
+		}
 	}
 	b, _ := os.ReadFile("/dev/net")
 	var own []string
@@ -544,7 +548,7 @@ func status() string {
 
 // ask is the other side: the program sys.
 func ask(w []string) int {
-	if own := map[string]func([]string) error{"update": updateMain, "keys": keysMain}; len(w) > 0 && own[w[0]] != nil {
+	if own := map[string]func([]string) error{"update": updateMain, "keys": keysMain, "password": passwordMain}; len(w) > 0 && own[w[0]] != nil {
 		if err := own[w[0]](w[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, "sys:", strings.TrimSpace(err.Error()))
 			return 1

@@ -6,6 +6,7 @@ pub mod net;
 mod nvme;
 mod parts;
 pub mod pci;
+mod sealed;
 mod usb;
 pub mod virtio;
 pub mod wire;

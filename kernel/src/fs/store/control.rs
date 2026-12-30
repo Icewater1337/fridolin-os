@@ -11,6 +11,8 @@
 //!   mount vda:NAME /place
 //!   unmount /place
 //!   check vda [data]        compare everything with everything
+//!   unlock vda BLOCK KEY    what is encrypted from that block on becomes the disk
+//!                           vda-clear; the key are 64 bytes, as 128 letters
 use super::*;
 use crate::dev::disk;
 use crate::fs::file::{File, Ops};
@@ -49,9 +51,19 @@ fn run(line: &str) -> Res<()> {
     let _turn = TURN.take();
     let w: Vec<&str> = line.split_whitespace().collect();
     match w[..] {
-        ["format", d] | ["format", d, "erase"] => {
+        ["unlock", d, first, key] => {
             let k = disk(d)?;
             if uses(&k) {
+                return Err(EBUSY);
+            }
+            let hex: Vec<u8> = (0..64).map_while(|i| u8::from_str_radix(key.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+            let key: [u8; 64] = hex.try_into().map_err(|_| EINVAL)?;
+            disk::unlock(d, k, first.parse().map_err(|_| EINVAL)?, &key)?;
+            crate::dev::name_disks()
+        }
+        ["format", d] | ["format", d, "erase"] => {
+            let k = disk(d)?;
+            if uses(&k) || disk::locks(&k).is_some() {
                 return Err(EBUSY);
             }
             if w.len() < 3 && !is_empty(&*k)? {
@@ -61,7 +73,7 @@ fn run(line: &str) -> Res<()> {
         }
         ["open", d] => {
             let k = disk(d)?;
-            if uses(&k) {
+            if uses(&k) || disk::locks(&k).is_some() {
                 return Err(EBUSY);
             }
             let s = Store::open(k, d)?;

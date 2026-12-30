@@ -22,6 +22,7 @@ use crate::sync::{Global, Var};
 use core::arch::{asm, global_asm};
 
 global_asm!(include_str!("boot.s"), options(att_syntax));
+global_asm!(include_str!("aes.s"), options(att_syntax));
 
 pub const NAME: &str = "x86-64";
 pub const PLATFORM: &str = "x86_64";
@@ -644,6 +645,22 @@ pub fn prepare_program(_: &space::Space) -> Res<()> {
 #[inline]
 pub fn sync_code(_pa: usize) {}
 
+extern "C" {
+    fn x86_aes(keys: *const u128, block: *mut u128);
+    fn x86_seal(keys: *const u128, number: *const u128, from: *const u8, to: *mut u8, times: usize);
+    fn x86_open(keys: *const u128, number: *const u128, from: *const u8, to: *mut u8, times: usize);
+}
+pub fn has_aes() -> bool {
+    cpuid(1, 0)[2] >> 25 & 1 != 0
+}
+/// Encrypts one block.
+pub fn aes(keys: &[u128; 15], block: &mut u128) {
+    unsafe { x86_aes(keys.as_ptr(), block) }
+}
+/// Encrypts or decrypts pieces of 128 bytes in a row.
+pub fn xts(keys: &[u128; 15], number: &u128, from: *const u8, to: *mut u8, times: usize, seal: bool) {
+    unsafe { if seal { x86_seal(keys.as_ptr(), number, from, to, times) } else { x86_open(keys.as_ptr(), number, from, to, times) } }
+}
 /// The checksum CRC-32C, which the processor computes by itself.
 pub fn crc32c(start: u32, data: &[u8]) -> u32 {
     let mut c = !start as u64;

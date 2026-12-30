@@ -56,6 +56,7 @@ class Machine:
         for c in s + "\r": os.write(self.fd, c.encode()); time.sleep(0.004)
     def sh(self, command, what, limit=60):
         self.type(command + "; echo end-$((40+2))"); m = self.expect(what, limit); self.expect("end-42"); return m
+    def open(self, word): self.expect("Password: "); self.type(word)
     def prompt(self): self.expect(r"fridolin:~# ", 120)
     def expect_well(self): self.sh("until sys | grep '^system: .*, works'; do sleep 0.3; done", ", works\n")
     def kill(self):
@@ -66,6 +67,7 @@ class Machine:
         os.close(self.fd); os.waitpid(self.pid, 0)
 
 if part == "stick":
+    word = "correct horse"; mark = "%016x" % random.getrandbits(64)
     make("v1", pack=False); make("v2"); make("v3")
     run("out/mkimage", "-stick", f"out/loader-{arch}.efi", "-o", path("stick"), path("v1"))
     b = bytearray(open(path("v2.update"), "rb").read()); b[len(b) // 2] ^= 1; open(path("damaged.update"), "wb").write(b)
@@ -77,26 +79,34 @@ if part == "stick":
     m.expect("write ERASE"); m.type("erase"); m.expect("Not installed: it was not confirmed")
     m.expect("only look at it"); m.type("4"); m.expect("us, uk, de, ch"); m.type("fr"); m.expect("none of them"); m.type("4"); m.expect("Which one"); m.type("de"); m.expect("layout, now de"); m.type("2"); m.prompt(); m.sh("ls /data /dev/ours | wc -l; mount | grep -c ' /data '", "\n0\n"); m.type("exit")
     m.expect("only look at it"); m.type("1"); m.expect("On which"); m.type("1"); m.expect("write ERASE"); m.type("ERASE")
+    m.expect("  2  do not"); m.type("1"); m.expect("The new password"); m.type("short"); m.expect("too short"); m.expect("The new password"); m.type(word); m.expect("once more"); m.type(word + "x"); m.expect("not the same"); m.expect("The new password"); m.type(word); m.expect("once more"); m.type(word)
     m.expect("version v1: 100 %"); m.expect("The system is installed"); m.type(""); m.wait()
 
     # From the disk now.
     m = Machine("-again")
-    m.prompt(); m.sh("sys", r"system: v1 in slot a\b(?s:.*)data: on the disk \S+5\n"); m.sh("sys keys; sys keys fr; sys keys ch", "de, of us, (?s:.*)there are the layouts"); m.sh("cat /proc/cmdline", "slot=a disk=[0-9a-f]{32}")
-    m.sh("echo precious > /data/root/x; mkdir -p /data/system; for i in 1 2 3; do sys update " + url + "v2.update later; echo $? again; done", "knows no key(?s:.*)1 again")
+    m.expect("Password: "); m.type("wrong " + word); m.expect("That is not it"); m.open(word); m.prompt(); m.sh("sys", r"system: v1 in slot a\b(?s:.*)data: on the disk \S+5, encrypted\n")
+    m.type("sys password"); m.expect("up to now"); m.type("nothing"); m.expect("that is not the password"); m.type("sys password"); m.expect("up to now"); m.type(word); word = "ein anderes Wort"; m.expect("The new"); m.type(word); m.expect("once more"); m.type(word); m.prompt(); m.sh("sys keys; sys keys fr; sys keys ch", "de, of us, (?s:.*)there are the layouts"); m.sh("cat /proc/cmdline", "slot=a disk=[0-9a-f]{32}")
+    m.sh("echo precious " + mark + " > /data/root/x; mkdir -p /data/system; for i in 1 2 3; do sys update " + url + "v2.update later; echo $? again; done", "knows no key(?s:.*)1 again")
     m.sh(f"echo {key} > /data/system/update-keys; sys update {url}nothing", "404")
     m.sh(f"sys update {url}damaged.update; echo status $?", r"sys: (?s:.*)status 1")
     m.sh(f"sys update {url}v2; echo status $?", r"not signed\n(?s:.*)status 1")
     m.sh("sys", "system: v1 in slot a")
-    m.type(f"sys update {url}v2.update"); m.expect("version v2 is on trial"); m.expect("a new version is on trial"); m.prompt()
+    m.type(f"sys update {url}v2.update"); m.expect("version v2 is on trial"); m.expect("a new version is on trial"); m.open(word); m.prompt()
     m.expect("the new version works"); m.sh("sys; cat x", r"system: v2 in slot b\b(?s:.*)precious")
-    m.type(f"sys update {url}v3.update"); m.expect("a new version is on trial"); m.prompt(); m.expect("the new version works"); m.sh("sys; cat x", r"system: v3 in slot a\b(?s:.*)precious")
+    m.type(f"sys update {url}v3.update"); m.expect("a new version is on trial"); m.open(word); m.prompt(); m.expect("the new version works"); m.sh("sys; cat x", r"system: v3 in slot a\b(?s:.*)precious")
     m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
     # The stick again: the system new, the data still there.
     m = Machine("-stick", path("stick"))
     m.expect("only look at it"); m.type("1"); m.expect(r"On it: fridolin loader(?s:.*)data"); m.type("1"); m.expect("on this disk already"); m.type("1")
     m.expect("The system is installed"); m.type(""); m.wait()
-    m = Machine("-again"); m.prompt(); m.sh("sys; sys keys; cat x", r"system: v1 in slot a\b(?s:.*)ch, of us(?s:.*)precious")
+    m = Machine("-again"); m.open(word); m.prompt(); m.sh("sys; sys keys; cat x", r"system: v1 in slot a\b(?s:.*)ch, of us(?s:.*)precious " + mark)
     m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
+    with open(disk, "rb") as f:
+        while b := f.read(1 << 24):
+            # The blocks of its file system are not there, nor what is in the files.
+            if mark.encode() in b or any(b[i:i + 4] == b"FNOD" for i in range(0, len(b), 4096)): sys.exit("INSTALL FAIL: the data can be read on the disk")
+    log.flush()
+    if word in open(path("log")).read() or "correct horse" in open(path("log")).read(): sys.exit("INSTALL FAIL: a password was shown")
 elif part == "bad":
     make("v2", pack=False); make("v3", "panic=2"); make("v4", "broken trial=6"); installed("v2")
     m = Machine("-again"); m.prompt()

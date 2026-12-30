@@ -32,7 +32,7 @@ func installMain() int {
 		fmt.Printf("\nfridolin-os %s\n\nNothing on this computer has been changed.\n\n  1  install it on this computer\n  2  only look at it: a shell. Everything is gone after switching off\n  3  switch off\n  4  another keyboard layout, now %s\n\n", version(), layout)
 		switch ask("> ") {
 		case "1":
-			err := install(ask)
+			err := install(ask, func() (string, error) { return newPassword(os.Stdin, in) })
 			if err == nil {
 				ask("\nThe system is installed. Take the stick out and press Enter: the computer starts anew. ")
 				return 1 // what called us starts anew
@@ -100,7 +100,7 @@ func (d *found) has() string {
 	return strings.Join(l, ", ")
 }
 
-func install(ask func(string) string) error {
+func install(ask func(string) string, secret func() (string, error)) error {
 	l := disks()
 	if len(l) == 0 {
 		return errors.New("no disk is found")
@@ -134,6 +134,7 @@ func install(ask func(string) string) error {
 			return errors.New("nothing was chosen")
 		}
 	}
+	password := ""
 	if !keep {
 		if ask(fmt.Sprintf("\nEverything on %s will be gone for ever. To go on, write ERASE: ", d.name)) != "ERASE" {
 			return errors.New("it was not confirmed")
@@ -142,11 +143,25 @@ func install(ask func(string) string) error {
 			return err
 		}
 	}
-	return put(d, s, system, keep)
+	if !keep {
+		fmt.Print("\nThe data can be encrypted: then nobody can read it who takes the disk, or the\ncomputer. For that, somebody has to type a password here after every start, also\nafter a power cut. Until then nothing runs. Without the password the data is lost.\n\n  1  encrypt it\n  2  do not\n\n")
+		for password == "" {
+			w := ask("> ")
+			if w == "2" {
+				break
+			}
+			if w == "1" {
+				if password, err = secret(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return put(d, s, system, keep, password)
 }
 
 // put writes the system to a disk.
-func put(d found, s *parts.System, system io.Reader, keep bool) error {
+func put(d found, s *parts.System, system io.Reader, keep bool, password string) error {
 	w, _, err := openPart("/dev/" + d.name)
 	if err != nil {
 		return err
@@ -193,6 +208,12 @@ func put(d found, s *parts.System, system io.Reader, keep bool) error {
 		}
 		if _, err := number(w.File, 0x125f); err != nil {
 			return fmt.Errorf("the new partitions are not seen: %w", err)
+		}
+		if err := lock(data, password); err != nil {
+			return fmt.Errorf("the place for the data cannot be encrypted: %w", err)
+		}
+		if password != "" {
+			data += "-clear"
 		}
 		if err := store("format " + data + " erase"); err != nil {
 			return fmt.Errorf("the place for the data cannot be made: %w", err)

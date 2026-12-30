@@ -4,6 +4,7 @@
 //! what was written is safe only after a flush that was asked for after the
 //! write was answered.
 use super::parts;
+use super::sealed::Sealed;
 use super::pci::{r32, Interrupt};
 use super::virtio::{Piece, Place, Queue, Virtio};
 use crate::errno::*;
@@ -152,6 +153,8 @@ struct Whole {
     disk: Arc<dyn Disk>,
     parts: Vec<parts::Found>,
     home: bool, // we were started from it
+    under: Option<Arc<dyn Disk>>, // it is what is behind the encryption of that one
+    locks: u64,                   // the blocks there that are not encrypted
 }
 static DISKS: Mutex<Vec<Whole>> = Mutex::new(Vec::new());
 /// A disk or a partition, with its name and number among the devices, and what it
@@ -178,8 +181,32 @@ pub fn get(minor: u64) -> Option<Known> {
 pub fn ours(name: &str) -> Option<Arc<dyn Disk>> {
     all().into_iter().find(|k| k.ours == name).map(|k| k.disk)
 }
+fn bottom(d: &Arc<dyn Disk>) -> Arc<dyn Disk> {
+    let u = DISKS.lock().iter().find(|w| Arc::ptr_eq(&w.disk, d)).and_then(|w| w.under.clone());
+    u.unwrap_or_else(|| d.clone())
+}
+/// If a disk is encrypted and open: how many blocks before that can still be written.
+pub fn locks(d: &Arc<dyn Disk>) -> Option<u64> {
+    DISKS.lock().iter().find(|w| w.under.as_ref().is_some_and(|u| Arc::ptr_eq(u, d))).map(|w| w.locks)
+}
+/// Makes what is encrypted on a disk, from block `first` on, a disk of its own.
+pub fn unlock(name: &str, d: Arc<dyn Disk>, first: u64, key: &[u8; 64]) -> Res<()> {
+    if locks(&d).is_some() {
+        return Err(EBUSY);
+    }
+    let clear = Sealed::new(d.clone(), first, key).ok_or(EOPNOTSUPP)?;
+    let new = Whole { name: format!("{}-clear", name), disk: clear, parts: Vec::new(), home: false, under: Some(d), locks: first };
+    let mut l = DISKS.lock();
+    // The numbers of those after it must not change.
+    match l.iter().position(|w| w.name == new.name) {
+        Some(i) => l[i] = new,
+        None => l.push(new),
+    }
+    Ok(())
+}
 /// Are these the same, or is one a part of the other?
 pub fn touch(a: &Arc<dyn Disk>, b: &Arc<dyn Disk>) -> bool {
+    let (a, b) = (&bottom(a), &bottom(b));
     Arc::ptr_eq(a, b) || DISKS.lock().iter().any(|d| {
         let part = |x| d.parts.iter().any(|p| Arc::ptr_eq(&p.part, x));
         Arc::ptr_eq(&d.disk, a) && part(b) || Arc::ptr_eq(&d.disk, b) && part(a)
@@ -206,7 +233,7 @@ pub fn add(kind: &str, disk: Arc<dyn Disk>, what: &str) {
     println!("disk {}: {} MB {}", name, disk.blocks() / 256, what);
     let i = {
         let mut l = DISKS.lock();
-        l.push(Whole { name, disk, parts: Vec::new(), home: false });
+        l.push(Whole { name, disk, parts: Vec::new(), home: false, under: None, locks: 0 });
         l.len() - 1
     };
     let _ = look_again(16 * i as u64);
@@ -406,7 +433,8 @@ impl Ops for Raw {
         self.each(off, buf, false)
     }
     fn write(&self, _: &File, buf: &mut Buf, off: u64) -> Res {
-        if crate::fs::store::control::uses(&self.0) || crate::fs::image::uses(&self.0) {
+        let head = locks(&self.0).is_some_and(|n| off.checked_add(buf.left() as u64).is_some_and(|e| e <= n * PAGE as u64));
+        if !head && (locks(&self.0).is_some() || crate::fs::store::control::uses(&self.0) || crate::fs::image::uses(&self.0)) {
             return Err(EBUSY);
         }
         self.each(off, buf, true)
