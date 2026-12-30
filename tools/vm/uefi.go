@@ -43,6 +43,11 @@ func startsFrom(disks []string, line string) error {
 		if p.Kind == parts.KindState {
 			// What is said twice counts the first time, and the system says this itself.
 			line = strings.TrimPrefix(line, "init=/sbin/init")
+			for _, w := range strings.Fields(parts.ReadOptions(io.NewSectionReader(f, p.Start, p.Length))) {
+				if strings.HasPrefix(w, "keys=") {
+					line += " " + w // chosen in the machine
+				}
+			}
 			return parts.WriteOptions(io.NewOffsetWriter(f, p.Start), strings.TrimSpace(line))
 		}
 	}

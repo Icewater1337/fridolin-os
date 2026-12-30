@@ -116,7 +116,7 @@ impl Tty {
         let c = proc::cred();
         let size = match crate::option("term").and_then(|s| s.split_once('x')) {
             Some((c, r)) if number < 0 => [r.parse().unwrap_or(24), c.parse().unwrap_or(80), 0, 0],
-            _ if number < 0 => [24, 80, 0, 0],
+            _ if number < 0 => crate::screen::size().map_or([24, 80, 0, 0], |(c, r)| [r, c, 0, 0]),
             _ => [0; 4],
         };
         Arc::new(Tty {
@@ -172,8 +172,8 @@ impl Tty {
     fn emit(&self, s: &mut State, b: &[u8]) {
         let mut put = |x: &[u8]| {
             if self.number < 0 {
-                x.iter().for_each(|c| crate::arch::console_put(*c));
-                crate::arch::console_flush();
+                x.iter().for_each(|c| crate::print::put(*c));
+                crate::print::flush();
             } else if s.master {
                 s.out.push(x);
             }
@@ -613,7 +613,20 @@ impl Tty {
         Ok(0)
     }
 }
-/// A byte from the serial port.
+/// Was the last key one of this computer's own? At first: is there no serial line?
+static HERE: crate::sync::Var<Option<bool>> = crate::sync::Var::new(None);
+pub fn at_screen() -> bool {
+    HERE.get().unwrap_or(!crate::arch::has_serial())
+}
+/// A byte from the serial line.
+pub fn serial_input(b: u8) {
+    HERE.set(Some(false));
+    console_input(b);
+}
+pub fn key_input(b: &[u8]) {
+    HERE.set(Some(true));
+    b.iter().for_each(|b| console_input(*b));
+}
 pub fn console_input(b: u8) {
     let _all = crate::mm::frame::no_charge();
     let c = CONSOLE.lock().clone();

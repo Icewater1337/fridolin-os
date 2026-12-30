@@ -75,13 +75,13 @@ if part == "stick":
     m.expect("fridolin-os v1, from a stick\n"); m.expect("only look at it"); m.type("1")
     m.expect(r"  1  \w+, 3 GB\. On it: nothing that is known here"); m.type("1")
     m.expect("write ERASE"); m.type("erase"); m.expect("Not installed: it was not confirmed")
-    m.expect("only look at it"); m.type("2"); m.prompt(); m.sh("ls /data /dev/ours | wc -l; mount | grep -c ' /data '", "\n0\n"); m.type("exit")
+    m.expect("only look at it"); m.type("4"); m.expect("us, uk, de, ch"); m.type("fr"); m.expect("none of them"); m.type("4"); m.expect("Which one"); m.type("de"); m.expect("layout, now de"); m.type("2"); m.prompt(); m.sh("ls /data /dev/ours | wc -l; mount | grep -c ' /data '", "\n0\n"); m.type("exit")
     m.expect("only look at it"); m.type("1"); m.expect("On which"); m.type("1"); m.expect("write ERASE"); m.type("ERASE")
     m.expect("version v1: 100 %"); m.expect("The system is installed"); m.type(""); m.wait()
 
     # From the disk now.
     m = Machine("-again")
-    m.prompt(); m.sh("sys", r"system: v1 in slot a\b(?s:.*)data: on the disk \S+5\n"); m.sh("cat /proc/cmdline", "slot=a disk=[0-9a-f]{32}")
+    m.prompt(); m.sh("sys", r"system: v1 in slot a\b(?s:.*)data: on the disk \S+5\n"); m.sh("sys keys; sys keys fr; sys keys ch", "de, of us, (?s:.*)there are the layouts"); m.sh("cat /proc/cmdline", "slot=a disk=[0-9a-f]{32}")
     m.sh("echo precious > /data/root/x; mkdir -p /data/system; for i in 1 2 3; do sys update " + url + "v2.update later; echo $? again; done", "knows no key(?s:.*)1 again")
     m.sh(f"echo {key} > /data/system/update-keys; sys update {url}nothing", "404")
     m.sh(f"sys update {url}damaged.update; echo status $?", r"sys: (?s:.*)status 1")
@@ -95,7 +95,7 @@ if part == "stick":
     m = Machine("-stick", path("stick"))
     m.expect("only look at it"); m.type("1"); m.expect(r"On it: fridolin loader(?s:.*)data"); m.type("1"); m.expect("on this disk already"); m.type("1")
     m.expect("The system is installed"); m.type(""); m.wait()
-    m = Machine("-again"); m.prompt(); m.sh("sys; cat x", r"system: v1 in slot a\b(?s:.*)precious")
+    m = Machine("-again"); m.prompt(); m.sh("sys; sys keys; cat x", r"system: v1 in slot a\b(?s:.*)ch, of us(?s:.*)precious")
     m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
 elif part == "bad":
     make("v2", pack=False); make("v3", "panic=2"); make("v4", "broken trial=6"); installed("v2")

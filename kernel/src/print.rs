@@ -6,14 +6,23 @@ const ROOM: usize = 64 << 10;
 static KEPT: Global<[u8; ROOM]> = Global::new([0; ROOM]);
 static COUNT: Var<usize> = Var::new(0); // bytes since the start
 
+/// To everybody who sits at this computer.
+pub fn put(b: u8) {
+    crate::arch::console_put(b);
+    crate::screen::put(b);
+}
+pub fn flush() {
+    crate::arch::console_flush();
+    crate::screen::flush();
+}
 struct Out;
 impl Write for Out {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
             if b == b'\n' {
-                crate::arch::console_put(b'\r');
+                put(b'\r');
             }
-            crate::arch::console_put(b);
+            put(b);
             KEPT.get()[COUNT.get() % ROOM] = b;
             COUNT.set(COUNT.get() + 1);
         }
@@ -22,7 +31,7 @@ impl Write for Out {
 }
 pub fn print(a: fmt::Arguments) {
     let _ = Out.write_fmt(a);
-    crate::arch::console_flush();
+    flush();
 }
 /// The end of what was said, up to `most` bytes.
 pub fn kept(most: usize) -> alloc::vec::Vec<u8> {

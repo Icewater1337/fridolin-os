@@ -26,6 +26,7 @@ type step struct {
 	seconds, cpus int
 	disk          string // none, "disk" or "cutdisk"
 	options       string // for the kernel
+	chip          string // of the network card
 	mem           string
 	far           bool // a second machine at the other end of a cable
 	machines      bool // it starts virtual machines of its own
@@ -62,7 +63,7 @@ func main() {
 			fail(fmt.Errorf("steps.txt: %s: %w", w[0], err))
 		}
 		if len(only) == 0 || slices.Contains(only, w[0]) {
-			own, disk, options, size, far, here, machines := *cpus, "", *more, *mem, false, true, false
+			own, disk, options, size, far, here, machines, chip := *cpus, "", *more, *mem, false, true, false, ""
 			for ; len(w) > 2; w = append(w[:2], w[3:]...) {
 				if c, ok := strings.CutPrefix(w[2], "cpus="); ok {
 					if own, err = strconv.Atoi(c); err != nil {
@@ -72,6 +73,8 @@ func main() {
 					options += " " + o
 				} else if m, ok := strings.CutPrefix(w[2], "mem="); ok {
 					size = m
+				} else if c, ok := strings.CutPrefix(w[2], "chip="); ok {
+					chip = c
 				} else if w[2] == "amd64" || w[2] == "arm64" {
 					here = w[2] == *arch
 				} else if w[2] == "machines" {
@@ -89,7 +92,7 @@ func main() {
 			}
 			// Shortly before its time is up, it says what everybody is doing.
 			options += " dump=" + strconv.Itoa(max(n-8, 5))
-			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, size, far, machines})
+			steps = append(steps, step{w[0], strings.Join(w[2:], " "), n, own, disk, options, chip, size, far, machines})
 		}
 	}
 	if len(steps) == 0 {
@@ -141,6 +144,9 @@ func main() {
 			}
 			if s.machines {
 				args = append(args, "-machines")
+			}
+			if s.chip != "" {
+				args = append(args, "-chip", s.chip)
 			}
 			if s.far {
 				args = append(args, "-cable", "perfect", "-peer", "python3 /tests/net.py far")

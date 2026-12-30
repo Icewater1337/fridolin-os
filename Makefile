@@ -69,8 +69,8 @@ key: out/mkimage
 
 # A system with little in it, for the checks that install and update.
 SPARE = usr/local/bin/node,usr/local/bin/claude,usr/local/lib,usr/local/include,usr/local/share,usr/share,usr/lib/python3.11,usr/lib/git-core,usr/lib/node_modules,usr/bin/gh,usr/bin/rg,usr/bin/perl,usr/bin/git,usr/bin/python3.11,var/lib,opt
-out/small-$(ARCH).img: out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(shell find image/files -type f)
-	@out/mkimage -o $@ -drop $(DROP),$(SPARE) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE)
+out/small-$(ARCH).img: tests/picture.sh out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(shell find image/files -type f)
+	@out/mkimage -o $@ -drop $(DROP),$(SPARE) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) tests/picture.sh=/tests/picture.sh
 # And what goes onto a stick.
 out/%-$(ARCH).stick: out/%-$(ARCH).fos out/loader-$(ARCH).efi
 	@out/mkimage -stick out/loader-$(ARCH).efi -o $@ $<
@@ -80,7 +80,7 @@ out/%-$(ARCH).disk0: out/%-$(ARCH).fos out/loader-$(ARCH).efi
 	@out/mkimage -disk out/loader-$(ARCH).efi -size $(DISK) -o $@ $<
 DISK = 8
 
-out/vm: tools/vm/cut.go tools/vm/cable.go $(wildcard parts/*.go)
+out/vm: $(wildcard tools/vm/*.go parts/*.go)
 out/mkimage: $(wildcard tools/mkimage/*.go parts/*.go)
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
@@ -186,4 +186,4 @@ lint:
 # Large, and used again.
 .SECONDARY:
 FORCE:
-.PHONY: all system fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE
+.PHONY: all key system fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE

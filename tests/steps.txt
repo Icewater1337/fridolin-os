@@ -2,6 +2,7 @@
 # Each runs in a virtual machine of its own; exit status 0 is a pass.
 # "cpus=N" gives the machine that many processors, whatever is usual.
 # "disk" gives it an empty disk, "cutdisk" one whose power can be cut.
+# "chip=X" gives it that network card instead of the virtual one.
 # "far" adds a second machine at the other end of a bad network cable.
 # "kernel:X" starts the kernel with option X; "mem=X" is for its memory.
 # "host:" marks one that starts the system itself, from outside.
@@ -29,6 +30,9 @@ net-habits     150   far mem=1G python3 /tests/net.py habits
 net-corners    150   far mem=1G python3 /tests/net.py corners
 net-noise      120   far mem=1G python3 /tests/net.py noise45
 net-speed      150   far mem=1G python3 /tests/net.py speed
+chip-habits    150   chip=igb far mem=1G python3 /tests/net.py habits
+chip-noise     120   chip=igb far mem=1G python3 /tests/net.py noise45
+chip-speed     150   chip=igb far mem=1G python3 /tests/net.py speed
 net-world      170   host: tests/world.sh @ARCH@
 rights          60   python3 /tests/rights.py
 odd             60   python3 /tests/odd.py
@@ -46,9 +50,10 @@ greedy-crowd   240   mem=3G python3 /tests/greedy.py crowd
 greedy-crowded 240   mem=4G python3 /tests/greedy.py crowded
 walls          240   mem=4G cpus=4 python3 /tests/walls.py 30
 system         220   host: tests/system.sh @ARCH@
-install        240   host: python3 tests/install.py @ARCH@ stick nvme 4096
-update-bad     240   host: python3 tests/install.py @ARCH@ bad virtio 512
-update-cuts    240   host: python3 tests/install.py @ARCH@ cuts nvme 512
+install        240   amd64 host: python3 tests/install.py @ARCH@ stick nvme 4096
+update-bad     240   amd64 host: python3 tests/install.py @ARCH@ bad virtio 512
+update-cuts    240   amd64 host: python3 tests/install.py @ARCH@ cuts nvme 512
+screen         120   amd64 host: python3 tests/screen.py @ARCH@
 typing          90   python3 /tests/keyboard.py
 console        240   host: python3 tests/console.py @ARCH@
 git            100   /tests/git.sh

@@ -20,6 +20,7 @@ pub const SIGKILL: i32 = 9;
 pub const SIGSEGV: i32 = 11;
 pub const SIGPIPE: i32 = 13;
 pub const SIGALRM: i32 = 14;
+#[cfg(target_arch = "x86_64")]
 pub const SIGTERM: i32 = 15;
 pub const SIGXFSZ: i32 = 25;
 pub const SIGVTALRM: i32 = 26;

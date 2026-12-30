@@ -73,6 +73,9 @@ func main() {
 	nvme := flag.Bool("nvme", false, "the disks are fast ones (NVMe), not virtual ones")
 	sector := flag.Int("sector", 512, "bytes in a sector of the disks")
 	stick := flag.String("stick", "", "with -uefi: a file to put in as a USB stick; the machine starts from it")
+	screen := flag.Bool("screen", false, "with -uefi: a screen; -monitor takes pictures of it, with: screendump FILE")
+	chip := flag.String("chip", "virtio-net-pci", "the kind of the network card; igb is a real one of Intel's")
+	keys := flag.Bool("keys", false, "a USB keyboard behind a USB hub; -monitor types on it, with: sendkey KEY")
 	again := flag.Bool("again", false, "the machine may start anew by itself; else that ends it")
 	flag.Parse()
 
@@ -141,7 +144,7 @@ func main() {
 	args = append(args, "-device", "virtio-rng-pci")
 	common, at := len(args), slices.Index(args, line)
 	// No start over the network: that would only cost time.
-	nic := "virtio-net-pci,netdev=n0,romfile="
+	nic := *chip + ",netdev=n0,romfile="
 	netdev := func(id, what string) []string {
 		kind, rest, _ := strings.Cut(what, ",")
 		return []string{"-netdev", strings.TrimSuffix(kind+",id="+id+","+rest, ",")}
@@ -207,6 +210,15 @@ func main() {
 		bin, machine = "qemu-system-aarch64", []string{"-M", "virt,gic-version=3"}
 	}
 	args = append(args, machine...)
+	if *screen {
+		args = append(args, "-device", "VGA")
+	}
+	if *keys {
+		if *stick == "" {
+			args = append(args, "-device", "qemu-xhci")
+		}
+		args = append(args, "-device", "usb-hub,port=1,id=hub", "-device", "usb-kbd,port=1.2,id=keyboard")
+	}
 	if *uefi {
 		args[at] = "-nodefaults" // that was only the place of the options
 	}

@@ -14,7 +14,7 @@ mod machine;
 pub mod pte;
 mod sig;
 pub use calls::{call_number, epoll_event, epoll_event_from, stat_bytes, EPOLL_EVENT_SIZE, O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
-pub use machine::{clocks_init, console_flush, console_put, cpuinfo, cycles, enable_line, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
+pub use machine::{has_serial, clocks_init, console_flush, console_put, cpuinfo, cycles, enable_line, hardware_random, hwcaps, idle, irq_off, now, power_off, restart, set_timer, stop_others, wall_clock};
 pub use sig::{pop_signal, push_signal, RED_ZONE};
 
 use super::{PhysAddr, USER_TOP};
@@ -545,6 +545,10 @@ pub fn map_device(pa: usize, len: usize) -> usize {
     unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
     phys_to_virt(pa)
 }
+/// No screen there yet.
+pub fn map_picture(pa: usize, len: usize) -> usize {
+    map_device(pa, len)
+}
 /// One plain instruction each: a virtual machine has to be able to see from
 /// it what is meant.
 #[inline]
@@ -766,8 +770,15 @@ pub fn min_signal_stack() -> usize {
     4720
 }
 pub fn backtrace() {
-    let mut fp: usize;
+    let fp: usize;
     unsafe { asm!("mov {}, x29", out(reg) fp) };
+    calls(fp);
+}
+/// The same for a thread that does not run: where it was switched away.
+pub fn backtrace_of(t: &Thread) {
+    calls(t.ksp.get() + 80);
+}
+fn calls(mut fp: usize) {
     print!("calls:");
     for _ in 0..24 {
         if fp < DIRECT || fp % 8 != 0 {

@@ -28,7 +28,8 @@ func installMain() int {
 		return strings.TrimSpace(s)
 	}
 	for {
-		fmt.Printf("\nfridolin-os %s\n\nNothing on this computer has been changed.\n\n  1  install it on this computer\n  2  only look at it: a shell. Everything is gone after switching off\n  3  switch off\n\n", version())
+		layout, all := layouts()
+		fmt.Printf("\nfridolin-os %s\n\nNothing on this computer has been changed.\n\n  1  install it on this computer\n  2  only look at it: a shell. Everything is gone after switching off\n  3  switch off\n  4  another keyboard layout, now %s\n\n", version(), layout)
 		switch ask("> ") {
 		case "1":
 			err := install(ask)
@@ -41,6 +42,10 @@ func installMain() int {
 			return 2
 		case "3":
 			return 0
+		case "4":
+			if os.WriteFile("/dev/keys", []byte(ask("\nWhich one: "+strings.Join(all, ", ")+"? ")), 0) != nil {
+				fmt.Println("That is none of them.")
+			}
 		}
 	}
 }
@@ -199,6 +204,11 @@ func put(d found, s *parts.System, system io.Reader, keep bool) error {
 	}
 	if err := parts.WriteState(into(state), parts.State{Number: 1, Trial: -1, Failed: -1}); err != nil {
 		return err
+	}
+	if layout, all := layouts(); len(all) > 0 && !(keep && layout == all[0]) {
+		if err := setOption(into(state), "keys", layout); err != nil {
+			return err
+		}
 	}
 	if _, err := parts.PutSystem(into(slot), system, parts.Rules{Arch: archNumber(), Room: slot.Length, Unsigned: true, Tell: progress()}); err != nil {
 		return err

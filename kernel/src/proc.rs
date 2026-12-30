@@ -422,10 +422,10 @@ pub const PID_MAX: i32 = 4_194_304;
 pub fn thread(tid: i32) -> Option<Arc<Thread>> {
     any_thread(tid).filter(|t| cell::sees(&t.proc))
 }
-/// The first program ends everything in order.
-pub fn power_button() {
+/// The first program ends everything in order: on SIGTERM for good, on SIGINT to start anew.
+pub fn ask_first(signo: i32) {
     if let Some(p) = process(1) {
-        signal::to_process(&p, signal::Info::kernel(signal::SIGTERM));
+        signal::to_process(&p, signal::Info::kernel(signo));
     }
 }
 pub fn process(pid: i32) -> Option<Arc<Process>> {
@@ -555,7 +555,7 @@ fn new_thread(tid: i32, proc: Arc<Process>, like: Option<&Thread>) -> Res<Thread
         sig: Mutex::new(signal::Own::new(like.map_or(0, |t| t.sig.lock().mask))),
         attention: Var::new(false),
         dying: Var::new(false),
-            ending: Var::new(false),
+        ending: Var::new(false),
         code: Var::new(0),
         clear_tid: Var::new(0),
         robust: Var::new(0),

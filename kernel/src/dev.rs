@@ -1,9 +1,12 @@
 //! Devices, and /dev with the small ones.
 pub mod disk;
+mod intel;
+mod keys;
 pub mod net;
 mod nvme;
 mod parts;
 pub mod pci;
+mod usb;
 pub mod virtio;
 pub mod wire;
 
@@ -17,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The small devices, those that are nobody's first: a cell gets only them.
-const SMALL: [(&str, u64, u64); 15] = [
+const SMALL: [(&str, u64, u64); 16] = [
     ("null", 1, 3),
     ("zero", 1, 5),
     ("full", 1, 7),
@@ -33,6 +36,7 @@ const SMALL: [(&str, u64, u64); 15] = [
     ("image", 10, 203),
     ("wire", 10, 204),
     ("system", 10, 205),
+    ("keys", 10, 206),
 ];
 const NOBODYS: usize = 7;
 /// Makes the names in a /dev.
@@ -77,16 +81,20 @@ pub fn populate(dev: &Spot) {
 /// Finds the machine's devices. Before the other processors start: they get to
 /// know the devices' memory by then.
 pub fn start() {
+    keys::start();
     let (mut virtual_ones, mut others) = (virtio::in_buckets(), Vec::new());
     for d in if crate::arch::inside() { Vec::new() } else { pci::find() } {
         match virtio::on_pci(d) {
             Ok(v) => virtual_ones.push(v),
-            Err(d) => others.push(d),
+            Err(d) => others.push(*d),
         }
     }
     for d in others {
         let r = match d.class >> 8 {
             0x0108 if d.class & 0xff == 2 => nvme::start(&d),
+            0x0c03 => usb::start(&d),
+            0x0200 if intel::known(&d) => intel::start(&d),
+            0x0200 => Err("no driver for this network card"),
             _ => Ok(()),
         };
         if let Err(e) = r {
@@ -103,6 +111,7 @@ pub fn start() {
         }
     }
 }
+pub use usb::watch;
 pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
     if crate::cell::here() != 0 && !SMALL[..NOBODYS].iter().any(|(_, major, minor)| rdev == major << 8 | minor) {
         return Err(EACCES);
@@ -119,6 +128,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         (10, 202) => return crate::arch::bucket::open(),
         (10, 203) => Arc::new(fs::image::Whole),
         (10, 205) => return fs::image::system(),
+        (10, 206) => Arc::new(keys::Choice),
         (10, 204) => return wire::open(),
         _ => return Err(ENXIO),
     })

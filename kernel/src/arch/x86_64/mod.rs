@@ -247,6 +247,11 @@ unsafe fn features() {
         wrmsr(0xc000_0080, rdmsr(0xc000_0080) | 1 << 21);
     }
     x86_fast_rep = (!hv && l7[1] & 1 << 9 != 0) as u8;
+    if !inside() {
+        // The kinds of memory that page tables can name: the usual ones, and as the
+        // fifth "write combining" for the screen.
+        wrmsr(0x277, 0x0007_0401_0007_0406);
+    }
     let mut cr4: usize;
     asm!("mov {}, cr4", out(reg) cr4);
     assert!(cpuid(1, 0)[2] & 1 << 26 != 0, "this processor has no XSAVE; in QEMU use -cpu max or -cpu host");
@@ -789,11 +794,18 @@ extern "C" fn x86_start(info: usize) -> ! {
 /// The devices' memory at `pa`, for the kernel. Only while the kernel starts:
 /// what programs share of its tables is copied from here.
 pub fn map_device(pa: usize, len: usize) -> usize {
+    map(pa, len, pte::Kernel::Device)
+}
+/// Memory of a picture: writes to it are collected on the way.
+pub fn map_picture(pa: usize, len: usize) -> usize {
+    map(pa, len, pte::Kernel::Picture)
+}
+fn map(pa: usize, len: usize, how: pte::Kernel) -> usize {
     const BIG: usize = 2 << 20;
     let start = pa & !(BIG - 1);
     let end = (pa + len).next_multiple_of(BIG);
     let pt = ROOT.get().as_ref().expect("page tables");
-    pt.map_kernel(DIRECT + start, start, end - start, pte::Kernel::Device);
+    pt.map_kernel(DIRECT + start, start, end - start, how);
     unsafe { asm!("mov {t}, cr4", "xor {t}, 0x80", "mov cr4, {t}", "xor {t}, 0x80", "mov cr4, {t}", t = out(reg) _) };
     phys_to_virt(pa)
 }
@@ -935,8 +947,15 @@ pub fn min_signal_stack() -> usize {
     XSIZE.get() + 1024
 }
 pub fn backtrace() {
-    let mut bp: usize;
+    let bp: usize;
     unsafe { asm!("mov {}, rbp", out(reg) bp) };
+    calls(bp);
+}
+/// The same for a thread that does not run: where it was switched away.
+pub fn backtrace_of(t: &Thread) {
+    calls(t.ksp.get() + 40);
+}
+fn calls(mut bp: usize) {
     print!("calls:");
     for _ in 0..24 {
         if bp < DIRECT || bp % 8 != 0 {

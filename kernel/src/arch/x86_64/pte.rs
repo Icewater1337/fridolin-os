@@ -19,6 +19,7 @@ pub enum Kernel {
     Const,
     Data,
     Device,
+    Picture,
 }
 #[inline]
 pub fn present(e: u64) -> bool {
@@ -59,5 +60,8 @@ pub fn kernel(pa: PhysAddr, k: Kernel, big: bool) -> u64 {
             Kernel::Const => NX,
             Kernel::Data => NX | RW,
             Kernel::Device => NX | RW | UNCACHED,
+            // The fifth kind of memory in the table that features() sets: writes are
+            // collected. Only in large pages, where the bit for that is this one.
+            Kernel::Picture => NX | RW | 1 << 12,
         }
 }

@@ -18,6 +18,7 @@ mod net;
 mod proc;
 mod random;
 mod sched;
+mod screen;
 mod signal;
 mod smp;
 mod sync;
@@ -41,6 +42,7 @@ pub static CMDLINE: sync::Global<alloc::string::String> = sync::Global::new(allo
 /// Called by the processor's start code once memory works.
 pub fn start(boot: Boot) -> ! {
     *CMDLINE.get() = boot.cmdline;
+    screen::start();
     println!("fridolin-os kernel {} ({})", env!("CARGO_PKG_VERSION"), arch::NAME);
     println!("memory: {} MB free, program image: {} MB", mm::frame::free_pages() / 256, boot.image.len() >> 20);
     time::init();
@@ -59,6 +61,7 @@ pub fn start(boot: Boot) -> ! {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Break)));
     }
     smp::STAY.set(option("stay").and_then(|n| n.parse().ok()).unwrap_or(0));
+    screen::AT_ONCE.set(false);
     let n = option("cpus").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     sched::run(arch::cpu_count().min(n).clamp(1, smp::MAX));
 }
@@ -73,6 +76,7 @@ impl time::Alarm for Dump {
             println!("processor {}: thread {}, idle {} ms, waited {} ms for the lock", c.id.get(), c.current.get().as_ref().map_or(0, |t| t.tid.get()), ms(sched::idle_ns(c)), ms(c.queued_ns.get()));
         }
         arch::bucket::tell();
+        print!("{}", cell::list());
         for p in proc::every() {
             let threads = p.threads.lock().clone();
             for t in threads {
@@ -86,6 +90,13 @@ impl time::Alarm for Dump {
                     arch::call_number(t.last_call.get()),
                     a[0], a[1], a[2], a[3]
                 );
+                // One that ends and still sleeps waits for something of the kernel's own.
+                if t.dying.get() && t.cpu.get().is_none() {
+                    arch::backtrace_of(&t);
+                }
+            }
+            if p.threads.lock().is_empty() && p.status.get().is_none() {
+                println!("{:5} without a thread", p.pid);
             }
         }
         time::add(time::now() + self.0 * 1_000_000_000, time::What::Ring(self));
@@ -115,6 +126,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         }
     }
     arch::stop_others();
+    screen::AT_ONCE.set(true);
     println!("\nKERNEL PANIC on processor {}: {}", smp::me().id.get(), info);
     if let Some(t) = sched::try_current() {
         println!("in thread {} ({}), system call {}", t.tid.get(), alloc::string::String::from_utf8_lossy(&t.name.get()), t.last_call.get());

@@ -380,6 +380,7 @@ fn signal_timers(t: &proc::Thread) {
 
 /// The first program of the system, named by `init=` on the command line.
 pub fn init(f: &mut TrapFrame) {
+    crate::dev::watch(); // the first moment at which threads can be made
     let path = crate::option("init").unwrap_or("/sbin/init");
     let mut argv = vec![path.as_bytes().to_vec()];
     if let Some(a) = crate::option("args") {

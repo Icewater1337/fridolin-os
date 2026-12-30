@@ -75,8 +75,8 @@ func main() {
 		go listen()
 		go proveWell()
 		term := make(chan os.Signal, 1)
-		signal.Notify(term, syscall.SIGTERM)
-		go func() { <-term; shutDown(0, false) }()
+		signal.Notify(term, syscall.SIGTERM, syscall.SIGINT)
+		go func() { shutDown(0, <-term == syscall.SIGINT) }()
 	}
 	if _, err := os.Stat(home); err != nil {
 		home = "/"

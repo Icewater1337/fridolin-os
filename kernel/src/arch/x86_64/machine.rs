@@ -31,6 +31,9 @@ unsafe fn inb(p: u16) -> u8 {
 
 /// Many computers have no serial port.
 static SERIAL: Var<bool> = Var::new(false);
+pub fn has_serial() -> bool {
+    inside() || SERIAL.get()
+}
 pub fn serial_init() {
     if inside() {
         return;
@@ -79,7 +82,7 @@ pub fn console_flush() {
 pub fn serial_interrupt() {
     unsafe {
         while SERIAL.get() && inb(COM1 + 5) & 1 != 0 {
-            crate::tty::console_input(inb(COM1));
+            crate::tty::serial_input(inb(COM1));
         }
     }
 }
@@ -354,7 +357,7 @@ impl crate::time::Alarm for Button {
     fn ring(self: alloc::sync::Arc<Self>) {
         if self.0.pressed() {
             println!("the power button was pressed");
-            crate::proc::power_button();
+            crate::proc::ask_first(crate::signal::SIGTERM);
         }
         crate::time::add(now() + 500_000_000, crate::time::What::Ring(self));
     }

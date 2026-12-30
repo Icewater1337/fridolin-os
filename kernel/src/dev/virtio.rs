@@ -5,6 +5,7 @@ use super::pci::{self, r16, r32, r8, w16, w32, w8, Device, Interrupt};
 use crate::arch;
 use crate::mm::frame::Frame;
 use crate::sync::Var;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering::SeqCst};
@@ -32,11 +33,11 @@ pub fn in_buckets() -> Vec<Place> {
     (0..16).filter(|_| arch::inside()).filter_map(in_bucket).collect()
 }
 /// Gives a device back that is none of these.
-pub fn on_pci(d: Device) -> Result<Place, Device> {
+pub fn on_pci(d: Device) -> Result<Place, Box<Device>> {
     let kind = match d.kind {
         (0x1af4, p @ 0x1040..=0x107f) => p - 0x1040,
         (0x1af4, 0x1000..=0x103f) => d.sub,
-        _ => return Err(d),
+        _ => return Err(Box::new(d)),
     };
     let (mut parts, mut step) = ([0; 5], 0);
     for c in d.caps(9) {
