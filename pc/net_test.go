@@ -160,13 +160,48 @@ func TestStreams(t *testing.T) {
 		if lost == 0 {
 			for _, n := range []*Net{a, b} {
 				n.mu.Lock()
-				if len(n.conns) != 0 {
-					t.Errorf("%d connections are left", len(n.conns))
+				for _, c := range n.conns {
+					if !c.ended.Load() {
+						t.Error("a connection is left")
+					}
 				}
 				n.mu.Unlock()
 			}
 		}
 	}
+}
+
+// Who reads slowly gets everything too, also when the other side has closed long ago and
+// knows the connection no more.
+func TestSlowEnd(t *testing.T) {
+	far := make(chan Stream, 1)
+	a, _ := cable(t, 0, world{dial: func(string, netip.AddrPort) (Stream, error) {
+		x, y := twoSides()
+		far <- y
+		return slowly{x}, nil
+	}})
+	mine, theirs := twoSides()
+	within(t, 30*time.Second, "to move bytes", func() {
+		if err := a.Connect(80, theirs, func() {}); err != nil {
+			t.Error(err)
+			return
+		}
+		other := <-far
+		other.CloseWrite()
+		want := content(900_000) // less than fits on the way
+		mine.Write(want)
+		mine.CloseWrite()
+		if got, _ := io.ReadAll(other); !bytes.Equal(got, want) {
+			t.Errorf("%d bytes arrived instead of %d, or others", len(got), len(want))
+		}
+	})
+}
+
+type slowly struct{ Stream }
+
+func (s slowly) Write(b []byte) (int, error) {
+	time.Sleep(100 * time.Microsecond)
+	return s.Stream.Write(b)
 }
 
 func TestRefused(t *testing.T) {

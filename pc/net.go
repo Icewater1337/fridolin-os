@@ -4,8 +4,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"maps"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,7 +53,8 @@ const (
 	netSegment = 1460
 	netRoom    = 1 << 20 // bytes on their way in each direction of a connection
 	netScale   = 5
-	netMost    = 1024 // connections
+	netMost    = 1024            // connections
+	netLinger  = 3 * time.Second // after its end a connection is still known
 	netFlows   = 256
 	netQuiet   = 60 * time.Second // then a way for UDP is closed
 )
@@ -368,6 +371,8 @@ type conn struct {
 	s      Stream
 	up     bool // both sides know each other
 	dead   bool
+	done   bool        // dead, as both have said and heard all
+	ended  atomic.Bool // dead, for those who hold n.mu: c.mu comes before that
 
 	// From the machine to the outside.
 	want   uint32 // the next byte
@@ -404,7 +409,7 @@ func (n *Net) tcp(to [4]byte, b []byte) {
 	n.mu.Lock()
 	c := n.conns[f]
 	fresh := false
-	if c == nil && flags&(tcpSyn|tcpAck|tcpRst) == tcpSyn && len(n.conns) < netMost {
+	if flags&(tcpSyn|tcpAck|tcpRst) == tcpSyn && (c == nil || c.ended.Load()) && n.more() {
 		c = n.newConn(f)
 		fresh = true
 	}
@@ -518,7 +523,7 @@ func (n *Net) Connect(port uint16, s Stream, hello func()) error {
 	for range 1000 {
 		n.next = max(n.next+1, 40000)
 		f := flow{port, n.next, routerAt}
-		if n.conns[f] == nil && len(n.conns) < netMost {
+		if n.conns[f] == nil && n.more() {
 			c = n.newConn(f)
 			break
 		}
@@ -543,26 +548,46 @@ func (n *Net) Connect(port uint16, s Stream, hello func()) error {
 	return nil
 }
 
-// gone forgets it. With c.mu held.
+// more says whether there may be another one. With n.mu held.
+func (n *Net) more() bool {
+	if len(n.conns) >= netMost {
+		maps.DeleteFunc(n.conns, func(_ flow, c *conn) bool { return c.ended.Load() })
+	}
+	return len(n.conns) < netMost
+}
+
+// gone ends it. With c.mu held. One that ended as it should is known for a little while
+// longer: the machine may still tell of its room, and would throw away what it has not
+// read yet if it heard then that there is no such connection.
 func (c *conn) gone() {
 	if c.dead {
 		return
 	}
 	c.dead = true
+	c.ended.Store(true)
 	c.change.Broadcast()
 	if c.timer != nil {
 		c.timer.Stop()
 	}
-	s := c.s
-	go func() {
-		if s != nil {
-			s.Close()
-		}
+	s, done := c.s, c.done
+	c.out, c.sent = nil, 0
+	forget := func() {
 		c.n.mu.Lock()
 		if c.n.conns[c.f] == c {
 			delete(c.n.conns, c.f)
 		}
 		c.n.mu.Unlock()
+	}
+	if done {
+		time.AfterFunc(netLinger, forget)
+	}
+	go func() {
+		if s != nil {
+			s.Close()
+		}
+		if !done {
+			forget()
+		}
 	}()
 }
 
@@ -604,9 +629,21 @@ func (c *conn) take(seq, ack uint32, flags byte, window int, data, options []byt
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.dead {
+		if c.done && flags&tcpRst == 0 && (len(data) > 0 || flags&tcpFin != 0) {
+			c.n.segment(c.f, c.first+1, c.want, tcpAck, c.window(), nil, nil, false) // it has not heard us
+		}
 		return
 	}
 	if flags&tcpRst != 0 {
+		if c.inOver && c.finSent {
+			// It said all, we have all, and it has forgotten us. What is still here goes out.
+			c.first += uint32(len(c.out))
+			c.out, c.sent, c.finGot = nil, 0, true
+			c.change.Broadcast()
+			c.watch()
+			c.finished()
+			return
+		}
 		if c.f.at == routerAt && !c.up || seq-c.want < netRoom {
 			c.gone()
 		}
@@ -700,7 +737,8 @@ func (c *conn) confirmed(ack uint32, room int) {
 
 // finished: both have said all, and heard it.
 func (c *conn) finished() {
-	if c.inOver && c.finGot && len(c.in) == 0 {
+	if c.inOver && c.finGot && len(c.in) == 0 && !c.dead {
+		c.done = true
 		c.gone()
 	}
 }
@@ -748,7 +786,7 @@ func (c *conn) toOutside() {
 		c.mu.Lock()
 		c.in = c.in[1:]
 		c.inside -= len(b)
-		if c.told >= 0 && c.told < netRoom/2 && netRoom-c.inside >= netRoom/2 || c.told < 0 && c.inside == 0 {
+		if !c.inOver && (c.told >= 0 && c.told < netRoom/2 && netRoom-c.inside >= netRoom/2 || c.told < 0 && c.inside == 0) {
 			c.n.segment(c.f, c.first+uint32(c.sent)+c.fin(), c.want, tcpAck, c.window(), nil, nil, false) // there is room again
 		}
 		c.mu.Unlock()

@@ -37,6 +37,7 @@ type board struct {
 	control  uint16
 	begin    time.Time
 	serial   [8]byte
+	spoken   bool // the serial port could take more, and has not said so yet
 }
 
 func (m *Machine) addBoard() error {
@@ -252,6 +253,8 @@ func (m *Machine) PressPower() {
 
 // ---- a serial port that only talks ----
 
+const serialLine = 4
+
 func (b *board) serialGet(at uint64, size int) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -259,6 +262,11 @@ func (b *board) serialGet(at uint64, size int) uint64 {
 	case 0:
 		return 0
 	case 2:
+		if b.spoken && b.serial[1]&2 != 0 {
+			b.spoken = false // whoever reads why it was called has been told
+			b.serialTell()
+			return 2
+		}
 		return 1
 	case 5:
 		return 0x60
@@ -270,15 +278,24 @@ func (b *board) serialGet(at uint64, size int) uint64 {
 func (b *board) serialSet(at uint64, size int, v uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if at == 0 && b.serial[3]&0x80 == 0 {
+	if at <= 1 && b.serial[3]&0x80 != 0 {
+		return // how fast it is
+	}
+	if at == 0 {
 		if b.m.Said != nil {
 			b.m.Said.Write([]byte{byte(v)})
 		}
-		return
-	}
-	if at != 0 {
+		b.spoken = false // and at once ready for more
+		b.serialTell()
+		b.spoken = true
+	} else {
+		b.spoken = b.spoken || at == 1 && v&2 != 0 && b.serial[1]&2 == 0
 		b.serial[at] = byte(v)
 	}
+	b.serialTell()
+}
+func (b *board) serialTell() {
+	b.lines.pull(serialLine, b.spoken && b.serial[1]&2 != 0 && b.serial[4]&8 != 0)
 }
 
 // ---- interrupts by lines, for the few that have no message ----
