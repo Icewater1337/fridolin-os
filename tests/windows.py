@@ -43,7 +43,7 @@ def host(iso, folder, parts):
         minutes = int(os.environ.get("MINUTES", {"install": 150, "use": 60, "plug": 40, "back": 40}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
-        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", net, "-up", "-time", str(60 * minutes),
+        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
                "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
