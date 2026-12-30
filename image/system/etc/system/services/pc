@@ -1,7 +1,8 @@
 # Ordinary PCs in machines of their own, for Windows for example (docs/WINDOWS.md).
-# The command "pc" talks to this service.
+# The command "pc" talks to this service. It is only there while a PC runs or its page is open.
 run    /usr/lib/fridolin-os/pcs
 user   pc
 folder /data/pc
 needs  data
 grace  150
+call   /data/pc/socket

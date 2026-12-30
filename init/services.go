@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // Services: programs that always run. Each is described by a file in one of
@@ -29,6 +30,8 @@ import (
 //	needs  data network time             waits for these
 //	grace  20                            seconds it gets to end by itself
 //	off    yes                           not started by itself
+//	call   /data/pc/socket               a socket, handed over as number 3 (CALLED=1 says so).
+//	                                     When it ends well it starts again only when called there
 var serviceFolders = []string{"/etc/system/services", "/data/system/services"}
 
 type service struct {
@@ -41,12 +44,14 @@ type service struct {
 	since  time.Time
 	starts int
 	last   string        // how it ended the last time
+	door   *os.File      // where it is called, while it sleeps too
 	poke   chan struct{} // something is wanted
 }
 
 // plan is what the file says.
 type plan struct {
 	user, folder    string
+	call            string
 	run, set, needs []string
 	grace           time.Duration
 	manual          bool
@@ -134,6 +139,8 @@ func read(name, file string) (*service, error) {
 			p.grace = time.Duration(n) * time.Second
 		case "off":
 			p.manual = rest == "yes"
+		case "call":
+			p.call = rest
 		default:
 			return nil, fmt.Errorf("line %d: what is %q?", i+1, key)
 		}
@@ -196,6 +203,11 @@ func (s *service) watch() {
 		wanted = s.wanted
 		s.mu.Unlock()
 		if !wanted {
+			continue
+		}
+		if how == "status 0" && s.door != nil {
+			s.called()
+			wait = time.Second
 			continue
 		}
 		if time.Since(began) > time.Minute {
@@ -262,6 +274,12 @@ func (s *service) begin() (chan int, error) {
 		}
 		os.Chown(p.folder, uid, gid)
 	}
+	env = append(env, p.set...)
+	if p.call != "" && s.door == nil {
+		if s.door, err = doorAt(p.call, uid, gid); err != nil {
+			return nil, err
+		}
+	}
 	log, err := openLog(s.name)
 	if err != nil {
 		return nil, err
@@ -276,7 +294,11 @@ func (s *service) begin() (chan int, error) {
 		return nil, err
 	}
 	defer null.Close()
-	end, pid, err := start(p.run, &os.ProcAttr{Dir: p.folder, Env: append(env, p.set...), Files: []*os.File{null, w, w}, Sys: attr})
+	files := []*os.File{null, w, w}
+	if s.door != nil {
+		files, env = append(files, s.door), append(env, "CALLED=1")
+	}
+	end, pid, err := start(p.run, &os.ProcAttr{Dir: p.folder, Env: env, Files: files, Sys: attr})
 	if err != nil {
 		r.Close()
 		log.Close()
@@ -292,6 +314,53 @@ func (s *service) begin() (chan int, error) {
 	s.starts++
 	s.mu.Unlock()
 	return end, nil
+}
+
+func doorAt(name string, uid, gid int) (*os.File, error) {
+	os.Remove(name)
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: name, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	defer l.Close()
+	l.SetUnlinkOnClose(false)
+	if err := os.Lchown(name, uid, gid); err != nil {
+		return nil, err
+	}
+	return l.File()
+}
+
+// called waits until somebody calls at its door, or something else is wanted.
+func (s *service) called() {
+	s.mu.Lock()
+	s.last = "sleeps until somebody calls"
+	s.mu.Unlock()
+	r, w, err := os.Pipe()
+	if err != nil {
+		time.Sleep(time.Second)
+		return
+	}
+	defer r.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		type look struct {
+			fd          int32
+			want, there int16
+		}
+		l := [2]look{{int32(s.door.Fd()), 1, 0}, {int32(r.Fd()), 1, 0}}
+		for {
+			if _, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&l)), 2, 0, 0, 0, 0); e != syscall.EINTR {
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-s.poke:
+	}
+	w.Close() // that is told too
+	<-done
 }
 
 // follow waits for the end, and asks for it when the service is not wanted

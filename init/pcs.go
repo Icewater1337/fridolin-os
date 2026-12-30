@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -39,6 +40,7 @@ import (
 
 const (
 	pcsFolder   = "/data/pc"
+	pcsRest     = 20 * time.Second // after so long with nothing to do it goes
 	pcsSocket   = "socket"
 	pcsPort     = 17779 // the page, for this computer only
 	pcStreams   = 2048
@@ -83,6 +85,7 @@ type pcs struct {
 	mu     sync.Mutex
 	all    map[string]*pcOne
 	page   *pcPage
+	busy   atomic.Int32 // commands at work
 }
 
 func pcsMain(args []string) int {
@@ -120,9 +123,7 @@ func (k *pcs) serve() error {
 		}
 		k.all[p.plan.Name] = p
 	}
-	socket := filepath.Join(k.folder, pcsSocket)
-	os.Remove(socket)
-	s, err := net.Listen("unix", socket)
+	s, called, err := k.door()
 	if err != nil {
 		return err
 	}
@@ -143,7 +144,9 @@ func (k *pcs) serve() error {
 	}()
 	for _, p := range k.list() {
 		if p.plan.On {
+			k.busy.Add(1)
 			go func() {
+				defer k.busy.Add(-1)
 				if err := p.start(); err != nil {
 					note("%s: %v", p.plan.Name, err)
 				}
@@ -151,15 +154,61 @@ func (k *pcs) serve() error {
 		}
 	}
 	for {
+		if called {
+			s.SetDeadline(time.Now().Add(pcsRest))
+		}
 		c, err := s.Accept()
-		if errors.Is(err, net.ErrClosed) {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if !k.needed() {
+				return nil // whoever calls next wakes it up
+			}
+			continue
+		} else if errors.Is(err, net.ErrClosed) {
 			return err
 		} else if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go k.answer(c)
+		k.busy.Add(1)
+		go func() {
+			defer k.busy.Add(-1)
+			k.answer(c)
+		}()
 	}
+}
+
+// door is where the command finds it. The system may have it already, and then starts
+// this service only when somebody calls there.
+func (k *pcs) door() (l *net.UnixListener, called bool, err error) {
+	if os.Getenv("CALLED") == "1" {
+		os.Unsetenv("CALLED")
+		f := os.NewFile(3, "door")
+		defer f.Close()
+		l, err := net.FileListener(f)
+		if err != nil {
+			return nil, false, err
+		}
+		if l, ok := l.(*net.UnixListener); ok {
+			return l, true, nil
+		}
+		return nil, false, errors.New("that is no door")
+	}
+	name := filepath.Join(k.folder, pcsSocket)
+	os.Remove(name)
+	l, err = net.ListenUnix("unix", &net.UnixAddr{Name: name, Net: "unix"})
+	return l, false, err
+}
+
+// needed: a PC runs, a command is at work, or a browser may come.
+func (k *pcs) needed() bool {
+	if k.busy.Load() > 0 || k.page.awaited() {
+		return true
+	}
+	return slices.ContainsFunc(k.list(), func(p *pcOne) bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.runs != nil || p.plan.On
+	})
 }
 func (k *pcs) file(name string) string { return filepath.Join(k.folder, "files", name) }
 func (k *pcs) list() (l []*pcOne) {

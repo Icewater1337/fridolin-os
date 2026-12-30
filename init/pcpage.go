@@ -85,6 +85,23 @@ func (x *pcPage) serve() {
 	}
 }
 
+// awaited: it is open to the network, somebody is let in, or has a link.
+func (x *pcPage) awaited() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, t := range x.keys {
+		if time.Since(t) < pcsKeyLasts {
+			return true
+		}
+	}
+	for _, t := range x.known {
+		if time.Since(t) < pcsStays {
+			return true
+		}
+	}
+	return x.wide != nil
+}
+
 // widen shows it to the network.
 func (x *pcPage) widen() error {
 	x.mu.Lock()

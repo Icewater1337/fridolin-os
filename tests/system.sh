@@ -31,6 +31,7 @@ if [ "$2" = 1 ]; then
 	printf 'run /usr/bin/python3 -u -m http.server 8080\nfolder /data/web\nuser agent\nset A=b c\nneeds data network time\n' >$S/web
 	printf '# ends at once, each time\nrun /bin/sh -c "echo I am here; exit 3"\n' >$S/short
 	printf 'run /bin/sh -c "trap : TERM; while :; do sleep 1; done"\ngrace 2\n' >$S/stubborn
+	printf 'run /usr/lib/fridolin-os/pcs\nfolder /data/pc\nneeds data\ncall /data/pc/socket\n' >$S/pc
 	printf 'what is this\n' >$S/wrong
 	sys load 2>&1 | grep -q 'wrong: line 1: what is "what"' || fail "a wrong file is not told"
 	rm $S/wrong
@@ -50,6 +51,11 @@ if [ "$2" = 1 ]; then
 	sys restart web; until_ok 10 page first || fail "web does not start after a change"
 	tr '\0' '\n' </proc/$(pid)/environ | grep -qx "A=new" || fail "the change does not count"
 	t=$SECONDS; sys stop stubborn; ((SECONDS - t >= 1 && SECONDS - t <= 5)) || fail "stubborn took $((SECONDS - t)) s"
+	# Nobody needs the service for PCs: it is only there after a call.
+	until_ok 40 has "^pc .*sleeps" || fail "the service for PCs does not sleep"
+	pgrep -f fridolin-os/pcs && fail "it is still there"
+	pc ls >/dev/null || fail "it does not wake up"
+	has "^pc .*runs" || fail "it is not there after a call"
 	# The address is renewed, then refused, then there is another.
 	until_ok 60 has "eth0 10.8.0.51" || fail "no new address"
 	has "eth0 10.8.0.50" && fail "the old address is still there"
