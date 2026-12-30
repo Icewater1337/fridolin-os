@@ -14,6 +14,9 @@ program = [("53", 0), ("9c", 0), ("81 0c 24 00 01 00 00", 0), ("9d", 0),   # pus
            ("31 c0", 1), ("31 c9", 1), ("0f a2", 1), ("90", 1), ("f1", 1), ("90", 1),  # xor eax, eax; xor ecx, ecx; cpuid; nop; icebp; nop
            ("8c d0", 1), ("8e d0", None), ("f1", 1), ("90", 1),            # mov eax, ss; mov ss, eax: after this one there is no exception, says the manual
            ("9c", 1), ("81 24 24 ff fe ff ff", 1), ("9d", 1), ("5b", 0), ("c3", 0)]  # and off again
+# Is KVM the layer below, on a processor of AMD? It has this very mistake with icebp.
+below = ctypes.CFUNCTYPE(ctypes.c_uint32)(put(2048, bytes.fromhex("53  b8 00 00 00 40  0f a2  89 d8  5b c3")))() # cpuid's word for who that is
+if struct.pack("<I", below) == b"KVMK": print("on KVM: without icebp"); program = [("90" if h == "f1" else h, n) for h, n in program]
 text, want, may = b"", [], set()
 for h, n in program:
     text += bytes.fromhex(h)
