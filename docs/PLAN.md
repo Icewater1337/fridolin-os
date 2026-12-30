@@ -563,6 +563,32 @@ I226-V), USB keyboard, screen, installer stick, updates with a way back.
 an update, and runs as a node for two weeks. The same version also installs
 and updates in a virtual machine.
 
+**M4b: Windows in a machine of ours.** Wanted by the owner on 30 December 2026, before the
+PC is there. A program `pc` that makes virtual machines which look like an ordinary PC, so
+that an unchanged Windows installs itself from Microsoft's own file and runs there. Seen and
+operated in the browser.
+*Done when*, on an AMD processor and in a virtual machine first:
+1. Windows 11 installs from Microsoft's unchanged file, with nothing but the browser, and
+   comes back after a restart. With drivers that Windows brings itself, no extra ones.
+2. Screen, keyboard, mouse, network, clock and switching off work.
+3. A Windows that does nothing costs less than a twentieth of one processor.
+4. It reaches the internet, but not this computer, fridolin, FrIDE, a bucket or another
+   machine, unless told so. Whoever breaks out of it is in an empty cell.
+5. Pulled plugs leave a Windows that starts.
+6. The whole of it takes less than 10 MB on the disk, and nothing in memory while no
+   machine runs.
+
+How, decided on 30 December 2026:
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| Who plays the PC | **Our own hypervisor and our own keeper**, as for buckets: the kernel does processors, their interrupts and clocks; a program in an empty cell does the devices | QEMU would need Linux's interface for virtual machines in our kernel and brings about 150 MB. A program in Go cannot be led astray by a wrong length as one in C can |
+| Which devices | NVMe disk, USB with keyboard, a pointer that knows its place, and the installation file as a USB drive; Intel's 82574 network card; a plain screen | Windows has drivers for all of them. And we know NVMe, USB and Intel's cards from the other side: our own drivers |
+| Firmware | **OVMF**, the open source firmware (EDK II, BSD licence) that virtual machines use everywhere. A file of 4 MB that only runs in the machine | Windows starts through UEFI and nothing else. The kernel stays free of outside code; this lies beside it like Python or Node |
+| Speed | Windows is told that it runs in a virtual machine, by the public interface that Microsoft describes for its own | It then asks for the time by reading memory, and does not wake up a thousand times a second |
+| Network | A small network of its own for each machine: our program answers as its router and makes the connections | A machine that has no way to a place cannot be tricked into one |
+| Graphics | **None but the plain screen**: office, browser, administration; not games, not video work | A graphics card for one machine alone needs a second one, or parts of the PC that only it can show |
+
 **M5: the core moves in.** Only with an explicit yes from whoever runs that core.
 *Done when* the core has moved there and back once, a backup made there was
 restored elsewhere, and WhatsApp stayed paired.
