@@ -72,6 +72,7 @@ pub struct Side {
     messages: Var<u64>,
     events: Var<u64>,
     assist: Var<u64>,
+    free: Var<Option<usize>>, // the interrupt whose end it need not tell, see `unasked`
     sources: [Var<u64>; 16],
     fresh: Var<bool>, // a message to leave, or a place for one
     clocks: [Clock; 4],
@@ -135,6 +136,7 @@ impl Side {
             messages: Var::new(0),
             events: Var::new(0),
             assist: Var::new(0),
+            free: Var::new(None),
             sources: [const { Var::new(0) }; 16],
             fresh: Var::new(false),
             clocks: Default::default(),
@@ -154,6 +156,7 @@ impl Side {
         self.command.set(0);
         self.first.set((0, 0));
         self.step.set(false);
+        self.free.set(None);
         if all {
             self.base.set(APIC | 1 << 11);
             self.auto.set([0; 4]);
@@ -416,6 +419,40 @@ impl Vcpu {
         }
         let n = highest(&self.wanted.get())?;
         (n >> 4 > highest(&self.served.get()).map_or(0, |s| s >> 4)).then_some(n)
+    }
+    /// Where the machine looks whether it has to tell the end of an interrupt. It
+    /// resets the word when the interrupt ends, and comes out only if it was zero.
+    fn word(&self) -> Option<usize> {
+        let a = self.side().assist.get();
+        let p = a as usize & !(PAGE - 1);
+        (a & 1 != 0 && p < SIZE).then_some(SLOT + p)
+    }
+    /// The end of an interrupt need not be told as long as nobody waits for it: when
+    /// it is the only one, and no line holds it. Decided anew each time before the
+    /// machine runs, with `n` as the interrupt it is offered.
+    pub(super) fn unasked(&self, n: Option<usize>) {
+        let s = self.side();
+        let (served, wanted) = (highest(&self.served.get()), self.wanted.get());
+        let only = match n {
+            Some(n) => served.is_none() && without(wanted, n) == [0; 4] && !self.ends_itself(n) && s.held.get()[n / 64] >> (n % 64) & 1 == 0,
+            None => s.free.get().is_some() && s.free.get() == served && wanted == [0; 4],
+        };
+        let new = if only { n.or(served) } else { None };
+        if new.is_some() != s.free.get().is_some() {
+            if !self.word().is_some_and(|w| user::put(w, new.is_some() as u32).is_ok()) {
+                return s.free.set(None);
+            }
+        }
+        s.free.set(new);
+    }
+    /// It is out again: did one end without a word?
+    pub(super) fn ended(&self) {
+        let s = self.side();
+        let Some(n) = s.free.get() else { return };
+        if self.word().and_then(|w| user::get::<u32>(w).ok()) == Some(0) {
+            s.free.set(None);
+            self.served.set(without(self.served.get(), n));
+        }
     }
     pub(super) fn offer(&self, n: Option<usize>) -> u64 {
         const OURS: u64 = 1 << 24;
@@ -761,7 +798,10 @@ impl Machine {
                 self.send(to, x >> 11 & 1 != 0, all, what, Some(v));
             }
             0x4000_0072 => v.priority(x as u32),
-            0x4000_0073 => s.assist.set(x),
+            0x4000_0073 => {
+                s.assist.set(x);
+                s.free.set(None);
+            }
             0x4000_0080 => s.control.set(x & 1),
             0x4000_0082 => s.events.set(x),
             0x4000_0083 => s.messages.set(x),

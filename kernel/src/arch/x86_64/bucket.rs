@@ -730,6 +730,7 @@ impl Vcpu {
         }
         if self.pc.is_some() {
             let n = self.urgent();
+            self.unasked(n);
             self.offered.set(n);
             return b.set(at::VIRTUAL_INTERRUPT, self.offer(n));
         }
@@ -751,6 +752,9 @@ impl Vcpu {
                     self.served.set(with(self.served.get(), n));
                 }
             }
+        }
+        if self.pc.is_some() {
+            self.ended();
         }
     }
     /// An exception for the machine.

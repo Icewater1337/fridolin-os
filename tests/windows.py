@@ -123,7 +123,7 @@ def wait(minutes, what):
                 say("nothing moves")
                 explain()
                 moved = now + 400
-        if os.environ.get("LOOK") and now - asked > 60:
+        if os.environ.get("LOOK") and now - asked > 170:
             asked = now
             explain()
         if now - told > 60:
