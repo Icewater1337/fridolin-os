@@ -15,6 +15,8 @@ chmod +x /tmp/up; n=$(basename /sys/class/net/e*); ip link set lo up; ip link se
 udhcpc -i $n -s /tmp/up -q -n -t 10 2> /dev/null | grep GUEST
 say internet "$(curl -s -m 60 http://www.msftconnecttest.com/connecttest.txt)"
 say tls "$(curl -s -m 60 -o /dev/null -w '%{http_code}' https://www.microsoft.com/robots.txt)"
+echo "options use-vc" >> /etc/resolv.conf # names by TCP
+say names "$(curl -s -m 60 http://www.msftconnecttest.com/connecttest.txt)"
 curl -s -m 200 -o /tmp/big http://10.0.2.2:18996/
 say down "$(sha256sum < /tmp/big)"
 say up "$(curl -s -m 200 -H Expect: --data-binary @/tmp/big http://10.0.2.2:18996/)"

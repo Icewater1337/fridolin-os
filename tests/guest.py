@@ -50,7 +50,7 @@ def inside():
     subprocess.run("dd if=/dev/vdb of=/data/pc/machines/guest/disk bs=1M conv=notrunc,sparse status=none", shell=True, check=True)
     print(pc("start", "guest"))
     began, seen, bad = time.time(), 0, []
-    want = {"address": "10.77.0.15", "internet": "Microsoft Connect Test", "tls": "200", "down": SUM + " -", "up": SUM, "lost": "0 0 0 0", "counted": "", "serves": "", "off": ""}
+    want = {"address": "10.77.0.15", "internet": "Microsoft Connect Test", "tls": "200", "names": "Microsoft Connect Test", "down": SUM + " -", "up": SUM, "lost": "0 0 0 0", "counted": "", "serves": "", "off": ""}
     while want and time.time() < began + 300:
         for what, how in re.findall(r"GUEST (\w+) ?(.*)", pc("log", "guest"))[seen:]:
             seen += 1
@@ -69,6 +69,9 @@ def inside():
         time.sleep(0.5)
     else:
         bad.append("it is not off")
+    told = "to reach tcp 10.0.2.2:18997, which is not allowed" in pc("log", "guest")
+    print("ok  " if told else "BAD ", "what it may not do is in its log")
+    bad += [] if told else ["the log"]
     if bad or want:
         print(pc("log", "guest")[-5000:], open("/tmp/pcs.log").read()[-2000:])
         sys.exit(f"GUEST FAIL {bad} {list(want)}")

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"sync"
@@ -166,9 +167,29 @@ func (k *pcKeeper) watch(s io.ReadWriter) {
 }
 
 // outside is the way out of the machine's network: through the service.
-type outside struct{ line *mux }
+type outside struct {
+	line *mux
+	log  func(string, ...any)
+	mu   sync.Mutex
+	told map[string]bool
+}
 
-func (o outside) ask(w pcWish) (*stream, error) {
+// tell writes into the PC's log, once, what is not allowed: whoever wants to allow it
+// needs to know. What it does reach stays out of the log; that is nobody's business.
+func (o *outside) tell(f string, a ...any) {
+	s := fmt.Sprintf(f, a...)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.told[s] && len(o.told) < 200 {
+		if o.told == nil {
+			o.told = map[string]bool{}
+		}
+		o.told[s] = true
+		o.log("%s", s)
+	}
+}
+
+func (o *outside) ask(w pcWish) (*stream, error) {
 	b, _ := json.Marshal(w)
 	s, err := o.line.open(b)
 	if err != nil {
@@ -177,11 +198,14 @@ func (o outside) ask(w pcWish) (*stream, error) {
 	var ok [1]byte
 	if _, err := io.ReadFull(s, ok[:]); err != nil || ok[0] != 0 {
 		s.Close()
+		if ok[0] == 1 && w.To != "" {
+			o.tell("it wanted to reach %s %s, which is not allowed", w.Do, w.To)
+		}
 		return nil, errors.New("refused")
 	}
 	return s, nil
 }
-func (o outside) Dial(network string, to netip.AddrPort) (pc.Stream, error) {
+func (o *outside) Dial(network string, to netip.AddrPort) (pc.Stream, error) {
 	s, err := o.ask(pcWish{Do: network, To: to.String()})
 	if err != nil {
 		return nil, err
@@ -191,7 +215,7 @@ func (o outside) Dial(network string, to netip.AddrPort) (pc.Stream, error) {
 	}
 	return s, nil
 }
-func (o outside) Names(q []byte) ([]byte, error) {
+func (o *outside) Names(q []byte) ([]byte, error) {
 	s, err := o.ask(pcWish{Do: "names"})
 	if err != nil {
 		return nil, err

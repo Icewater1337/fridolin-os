@@ -1178,7 +1178,7 @@ func (w *way) serve(s *stream, text []byte) {
 		c, err := d.DialContext(ctx, q.Do+"4", to.String())
 		if err != nil {
 			cancel()
-			s.Write([]byte{1})
+			s.Write([]byte{2})
 			return
 		}
 		s.Write([]byte{0})
@@ -1275,10 +1275,31 @@ func askNames(q []byte) ([]byte, error) {
 			a, n := make([]byte, 1<<16), 0
 			n, err = c.Read(a)
 			c.Close()
+			if err == nil && n > 2 && a[2]&2 != 0 { // "ask by TCP"
+				if long, err := askLong(f[1], q); err == nil {
+					return long, nil
+				}
+			}
 			if err == nil {
 				return a[:n], nil
 			}
 		}
 	}
 	return nil, err
+}
+func askLong(server string, q []byte) ([]byte, error) {
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(server, "53"), time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(q))), q...))
+	var n [2]byte
+	if _, err := io.ReadFull(c, n[:]); err != nil {
+		return nil, err
+	}
+	a := make([]byte, binary.BigEndian.Uint16(n[:]))
+	_, err = io.ReadFull(c, a)
+	return a, err
 }

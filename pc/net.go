@@ -211,7 +211,7 @@ func (n *Net) udp(to [4]byte, mine, port uint16, data []byte) {
 		if port == 53 && len(data) >= 12 {
 			go func() {
 				if a, err := n.Outside.Names(data); err == nil {
-					if len(a) > 1472 { // "ask again by TCP"
+					if len(a) > answerRoom(data) { // "ask again by TCP"
 						a = append([]byte(nil), a[:12]...)
 						a[2] |= 2
 						copy(a[6:], make([]byte, 6))
@@ -246,6 +246,51 @@ func (n *Net) udp(to [4]byte, mine, port uint16, data []byte) {
 	}
 	d.s.Write(data)
 }
+
+// answerRoom: so long may an answer in one packet be.
+func answerRoom(q []byte) int {
+	i := 12 + len(question(q))
+	if be.Uint16(q[10:]) == 1 && len(q) >= i+11 && q[i] == 0 && be.Uint16(q[i+1:]) == 41 {
+		return min(max(int(be.Uint16(q[i+3:])), 512), 1472)
+	}
+	return 512
+}
+
+// longNames answers questions about names that come by TCP, each with its length before it.
+type longNames struct {
+	ask func([]byte) ([]byte, error)
+	got []byte
+	in  *io.PipeWriter
+	*io.PipeReader
+}
+
+func (n *Net) longNames() Stream {
+	r, w := io.Pipe()
+	return &longNames{ask: n.Outside.Names, in: w, PipeReader: r}
+}
+func (l *longNames) Write(b []byte) (int, error) {
+	l.got = append(l.got, b...)
+	for len(l.got) >= 2 {
+		n := int(be.Uint16(l.got))
+		if n < 12 || n > 512 {
+			return 0, errors.New("this is no question")
+		}
+		if len(l.got) < 2+n {
+			break
+		}
+		a, err := l.ask(l.got[2 : 2+n])
+		if err != nil || len(a) > 0xffff {
+			return 0, errors.New("no answer")
+		}
+		if _, err := l.in.Write(append(be.AppendUint16(nil, uint16(len(a))), a...)); err != nil {
+			return 0, err
+		}
+		l.got = l.got[2+n:]
+	}
+	return len(b), nil
+}
+func (l *longNames) CloseWrite() error { return l.in.Close() }
+func (l *longNames) Close() error      { l.in.Close(); return l.PipeReader.Close() }
 func question(b []byte) []byte {
 	i := 12
 	for i < len(b) && b[i] != 0 {
@@ -369,6 +414,7 @@ type conn struct {
 	mu     sync.Mutex
 	change *sync.Cond
 	s      Stream
+	ours   bool // we have called the machine, not it us
 	up     bool // both sides know each other
 	dead   bool
 	done   bool        // dead, as both have said and heard all
@@ -496,7 +542,13 @@ func (c *conn) hello(flags byte) {
 
 // begin finds the other end of a connection that the machine wants.
 func (c *conn) begin() {
-	s, err := c.n.Outside.Dial("tcp", netip.AddrPortFrom(netip.AddrFrom4(c.f.at), c.f.port))
+	var s Stream
+	var err error
+	if c.f.at == routerAt && c.f.port == 53 {
+		s = c.n.longNames()
+	} else {
+		s, err = c.n.Outside.Dial("tcp", netip.AddrPortFrom(netip.AddrFrom4(c.f.at), c.f.port))
+	}
 	c.mu.Lock()
 	if err != nil || c.dead {
 		if !c.dead {
@@ -534,7 +586,7 @@ func (n *Net) Connect(port uint16, s Stream, hello func()) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.s = s
+	c.s, c.ours = s, true
 	c.hello(tcpSyn)
 	c.watch()
 	for !c.up && !c.dead {
@@ -611,7 +663,7 @@ func (c *conn) watch() {
 			return
 		}
 		switch {
-		case !c.up && c.f.at == routerAt:
+		case !c.up && c.ours:
 			c.hello(tcpSyn)
 		case !c.up:
 			c.hello(tcpSyn | tcpAck)
@@ -644,7 +696,7 @@ func (c *conn) take(seq, ack uint32, flags byte, window int, data, options []byt
 			c.finished()
 			return
 		}
-		if c.f.at == routerAt && !c.up || seq-c.want < netRoom {
+		if c.ours && !c.up || seq-c.want < netRoom {
 			c.gone()
 		}
 		return
@@ -661,7 +713,7 @@ func (c *conn) take(seq, ack uint32, flags byte, window int, data, options []byt
 		case ack != c.first+1:
 			return
 		}
-		if c.f.at == routerAt {
+		if c.ours {
 			if flags&tcpSyn == 0 {
 				return
 			}

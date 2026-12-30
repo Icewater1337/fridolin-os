@@ -489,7 +489,7 @@ func runPC(c pc.Config, files []*os.File, wire int) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		k.net = pc.NewNet(k.machine.Card.Receive, outside{k.listen(line)}, k.Log)
+		k.net = pc.NewNet(k.machine.Card.Receive, &outside{line: k.listen(line), log: k.Log}, k.Log)
 	}
 	signal.Ignore(syscall.SIGPIPE)
 	go k.explain()

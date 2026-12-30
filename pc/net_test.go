@@ -76,6 +76,11 @@ func whole(f []byte) bool {
 
 // cable joins two. lost: so many of a thousand frames get lost.
 func cable(t *testing.T, lost int, out Outside) (*Net, *Net) {
+	return cableTo(t, machineAt, lost, out)
+}
+
+// cableTo: at is whom the first one calls.
+func cableTo(t *testing.T, at [4]byte, lost int, out Outside) (*Net, *Net) {
 	var a, b *Net
 	var mu sync.Mutex
 	r := rand.New(rand.NewSource(1))
@@ -94,7 +99,7 @@ func cable(t *testing.T, lost int, out Outside) (*Net, *Net) {
 			return true
 		}
 	}
-	a = NewNet(to(&b, machineAt), world{}, t.Logf)
+	a = NewNet(to(&b, at), world{}, t.Logf)
 	b = NewNet(to(&a, routerAt), out, t.Logf)
 	return a, b
 }
@@ -343,6 +348,31 @@ func TestNamesAndEcho(t *testing.T) {
 	if a := ask(t, w, packet(1, routerAt, []byte{8, 0, 0, 0, 1, 2, 3, 4, 'h', 'i'})); a[34] != 0 || string(a[42:]) != "hi" || sum(0, a[34:]) != 0xffff {
 		t.Errorf("% x", a)
 	}
+}
+
+// By TCP too, and with an answer that is too long for a packet.
+func TestLongNames(t *testing.T) {
+	q := append([]byte("id\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"), "\x01a\x00\x00\x01\x00\x01"...)
+	long := append(append([]byte(nil), q...), make([]byte, 3000)...)
+	a, _ := cableTo(t, routerAt, 0, world{names: func(b []byte) ([]byte, error) { return long, nil }})
+	mine, theirs := twoSides()
+	within(t, 10*time.Second, "to get an answer", func() {
+		if err := a.Connect(53, theirs, func() {}); err != nil {
+			t.Error(err)
+			return
+		}
+		for range 2 {
+			mine.Write(append([]byte{0, byte(len(q))}, q...))
+			got := make([]byte, 2+len(long))
+			if _, err := io.ReadFull(mine, got); err != nil || !bytes.Equal(got[2:], long) || int(be.Uint16(got)) != len(long) {
+				t.Errorf("%v %q", err, got[:20])
+			}
+		}
+		mine.CloseWrite()
+		if b, _ := io.ReadAll(mine); len(b) != 0 {
+			t.Errorf("%q", b)
+		}
+	})
 }
 
 func TestDatagrams(t *testing.T) {
