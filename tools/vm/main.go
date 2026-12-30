@@ -72,6 +72,8 @@ func main() {
 	uefi := flag.Bool("uefi", false, "start as a real computer does, from the first disk: firmware, our loader, our system")
 	nvme := flag.Bool("nvme", false, "the disks are fast ones (NVMe), not virtual ones")
 	sector := flag.Int("sector", 512, "bytes in a sector of the disks")
+	stick := flag.String("stick", "", "with -uefi: a file to put in as a USB stick; the machine starts from it")
+	again := flag.Bool("again", false, "the machine may start anew by itself; else that ends it")
 	flag.Parse()
 
 	var ending []func() error
@@ -125,8 +127,13 @@ func main() {
 	args := []string{"-accel", accel, "-cpu", cpu, "-m", *mem, "-smp", strconv.Itoa(*cpus), "-kernel", *out + "/kernel-" + *arch, "-initrd", *image,
 		"-append", line, "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none"}
 	if *uefi {
-		args = append(args[:slices.Index(args, "-kernel")], "-no-reboot", "-display", "none", "-monitor", *monitor, "-nic", "none", line)
-		if err := startsFrom(disks, line); err != nil {
+		args = append(args[:slices.Index(args, "-kernel")], "-display", "none", "-monitor", *monitor, "-nic", "none", line)
+		if !*again {
+			args = append(args, "-no-reboot")
+		}
+		if *stick != "" {
+			args = append(args, "-device", "qemu-xhci", "-drive", "if=none,id=stick,format=raw,readonly=on,file="+*stick, "-device", "usb-storage,drive=stick,bootindex=0")
+		} else if err := startsFrom(disks, line); err != nil {
 			fail(err)
 		}
 		args = append(args, firmware(*arch)...)

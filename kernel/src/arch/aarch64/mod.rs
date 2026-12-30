@@ -788,6 +788,8 @@ pub fn inside() -> bool {
 }
 pub fn give_way(_: &mut u64) {}
 pub fn be_thrifty() {}
+/// The virtual machine has one, but nobody presses it.
+pub fn watch_button() {}
 pub mod bucket {
     use crate::errno::*;
     use crate::fs::file::Ops;

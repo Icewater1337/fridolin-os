@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"debug/elf"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"fridolin-os/parts"
 )
@@ -265,4 +268,40 @@ func lay(w *os.File, size, sector int64, l []parts.Part, loader []byte, s *parts
 		}
 	}
 	return nil
+}
+
+// makeKey never writes over an old one: what is signed with that could not be
+// followed by anything any more.
+func makeKey(name string) error {
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(f, base64.StdEncoding.EncodeToString(private.Seed())); err != nil {
+		return err
+	}
+	fmt.Println(base64.StdEncoding.EncodeToString(public))
+	return f.Close()
+}
+func makeUpdate(w *os.File, key, system string) error {
+	b, err := os.ReadFile(key)
+	if err != nil {
+		return err
+	}
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return errors.New("that is no key")
+	}
+	f, err := os.Open(system)
+	if err != nil {
+		return err
+	}
+	if _, err := parts.ReadSystem(f); err != nil {
+		return err
+	}
+	return parts.WriteUpdate(w, f, ed25519.NewKeyFromSeed(seed))
 }

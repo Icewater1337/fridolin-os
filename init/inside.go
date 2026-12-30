@@ -183,12 +183,12 @@ const (
 	partBad = 4 // it did not start: why
 )
 
-type parts struct {
+type reply struct {
 	mu sync.Mutex
 	w  io.Writer
 }
 
-func (p *parts) put(kind byte, b []byte) error {
+func (p *reply) put(kind byte, b []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	h := binary.LittleEndian.AppendUint32([]byte{kind}, uint32(len(b)))
@@ -221,7 +221,7 @@ func eachPart(r io.Reader, do func(kind byte, b []byte) error) error {
 }
 
 func runFor(s *stream, w wish, env []string) {
-	p := &parts{w: s}
+	p := &reply{w: s}
 	defer func() {
 		s.CloseWrite()
 		if w.Input {

@@ -92,6 +92,9 @@ static TAKEN: AtomicBool = AtomicBool::new(true); // the first processor starts 
 /// The number plus one of a processor that has waited too long.
 static URGENT: AtomicUsize = AtomicUsize::new(0);
 const TOO_LONG: u64 = 100_000;
+/// Then something hangs, and it is better to say so and start again. Emulated
+/// machines on a busy computer stand still for seconds.
+const FOR_EVER: u64 = 60_000_000_000;
 
 /// `stay=N`: tells when somebody had the lock for more than N microseconds.
 pub static STAY: Var<u64> = Var::new(0);
@@ -134,6 +137,10 @@ fn enter_slowly() {
         }
         if n % 64 == 0 && urgent == 0 && arch::now().saturating_sub(t0) > TOO_LONG {
             let _ = URGENT.compare_exchange(0, mark, Relaxed, Relaxed);
+        }
+        if n % (1 << 20) == 0 && arch::now().saturating_sub(t0) > FOR_EVER && !arch::inside() {
+            // Without the lock, but nobody else moves any more.
+            panic!("the kernel hangs: processor {} waits for 60 s", me.id.get());
         }
     }
     if URGENT.load(Relaxed) == mark {

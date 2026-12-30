@@ -39,6 +39,6 @@ keys("try the tools"); expect(r"(?m)^\W*try the tools"); keys("\r"); expect(r"(?
 keys("/exit"); keys("\r"); pump(1)
 keys("clear; git log --oneline\r"); expect(r"(?m)^[0-9a-f]{7} .*x$")
 # The system goes on without anybody at the console; "sys off" ends it.
-keys("exit\r", 1.5); keys("clear; sys | head -1\r"); expect("(?m)^services:"); keys("sys off\r", 3); expect(r"power off \(0\)")
+keys("exit\r", 1.5); keys("clear; sys | head -1\r"); expect("(?m)^system:"); keys("sys off\r", 3); expect(r"power off \(0\)")
 if re.search("in use|not closed", screen.text()): print("FAIL the disk was not closed\n" + screen.text().strip()); sys.exit(1)
 print("CONSOLE PASS")

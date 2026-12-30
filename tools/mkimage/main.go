@@ -11,6 +11,9 @@
 //	                                      what goes onto a stick to start that
 //	mkimage -disk out/loader.efi -size 8 -o out/disk out/system
 //	                                      a disk of so many GB with that installed
+//	mkimage -update key -o out/update out/system
+//	                                      signed and compressed, for "sys update"
+//	mkimage -newkey -o key                a new key for that; says its public half
 //
 // The layout is described in kernel/src/fs/image.rs, which reads it.
 package main
@@ -226,15 +229,25 @@ func main() {
 	disk := flag.String("disk", "", "loader to put onto a disk with the system that follows")
 	size := flag.Int64("size", 8, "with -disk: its size in GB")
 	sector := flag.Int64("sector", 512, "with -disk: its sectors, 512 or 4096 bytes")
+	update := flag.String("update", "", "key to sign the system that follows with, as an update")
+	newkey := flag.Bool("newkey", false, "make a key to sign updates with")
 	flag.Parse()
 	switch {
+	case *newkey:
+		check(makeKey(*out))
+		return
+	case *update != "":
+		replace(*out, func(f *os.File) error { return makeUpdate(f, *update, flag.Arg(0)) })
+		return
 	case *disk != "":
 		replace(*out, func(f *os.File) error { return makeDisk(f, *disk, flag.Arg(0), *size<<30, *sector) })
 		return
 	case *efi != "":
 		b, err := portable(*efi)
 		check(err)
-		replace(*out, func(f *os.File) error { _, err := f.Write(b); return err })
+		if old, err := os.ReadFile(*out); err != nil || !bytes.Equal(old, b) {
+			check(os.WriteFile(*out, b, 0o644))
+		}
 		return
 	case *system != "":
 		replace(*out, func(f *os.File) error { return wholeSystem(f, *system, flag.Arg(0), *version, *options) })

@@ -7,11 +7,21 @@ const COM1: u16 = 0x3f8;
 const LAPIC: usize = 0xfee0_0000;
 const IOAPIC: usize = 0xfec0_0000;
 
-unsafe fn outb(p: u16, v: u8) {
+pub unsafe fn outb(p: u16, v: u8) {
     asm!("out dx, al", in("dx") p, in("al") v, options(nomem, nostack));
 }
-unsafe fn outw(p: u16, v: u16) {
+pub unsafe fn outw(p: u16, v: u16) {
     asm!("out dx, ax", in("dx") p, in("ax") v, options(nomem, nostack));
+}
+pub unsafe fn inw(p: u16) -> u16 {
+    let v: u16;
+    asm!("in ax, dx", in("dx") p, out("ax") v, options(nomem, nostack));
+    v
+}
+unsafe fn ind(p: u16) -> u32 {
+    let v: u32;
+    asm!("in eax, dx", in("dx") p, out("eax") v, options(nomem, nostack));
+    v
 }
 unsafe fn inb(p: u16) -> u8 {
     let v: u8;
@@ -19,11 +29,21 @@ unsafe fn inb(p: u16) -> u8 {
     v
 }
 
+/// Many computers have no serial port.
+static SERIAL: Var<bool> = Var::new(false);
 pub fn serial_init() {
     if inside() {
         return;
     }
     unsafe {
+        // One register is there only to be written and read.
+        SERIAL.set([0x5a, 0xa5].iter().all(|v| {
+            outb(COM1 + 7, *v);
+            inb(COM1 + 7) == *v
+        }));
+        if !SERIAL.get() {
+            return;
+        }
         outb(COM1 + 1, 0);
         outb(COM1 + 3, 0x80);
         outb(COM1, 1);
@@ -37,6 +57,9 @@ pub fn serial_init() {
 pub fn console_put(b: u8) {
     if inside() {
         return inside::put(b);
+    }
+    if !SERIAL.get() {
+        return;
     }
     unsafe {
         for _ in 0..1_000_000 {
@@ -55,17 +78,25 @@ pub fn console_flush() {
 }
 pub fn serial_interrupt() {
     unsafe {
-        while inb(COM1 + 5) & 1 != 0 {
+        while SERIAL.get() && inb(COM1 + 5) & 1 != 0 {
             crate::tty::console_input(inb(COM1));
         }
     }
 }
 
-/// The registers of this processor's interrupt controller. In a bucket they are
-/// registers of the processor, which the same manual calls "x2APIC".
+/// The registers of this processor's interrupt controller. In a bucket, and where
+/// the firmware has chosen that, they are registers of the processor, which the
+/// same manual calls "x2APIC".
+fn by_number() -> bool {
+    static CHOSEN: Var<u8> = Var::new(0);
+    if CHOSEN.get() == 0 {
+        CHOSEN.set(if inside() || unsafe { rdmsr(0x1b) } & 1 << 10 != 0 { 2 } else { 1 });
+    }
+    CHOSEN.get() == 2
+}
 fn lapic(reg: usize) -> u32 {
     unsafe {
-        if inside() {
+        if by_number() {
             rdmsr(0x800 + reg as u32 / 16) as u32
         } else {
             (phys_to_virt(LAPIC + reg) as *const u32).read_volatile()
@@ -74,7 +105,7 @@ fn lapic(reg: usize) -> u32 {
 }
 fn set_lapic(reg: usize, v: u32) {
     unsafe {
-        if inside() {
+        if by_number() {
             wrmsr(0x800 + reg as u32 / 16, v as u64)
         } else {
             (phys_to_virt(LAPIC + reg) as *mut u32).write_volatile(v)
@@ -102,7 +133,11 @@ pub fn now() -> u64 {
 /// This processor's own interrupt controller and timer.
 pub unsafe fn own_clock() {
     if !inside() {
-        wrmsr(0x1b, 0xfee0_0800 | if smp::me().id.get() == 0 { 0x100 } else { 0 });
+        let first: u64 = if smp::me().id.get() == 0 { 0x100 } else { 0 };
+        wrmsr(0x1b, rdmsr(0x1b) & 0x400 | 0xfee0_0800 | first);
+        if by_number() {
+            wrmsr(0x1b, 0xfee0_0c00 | first);
+        }
     }
     set_lapic(0xf0, 0x1ff);
     set_lapic(0x80, 0);
@@ -111,10 +146,10 @@ pub unsafe fn own_clock() {
 }
 /// The number other processors reach this one by.
 pub fn number() -> u32 {
-    if inside() { lapic(0x20) } else { lapic(0x20) >> 24 }
+    if by_number() { lapic(0x20) } else { lapic(0x20) >> 24 }
 }
 fn command(to: u32, what: u32) {
-    if inside() {
+    if by_number() {
         return unsafe { wrmsr(0x830, (to as u64) << 32 | what as u64) };
     }
     while lapic(0x300) & 1 << 12 != 0 {
@@ -168,16 +203,31 @@ pub fn clocks_init() {
         set_lapic(0x320, 1 << 16);
         let mut best = (u64::MAX, 0u64);
         const COUNT: u32 = 11932; // 10 ms
+        // Some new computers have switched that chip off. ACPI's clock runs three times
+        // as fast.
+        let other = acpi::clock();
         for _ in 0..3 {
+            if best.0 == 0 {
+                let Some(port) = other else { panic!("no clock that we know") };
+                let start = ind(port);
+                set_lapic(0x380, u32::MAX);
+                let (t0, l0) = (tsc(), lapic(0x390));
+                while ind(port).wrapping_sub(start) & 0xff_ffff < 3 * COUNT {}
+                let (t1, l1) = (tsc(), lapic(0x390));
+                best = (t1 - t0, (l0 - l1) as u64);
+                break;
+            }
             outb(0x61, inb(0x61) & 0xfc | 1);
             outb(0x43, 0xb0);
             outb(0x42, COUNT as u8);
             set_lapic(0x380, u32::MAX);
             outb(0x42, (COUNT >> 8) as u8);
             let (t0, l0) = (tsc(), lapic(0x390));
-            while inb(0x61) & 0x20 == 0 {}
+            while inb(0x61) & 0x20 == 0 && tsc() - t0 < 1 << 31 {}
             let (t1, l1) = (tsc(), lapic(0x390));
-            if t1 - t0 < best.0 {
+            if inb(0x61) & 0x20 == 0 {
+                best.0 = 0;
+            } else if t1 - t0 < best.0 {
                 best = (t1 - t0, (l0 - l1) as u64);
             }
         }
@@ -227,11 +277,15 @@ pub fn wall_clock() -> i64 {
             inb(0x71)
         };
         let read = || {
-            while get(0xa) & 0x80 != 0 {}
+            for _ in 0..100_000 {
+                if get(0xa) & 0x80 == 0 {
+                    break;
+                }
+            }
             [get(0), get(2), get(4), get(7), get(8), get(9)]
         };
         let mut v = read();
-        loop {
+        for _ in 0..100 {
             let w = read();
             if v == w {
                 break;
@@ -262,8 +316,13 @@ pub fn power_off(code: u8) -> ! {
         if code != 0 {
             outb(0xf4, code);
         }
-        outw(0x604, 0x2000); // ACPI, QEMU's q35 and pc machines
+        if let Some(p) = acpi::power() {
+            p.off();
+            pause(2_000_000_000);
+        }
+        outw(0x604, 0x2000); // QEMU's machines, if their tables are missing
         outw(0xb004, 0x2000);
+        println!("the computer can be switched off now");
         loop {
             asm!("cli", "hlt");
         }
@@ -274,10 +333,39 @@ pub fn restart() -> ! {
         inside::call(inside::OFF, 0x100, 0, 0);
     }
     unsafe {
+        if let Some(p) = acpi::power() {
+            p.restart();
+            pause(100_000_000);
+        }
         outb(0xcf9, 6);
+        pause(100_000_000);
+        outb(0x64, 0xfe); // by the old keyboard controller
+        pause(100_000_000);
+        // A fault that cannot be told to anybody.
+        asm!("lidt [{}]", "int3", in(reg) &0u128);
         loop {
             asm!("cli", "hlt");
         }
+    }
+}
+/// Looks twice a second whether somebody has pressed the power button.
+struct Button(acpi::Power);
+impl crate::time::Alarm for Button {
+    fn ring(self: alloc::sync::Arc<Self>) {
+        if self.0.pressed() {
+            println!("the power button was pressed");
+            crate::proc::power_button();
+        }
+        crate::time::add(now() + 500_000_000, crate::time::What::Ring(self));
+    }
+}
+pub fn watch_button() {
+    if inside() {
+        return;
+    }
+    if let Some(p) = acpi::power() {
+        p.take();
+        crate::time::Alarm::ring(alloc::sync::Arc::new(Button(p)));
     }
 }
 /// A counter that runs as fast as the processor.

@@ -85,6 +85,9 @@ impl Done for Group {
 
 /// Reads while nobody can sleep yet, or no more.
 pub fn read_now(d: &dyn Disk, block: u64, pages: Vec<Frame>) -> bool {
+    now(d, Op::Read, block, pages)
+}
+fn now(d: &dyn Disk, op: Op, block: u64, pages: Vec<Frame>) -> bool {
     struct Answer(Var<Option<bool>>);
     impl Done for Answer {
         fn done(&self, _: &Request, ok: bool) {
@@ -92,13 +95,33 @@ pub fn read_now(d: &dyn Disk, block: u64, pages: Vec<Frame>) -> bool {
         }
     }
     let a = Arc::new(Answer(Var::new(None)));
-    d.send(Request { op: Op::Read, block, pages, done: a.clone() });
+    d.send(Request { op, block, pages, done: a.clone() });
     let end = crate::time::now() + 10_000_000_000;
     while a.0.get().is_none() && crate::time::now() < end {
         d.poll();
         core::hint::spin_loop();
     }
     a.0.get() == Some(true)
+}
+/// The kernel broke: its last words go to the disk, where the next start finds them.
+/// The layout: "FOSCRASH", the length of the text, its checksum, the text.
+pub fn keep_words() -> bool {
+    const AT: u64 = 16;
+    const PAGES: usize = 8;
+    let Some(d) = ours("state") else { return false };
+    let text = crate::print::kept(PAGES * PAGE - 16);
+    let mut b = Vec::with_capacity(PAGES * PAGE);
+    b.extend_from_slice(b"FOSCRASH");
+    b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    b.extend_from_slice(&crate::arch::crc32c(0, &text).to_le_bytes());
+    b.extend_from_slice(&text);
+    b.resize(PAGES * PAGE, 0);
+    // One by one: they need not lie in a row, and no list has to be made.
+    b.chunks_exact(PAGE).enumerate().all(|(i, c)| {
+        let f = Frame::spare();
+        unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), f.ptr(), PAGE) };
+        now(&*d, Op::Write, AT + i as u64, vec![f])
+    }) && now(&*d, Op::Flush, 0, Vec::new())
 }
 /// A few bytes from anywhere on a disk.
 pub fn bytes_now(d: &Arc<dyn Disk>, at: u64, len: usize) -> Option<Vec<u8>> {

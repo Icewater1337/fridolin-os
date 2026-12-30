@@ -37,6 +37,8 @@ func main() {
 		os.Exit(sbxMain(os.Args[1:]))
 	case "sudo":
 		os.Exit(sudoMain(os.Args[1:]))
+	case "install":
+		os.Exit(installMain())
 	}
 	if os.Getpid() != 1 || filepath.Base(os.Args[0]) == "sys" {
 		os.Exit(ask(os.Args[1:]))
@@ -56,7 +58,9 @@ func main() {
 	}
 	if whole {
 		syscall.Sethostname([]byte("fridolin"))
-		openData()
+		if !fromStick() {
+			openData()
+		}
 		if mounted("/data") {
 			if os.MkdirAll("/data/root", 0o700) == nil {
 				home = "/data/root"
@@ -65,8 +69,11 @@ func main() {
 		go network()
 		go windows()
 		go keepTime()
-		startServices()
+		if !fromStick() {
+			startServices()
+		}
 		go listen()
+		go proveWell()
 		term := make(chan os.Signal, 1)
 		signal.Notify(term, syscall.SIGTERM)
 		go func() { <-term; shutDown(0, false) }()
@@ -92,6 +99,13 @@ func main() {
 	}
 	if whole {
 		say("switch off with: sys off")
+	}
+	for whole && fromStick() {
+		switch code := onConsole([]string{"/usr/lib/fridolin-os/install"}, env, home); code {
+		case 0, 1:
+			shutDown(0, code == 1)
+		}
+		onConsole([]string{"/bin/bash", "-l"}, env, home)
 	}
 	for {
 		began := time.Now()

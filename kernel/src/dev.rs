@@ -108,6 +108,7 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
         return Err(EACCES);
     }
     Ok(match (rdev >> 8, rdev & 0xff) {
+        (1, 11) if crate::cell::here() == 0 => Arc::new(Messages),
         (1, n @ (3 | 5 | 7 | 8 | 9 | 11)) => Arc::new(Mem(n as u8)),
         (disk::MAJOR, n) => Arc::new(disk::Raw(disk::get(n).ok_or(ENXIO)?.disk, n)),
         (5, 0) => return tty::open_own(flags),
@@ -123,6 +124,28 @@ pub fn open(rdev: u64, flags: u32) -> Res<Arc<dyn Ops>> {
     })
 }
 struct Mem(u8);
+fn say(buf: &mut Buf) -> Res {
+    let b = buf.take_all()?;
+    print!("{}", alloc::string::String::from_utf8_lossy(&b));
+    Ok(b.len())
+}
+/// /dev/kmsg outside of cells: reads what the kernel has said, up to now.
+struct Messages;
+impl Ops for Messages {
+    fn read(&self, _: &File, buf: &mut Buf, off: u64) -> Res {
+        crate::proc::right(crate::proc::cap::SYS_ADMIN)?;
+        buf.put(crate::print::kept(usize::MAX).get(off as usize..).unwrap_or(&[]))
+    }
+    fn write(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
+        say(buf)
+    }
+    fn seekable(&self) -> bool {
+        true
+    }
+    fn any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
 impl Ops for Mem {
     fn read(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
         match self.0 {
@@ -137,11 +160,7 @@ impl Ops for Mem {
     fn write(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
         match self.0 {
             7 => Err(ENOSPC),
-            11 => {
-                let b = buf.take_all()?;
-                print!("{}", alloc::string::String::from_utf8_lossy(&b));
-                Ok(b.len())
-            }
+            11 => say(buf),
             8 | 9 => {
                 // Welcome, but who writes it may know it: it counts for nothing.
                 let mut b = [0; 512];

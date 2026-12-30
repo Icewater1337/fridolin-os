@@ -34,7 +34,7 @@ func ForDisk(size, system int64) ([]Part, error) {
 	if size < 32<<30 {
 		slot = (system + system/4 + 64*mega) &^ (mega - 1)
 	}
-	const esp = 64 * mega
+	const esp = 272 * mega // see esp.go
 	data := int64(mega + esp + StateSize + 2*slot)
 	end := size&^(mega-1) - mega // the second copy of the table is at the end
 	if end-data < 1<<30 {

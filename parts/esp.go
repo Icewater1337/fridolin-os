@@ -11,13 +11,13 @@ import (
 func WriteESP(w io.WriterAt, p Part, sector int64, name string, loader []byte) error {
 	const reserved, fats = 32, 2
 	total := p.Length / sector
-	// One sector for each cluster. FAT32 needs at least 65525 of them; on a disk with
-	// large sectors it is fewer, and firmware goes by the fields in the first sector.
+	// One sector for each cluster. FAT32 needs at least 65525 of them, or the firmware
+	// takes it for something else: 256 MB on a disk with large sectors.
 	size := (total*4 + sector - 1) / sector // of one table: a little too large
 	first := reserved + fats*size           // where the clusters start, with number 2
 	count := (int64(len(loader)) + sector - 1) / sector
-	if len(name) != 11 || first+3+count > total {
-		return errors.New("the loader does not fit")
+	if len(name) != 11 || first+3+count > total || total-first < 65525 {
+		return errors.New("the partition for the loader is too small")
 	}
 	b := make([]byte, sector)
 	copy(b, "\xeb\x58\x90FRIDOLIN")

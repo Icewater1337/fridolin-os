@@ -430,6 +430,10 @@ sys stop NAME       stop it, until the machine starts anew
 sys restart NAME
 sys log NAME        what it said last
 sys load            look for new services and for changes
+sys log kernel      and what the kernel said; "crash" if it broke once
+sys update FROM     a new version of the system, a file or an address. It is on
+                    trial after the start that follows. "later" leaves that start to
+                    you, "unsigned" takes what nobody has signed
 sys off             switch the machine off
 sys reboot          start it anew
 `
@@ -533,13 +537,25 @@ func status() string {
 			own = append(own, f[1]+" "+f[2])
 		}
 	}
-	return fmt.Sprintf("services:\n%sdata: %s\naddresses: %s\n", strings.Join(l, ""), data, strings.Join(own, ", "))
+	how, _ := standing.Load().(string)
+	return fmt.Sprintf("system: %s\nservices:\n%sdata: %s\naddresses: %s\n", version()+how, strings.Join(l, ""), data, strings.Join(own, ", "))
 }
 
 // ask is the other side: the program sys.
 func ask(w []string) int {
+	if len(w) > 0 && w[0] == "update" {
+		if err := updateMain(w[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "sys:", strings.TrimSpace(err.Error()))
+			return 1
+		}
+		return 0
+	}
 	if len(w) == 2 && w[0] == "log" {
-		b, err := os.ReadFile(logPlace(filepath.Base(w[1])))
+		from := logPlace(filepath.Base(w[1]))
+		if w[1] == "kernel" {
+			from = "/dev/kmsg"
+		}
+		b, err := os.ReadFile(from)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sys:", err)
 			return 1

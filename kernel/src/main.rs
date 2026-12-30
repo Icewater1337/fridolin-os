@@ -51,6 +51,7 @@ pub fn start(boot: Boot) -> ! {
     }
     fs::init(boot.image);
     arch::be_thrifty();
+    arch::watch_button();
     if let Some(n) = option("dump").and_then(|n| n.parse::<u64>().ok()) {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Dump(n))));
     }
@@ -110,7 +111,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
             if n == 1 {
                 println!("\nand while telling about that: {}", info);
             }
-            arch::power_off(103)
+            the_end(103)
         }
     }
     arch::stop_others();
@@ -119,5 +120,22 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         println!("in thread {} ({}), system call {}", t.tid.get(), alloc::string::String::from_utf8_lossy(&t.name.get()), t.last_call.get());
     }
     arch::backtrace();
-    arch::power_off(101)
+    if option("slot").is_some() {
+        println!("{}", if dev::disk::keep_words() { "this is kept on the disk" } else { "this could not be kept" });
+    }
+    the_end(101)
+}
+/// A real computer starts again. The loader notes how often that did not help. A
+/// virtual machine that was started without a loader just ends.
+fn the_end(code: u8) -> ! {
+    if option("slot").is_none() && option("stick").is_none() {
+        arch::power_off(code)
+    }
+    let wait = option("again").and_then(|v| v.parse().ok()).unwrap_or(10);
+    println!("it starts again in {} seconds", wait);
+    let end = time::now() + wait * 1_000_000_000;
+    while time::now() < end {
+        core::hint::spin_loop();
+    }
+    arch::restart()
 }

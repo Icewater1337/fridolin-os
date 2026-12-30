@@ -25,7 +25,7 @@ all: out/kernel-$(ARCH) $(IMAGE) $(TOOLS)
 run: all
 	@out/vm -arch $(ARCH) -net user -disk out/data-$(ARCH).disk
 
-check: all
+check: all out/small-$(ARCH).img out/loader-$(ARCH).efi
 	@out/check -arch $(ARCH) -runs $(RUNS) -j $(JOBS) $(ONLY)
 
 # cargo knows itself what is out of date.
@@ -42,7 +42,8 @@ out/kernel-arm64: FORCE out/mkimage | out
 out/lean-$(ARCH): out/kernel-$(ARCH) out/mkimage
 	@out/mkimage -lean out/kernel-$(ARCH) -o $@
 INSIDE_amd64 = out/lean-amd64=/lib/fridolin-os/kernel
-INSIDE = $(INSIDE_$(ARCH))
+INSIDE = $(INSIDE_$(ARCH)) out/loader-$(ARCH).efi=/lib/fridolin-os/loader.efi
+INNER = $(foreach f,$(INSIDE),$(firstword $(subst =, ,$(f))))
 
 # The loader, for the firmware of a real computer or a virtual one.
 out/loader-$(ARCH).efi: FORCE out/mkimage | out
@@ -54,6 +55,22 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null)
 OPTIONS = init=/sbin/init
 out/%-$(ARCH).fos: out/%-$(ARCH).img out/kernel-$(ARCH) out/mkimage
 	@out/mkimage -system out/kernel-$(ARCH) -version "$(VERSION)" -options "$(OPTIONS)" -o $@ $<
+# An update of a running system, signed with a key of whoever builds it. Its public
+# half has to be in the system: see docs/UPDATES.md.
+UPDATE_KEY ?= $(HOME)/.config/fridolin-os/update-key
+KNOWN = $(addsuffix =/etc/system/update-keys,$(wildcard $(UPDATE_KEY).pub))
+out/%-$(ARCH).update: out/%-$(ARCH).fos
+	@[ -e $(UPDATE_KEY) ] || { echo 'there is no key to sign with: make key, once'; exit 1; }
+	@out/mkimage -update $(UPDATE_KEY) -o $@ $<
+# Never over an old one.
+key: out/mkimage
+	@mkdir -p $(dir $(UPDATE_KEY))
+	@out/mkimage -newkey -o $(UPDATE_KEY) > $(UPDATE_KEY).pub.new && mv $(UPDATE_KEY).pub.new $(UPDATE_KEY).pub && echo 'the key is in $(UPDATE_KEY): keep a copy of it, and give it to nobody'
+
+# A system with little in it, for the checks that install and update.
+SPARE = usr/local/bin/node,usr/local/bin/claude,usr/local/lib,usr/local/include,usr/local/share,usr/share,usr/lib/python3.11,usr/lib/git-core,usr/lib/node_modules,usr/bin/gh,usr/bin/rg,usr/bin/perl,usr/bin/git,usr/bin/python3.11,var/lib,opt
+out/small-$(ARCH).img: out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(shell find image/files -type f)
+	@out/mkimage -o $@ -drop $(DROP),$(SPARE) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE)
 # And what goes onto a stick.
 out/%-$(ARCH).stick: out/%-$(ARCH).fos out/loader-$(ARCH).efi
 	@out/mkimage -stick out/loader-$(ARCH).efi -o $@ $<
@@ -68,7 +85,7 @@ out/mkimage: $(wildcard tools/mkimage/*.go parts/*.go)
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
 
-out/init-$(ARCH): $(wildcard init/*.go) go.mod | out
+out/init-$(ARCH): $(wildcard init/*.go parts/*.go) go.mod | out
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags=-s -o $@ ./init
 
 # Docker only fetches and unpacks the ordinary programs.
@@ -76,9 +93,9 @@ out/root-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target tests --output type=tar,dest=$@ image
 
 DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
-WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride
+WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(KNOWN) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride
 comma := ,
-$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find tests image/files -type f -not -name '*.pyc')
+$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(shell find tests image/files -type f -not -name '*.pyc')
 	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) tests=/tests
 
 # The system with fridolin, built from the checkout next to this one. That
@@ -103,7 +120,7 @@ $(FRIDE_SOURCE)/version: FORCE | out
 out/fride-$(ARCH): $(FRIDE_SOURCE)/version
 	cd $(FRIDE_SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$$(cat version)" -o $(CURDIR)/$@ .
 
-$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(firstword $(subst =, ,$(INSIDE))) $(shell find image/files image/system -type f)
+$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(INNER) $(shell find image/files image/system -type f)
 	out/mkimage -o $@ $(WHOLE)
 
 system: out/kernel-$(ARCH) $(SYSTEM) out/vm

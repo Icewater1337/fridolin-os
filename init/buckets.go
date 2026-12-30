@@ -267,7 +267,7 @@ func (k *keeper) answer(c net.Conn) {
 	if err != nil || json.Unmarshal(text, &q) != nil {
 		return
 	}
-	p := &parts{w: c}
+	p := &reply{w: c}
 	if len(q.Args) > 0 && q.Args[0] == "exec" {
 		// What came with the first line is the beginning of the input.
 		early := make([]byte, r.Buffered())
@@ -1035,7 +1035,7 @@ func (b *bucket) off() error {
 }
 
 // exec runs something in a bucket, which is switched on if it is not.
-func (k *keeper) exec(c net.Conn, early []byte, q asked, p *parts) error {
+func (k *keeper) exec(c net.Conn, early []byte, q asked, p *reply) error {
 	args := q.Args[1:]
 	w := wish{Do: "exec", Input: q.Input}
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {

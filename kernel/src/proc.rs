@@ -421,6 +421,12 @@ pub const PID_MAX: i32 = 4_194_304;
 pub fn thread(tid: i32) -> Option<Arc<Thread>> {
     any_thread(tid).filter(|t| cell::sees(&t.proc))
 }
+/// The first program ends everything in order.
+pub fn power_button() {
+    if let Some(p) = process(1) {
+        signal::to_process(&p, signal::Info::kernel(signal::SIGTERM));
+    }
+}
 pub fn process(pid: i32) -> Option<Arc<Process>> {
     any_process(pid).filter(|p| cell::sees(p))
 }
