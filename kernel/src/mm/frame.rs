@@ -125,6 +125,19 @@ pub fn full(cell: u16) -> bool {
 pub fn enough(cell: u16) -> bool {
     !full(cell) && free_pages() >= if cell == 0 { reserve() } else { floor() }
 }
+/// 2 MB in one piece, wiped. Each page counts by itself from now on.
+#[cfg(target_arch = "x86_64")]
+pub fn large() -> Option<PhysAddr> {
+    const N: usize = 512;
+    let cell = payer();
+    if used(cell) + N > limit(cell) || free_pages() < N + if cell == 0 { reserve() } else { floor() } {
+        return None;
+    }
+    let pa = alloc_block(9)?;
+    A.get().info[pa / PAGE..][..N].iter_mut().for_each(|i| i.refs = 1);
+    unsafe { ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, N * PAGE) };
+    Some(pa)
+}
 /// The machine as the caller sees it: all of its memory, and what is free.
 pub fn seen() -> (usize, usize) {
     match crate::cell::here() {

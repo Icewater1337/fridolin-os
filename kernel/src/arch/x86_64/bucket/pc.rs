@@ -697,6 +697,23 @@ impl Machine {
         }
         Some(None)
     }
+    /// The best is a piece of 2 MB with a single entry: the processor finds its way there
+    /// faster, and remembers more. Only where nothing is yet.
+    pub(super) fn large(&self, v: &Vcpu, address: usize, want: u8) -> bool {
+        let (Some(s), Some(t)) = (sched::current().space(), self.tables.large(address)) else { return false };
+        if pte::is_large(*t) {
+            return want == space::R || if want == space::W { pte::writable(*t) } else { *t & pte::NX == 0 }; // another processor was here first
+        }
+        if *t != 0 {
+            return false;
+        }
+        let e = s.inner.lock().large(SLOT + address);
+        e.is_some_and(|e| {
+            *t = e;
+            v.count.get()[29] += 1;
+            true
+        })
+    }
     /// Such a system takes all of its memory sooner or later, to wipe it. So it gets a
     /// larger piece at once where it writes to a new place, and does not come out for
     /// each page. Returns the size of the piece.

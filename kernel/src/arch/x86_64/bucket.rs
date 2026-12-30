@@ -497,6 +497,9 @@ impl Machine {
         if info & 1 != 0 {
             v.tag.set(NO_TAG); // there already: then what it remembers is old
         }
+        if self.pc.is_some() && address < SIZE && self.large(v, address, want) {
+            return None;
+        }
         let r = if address < SIZE { space::serve(SLOT + address, want) } else { Err(space::Fault::NotMapped) };
         match r {
             Ok(()) => {

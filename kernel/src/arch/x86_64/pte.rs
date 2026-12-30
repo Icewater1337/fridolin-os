@@ -49,6 +49,13 @@ pub fn table(pa: PhysAddr) -> u64 {
 pub fn is_table(e: u64) -> bool {
     e & P != 0 && e & BIG == 0
 }
+/// The same entry for 2 MB.
+pub fn large(e: u64) -> u64 {
+    e | BIG
+}
+pub fn is_large(e: u64) -> bool {
+    e & (P | BIG) == P | BIG
+}
 pub fn kernel(pa: PhysAddr, k: Kernel, big: bool) -> u64 {
     pa as u64
         | P

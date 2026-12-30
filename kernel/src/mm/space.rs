@@ -100,6 +100,8 @@ pub struct Space {
 }
 /// So many pages, or areas, in one step: well below a millisecond.
 const STEP: usize = 1024;
+#[cfg(target_arch = "x86_64")]
+const LARGE: usize = PAGE << 9;
 /// Why a fault could not be served.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fault {
@@ -354,6 +356,26 @@ impl Inner {
         }
         arch::tlb_added();
         Ok(())
+    }
+    /// Fills the 2 MB around `va` with one piece, if they belong to the program alone
+    /// and nothing is there yet. Returns the entry that would do for all of it.
+    #[cfg(target_arch = "x86_64")]
+    pub fn large(&mut self, va: usize) -> Option<u64> {
+        let from = va & !(LARGE - 1);
+        let (start, a) = self.area_at(va)?;
+        let (end, prot) = (a.end, a.prot);
+        if start > from || end < from + LARGE || a.back.is_some() || a.shared || prot & W == 0 || self.pt.reach(from, from + LARGE, 0) != from + LARGE {
+            return None;
+        }
+        self.pt.entry(from)?;
+        let pa = super::frame::large()?;
+        for n in (0..LARGE).step_by(PAGE) {
+            *self.pt.entry(from + n)? = pte::user(pa + n, prot, true);
+        }
+        arch::tlb_added();
+        self.rss += LARGE / PAGE;
+        self.peak = self.peak.max(self.rss);
+        Some(pte::large(pte::user(pa, prot, true)))
     }
     pub fn mapped_bytes(&self) -> usize {
         self.areas.iter().map(|(s, a)| a.end - s).sum()

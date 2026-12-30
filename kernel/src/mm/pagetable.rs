@@ -57,7 +57,20 @@ impl PageTable {
     pub fn entry(&self, va: usize) -> Option<&'static mut u64> {
         entry_in(self.root, va)
     }
-    /// Calls `f` for every used entry in the range, skipping empty tables.
+    /// The entry for the 2 MB around `va`: a table, one large page, or nothing yet.
+    pub fn large(&self, va: usize) -> Option<&'static mut u64> {
+        let mut t = self.root;
+        for level in [3, 2] {
+            let e = &mut table(t)[index(va, level)];
+            if !pte::is_table(*e) {
+                *e = pte::table(new_table()?);
+            }
+            t = pte::addr(*e);
+        }
+        Some(&mut table(t)[index(va, 1)])
+    }
+    /// Calls `f` for every used entry in the range, skipping empty tables. A large page
+    /// that lies in it only in part counts too.
     pub fn each(&self, start: usize, end: usize, mut f: impl FnMut(usize, &mut u64)) {
         self.walk(start, end, |va, e| {
             f(va, e);
@@ -78,13 +91,17 @@ impl PageTable {
         'next: while va < end {
             let mut t = self.root;
             for level in (1..4).rev() {
-                let e = table(t)[index(va, level)];
-                if !pte::is_table(e) {
+                let e = &mut table(t)[index(va, level)];
+                if !pte::is_table(*e) {
                     let span = PAGE << (9 * level);
-                    va = (va & !(span - 1)) + span;
+                    va &= !(span - 1);
+                    if *e != 0 && !f(va, e) {
+                        return va;
+                    }
+                    va += span;
                     continue 'next;
                 }
-                t = pte::addr(e);
+                t = pte::addr(*e);
             }
             let t = table(t);
             let mut i = index(va, 0);
@@ -103,15 +120,7 @@ impl PageTable {
         const BIG: usize = PAGE << 9;
         while len > 0 {
             if va % BIG == 0 && pa % BIG == 0 && len >= BIG {
-                let mut t = self.root;
-                for level in [3, 2] {
-                    let e = &mut table(t)[index(va, level)];
-                    if !pte::is_table(*e) {
-                        *e = pte::table(new_table().expect("memory for page tables"));
-                    }
-                    t = pte::addr(*e);
-                }
-                table(t)[index(va, 1)] = pte::kernel(pa, prot, true);
+                *self.large(va).expect("memory for page tables") = pte::kernel(pa, prot, true);
                 va += BIG;
                 pa += BIG;
                 len -= BIG;

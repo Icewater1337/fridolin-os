@@ -205,7 +205,7 @@ func (k *pcKeeper) state(cpu int) {
 	k.Log("   %d million cycles inside; out for: devices %d, all pages %d, registers %d (end %d, command %d, priority %d, time %d, clocks %d, read %d, write %d), rest %d, ports %d, interrupts %d, questions %d, calls %d, steps %d %d, others %d",
 		n[1]/1e6, n[2], n[3], n[4], n[20], n[21], n[22], n[23], n[24], n[25], n[26], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[12]+n[13])
 	ns := func(cycles uint64) uint64 { return cycles * 1000 / max(n[33]/1e6, 1) }
-	k.Log("   the shortest trip: %d ns inside and %d ns outside; clocks rest for %d us; %d numbers", ns(n[30]), ns(n[31]), n[32]/1000, n[34])
+	k.Log("   the shortest trip: %d ns inside and %d ns outside; clocks rest for %d us; %d numbers, %d large pieces of memory", ns(n[30]), ns(n[31]), n[32]/1000, n[34], n[29])
 	for _, l := range k.machine.Trace(&r) {
 		k.Log("   %s", l)
 	}
