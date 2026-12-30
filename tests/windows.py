@@ -223,16 +223,30 @@ def install(memory, cpus, minutes):
 
 
 def logged_on():
-    """The desktop is there, and the first minutes with it are over."""
-    for i in range(100):
+    """The desktop is there, and the first minutes with it are over. Before that comes what
+    Windows does before anybody may use it; that can take longer than the installation."""
+    end = time.time() + 3600
+    for i in range(1000):
+        if time.time() > end:
+            break
         if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True":
             say("the desktop")
+            restarts()
             return time.sleep(60)
         if i % 10 == 9:
-            picture(f"logon-{i}")
+            picture(f"logon-{i:03d}")
+        if i % 30 == 29:
+            restarts()
         time.sleep(10)
+    restarts()
     explain()
     sys.exit("WINDOWS FAIL no desktop")
+
+
+def restarts():
+    """Who wanted them: 1074 a program, 41 and 6008 nobody, 1001 it gave up."""
+    say(ask("Get-WinEvent -FilterHashtable @{LogName='System'; Id=12, 13, 41, 109, 1001, 1074, 6008} -ErrorAction 0 | select -First 25 | "
+            "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }"))
 
 
 def stop():
