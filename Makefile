@@ -181,6 +181,13 @@ fride-check: system
 	out/mkimage -o out/fride-check-$(ARCH).img $(WHOLE) out/fride-tests-$(ARCH)=/usr/src/fride-tests tests=/tests
 	python3 tests/fride.py $(ARCH) $(ONLY)
 
+# A PC of ours with an ordinary Linux in it (docs/WINDOWS.md). x86-64 only.
+guest-check: all out/guest/guest.disk
+	python3 tests/guest.py
+out/guest/guest.disk: tests/guest/make.sh tests/guest/init
+	mkdir -p out/guest
+	docker run --rm --platform linux/amd64 -v "$(CURDIR)/out/guest:/w" -v "$(CURDIR)/tests/guest:/t:ro" debian:trixie bash /t/make.sh
+
 out:
 	mkdir -p out
 
@@ -194,4 +201,4 @@ lint:
 # Large, and used again.
 .SECONDARY:
 FORCE:
-.PHONY: all key system fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE
+.PHONY: all key system guest-check fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE

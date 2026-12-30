@@ -1,0 +1,24 @@
+#!/bin/sh
+# The first and only program of ours in the ordinary Linux of tests/guest.py.
+export PATH=/bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+exec > /dev/ttyS0 2>&1 < /dev/null
+say() { echo "GUEST $*"; }
+for m in /mods/*; do insmod $m; done; sleep 1
+cat > /tmp/up <<'E2'
+#!/bin/sh
+[ "$1" = bound ] || exit 0
+ip addr add $ip/24 dev $interface; ip route add default via $router; echo "nameserver $dns" > /etc/resolv.conf
+echo "GUEST address $ip"
+E2
+chmod +x /tmp/up; n=$(basename /sys/class/net/e*); ip link set lo up; ip link set $n up
+udhcpc -i $n -s /tmp/up -q -n -t 10 2> /dev/null | grep GUEST
+say internet "$(curl -s -m 60 http://www.msftconnecttest.com/connecttest.txt)"
+say tls "$(curl -s -m 60 -o /dev/null -w '%{http_code}' https://www.microsoft.com/robots.txt)"
+curl -s -m 200 -o /tmp/big http://10.0.2.2:18996/
+say down "$(sha256sum < /tmp/big)"
+say up "$(curl -s -m 200 -H Expect: --data-binary @/tmp/big http://10.0.2.2:18996/)"
+for a in "10.0.2.2 18997" "10.77.0.1 17779" "10.77.0.1 22" "127.0.0.1 17779" "169.254.169.254 80"; do nc -w 4 $a < /dev/null > /dev/null 2>&1 && say open $a; done
+cd /sys/class/net/$n/statistics; say lost $(cat rx_errors rx_dropped tx_errors tx_dropped); [ $(cat rx_packets) -gt 1000 ] && say counted
+httpd -p 8000 -h /tmp; say serves
+nc -l -p 8001 > /dev/null; say off; poweroff -f

@@ -70,6 +70,10 @@ fridolin` what a service said.
 
 `make lint` runs the compiler's stricter checks.
 
+`make guest-check` (x86-64) puts an ordinary Linux into a PC of ours, Debian's with Intel's
+network driver, and lets it use the network, the serial port and the power switch. Docker
+builds its disk; it is no part of the system.
+
 Checks with the real fridolin. They need its checkout, so GitHub does not run them:
 
 | Command | What it does |
