@@ -43,6 +43,11 @@ jobs:
       - name: network, with a real Linux at the other end
         if: ${{ always() && !inputs.only }}
         run: mkdir -p out/check-amd64; tests/linux.sh amd64 2>&1 | tee out/check-amd64/linux.log; grep -c "NET PASS" out/check-amd64/linux.log | grep -qx 2
+      - name: a real Linux in a PC of ours
+        if: ${{ always() && !inputs.only }}
+        run: |
+          grep -qw svm /proc/cpuinfo || { echo "::notice::not a processor of AMD"; exit 0; }
+          make guest-check 2>&1 | tee out/check-amd64/guest.log; grep -q "GUEST PASS" out/check-amd64/guest.log
       # What we expect must be what a real Linux does.
       - name: rights and odd addresses, on a real Linux
         if: ${{ always() && !inputs.only }}

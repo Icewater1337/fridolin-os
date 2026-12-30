@@ -20,6 +20,7 @@ say names "$(curl -s -m 60 http://www.msftconnecttest.com/connecttest.txt)"
 curl -s -m 200 -o /tmp/big http://10.0.2.2:18996/
 say down "$(sha256sum < /tmp/big)"
 say up "$(curl -s -m 200 -H Expect: --data-binary @/tmp/big http://10.0.2.2:18996/)"
+say speed "$(for i in 1 2 3; do curl -s -m 100 -o /dev/null -w '%{speed_download} ' http://10.0.2.2:18996/; curl -s -m 100 -o /dev/null -w '%{speed_upload} ' -H Expect: --data-binary @/tmp/big http://10.0.2.2:18996/; done)"
 for a in "10.0.2.2 18997" "10.77.0.1 17779" "10.77.0.1 22" "127.0.0.1 17779" "169.254.169.254 80"; do nc -w 4 $a < /dev/null > /dev/null 2>&1 && say open $a; done
 cd /sys/class/net/$n/statistics; say lost $(cat rx_errors rx_dropped tx_errors tx_dropped); [ $(cat rx_packets) -gt 1000 ] && say counted
 httpd -p 8000 -h /tmp; say serves

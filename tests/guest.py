@@ -54,6 +54,10 @@ def inside():
     while want and time.time() < began + 300:
         for what, how in re.findall(r"GUEST (\w+) ?(.*)", pc("log", "guest"))[seen:]:
             seen += 1
+            if what == "speed":
+                s = [int(float(x)) // 1_000_000 for x in how.split()]
+                print(f"     down {max(s[::2])} MB/s, up {max(s[1::2])} MB/s")
+                continue
             good = want.pop(what, None) == " ".join(how.split())
             print(f"{'ok  ' if good else 'BAD '} {time.time() - began:4.0f} s  {what} {how}", flush=True)
             bad += [] if good else [what]
