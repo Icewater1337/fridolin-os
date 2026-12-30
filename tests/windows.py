@@ -41,7 +41,9 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     for part in parts:
         minutes = int(os.environ.get("MINUTES", {"install": 150, "use": 60, "plug": 40, "back": 40}[part]))
-        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", "user", "-up", "-time", str(60 * minutes),
+        # With a network it loads its updates before anybody can use it. That takes an hour here.
+        net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
+        cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", cpus, "-net", net, "-up", "-time", str(60 * minutes),
                "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
@@ -108,7 +110,9 @@ def network():
     """a window for commands, which Windows opens in its setup too, and what the network says there"""
     keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7"}
     pc("type", "win", "shift+f10")
-    time.sleep(20)
+    time.sleep(40)
+    pc("type", "win", "alt+tab")
+    time.sleep(3)
     line = "ipconfig /all & ping -n 2 10.77.0.1 & curl -m 20 http://www.msftconnecttest.com/connecttest.txt & curl -sim 20 https://www.microsoft.com/robots.txt"
     pc("type", "win", *[keys.get(c, c) for c in line], "enter")
     time.sleep(50)
@@ -239,7 +243,7 @@ def use():
     say("      it is on since", ask("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('u')"))
     # Windows has much to do after each start. What counts is how quiet it can be.
     least = 9.0
-    for i in range(12):
+    for i in range(40):
         a, t = used(), time.time()
         time.sleep(30)
         least = min(least, (used() - a) / (time.time() - t))
