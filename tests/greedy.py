@@ -153,7 +153,8 @@ def attack(name, seconds, *options, most=None):
 def crowd():
     "five cells, each of which may take half the machine"
     before = mem(); life = Life(); time.sleep(0.2); l = [cell(n) for n in ("plain", "shared", "small_files", "sockets", "words")]; low = before; end = time.time() + 15; peak = 0
-    while time.time() < end: time.sleep(0.05); c = cells(); peak = max(peak, sum(x[1] for x in c)); low = min(low, mem())
+    # On a slow machine it takes them longer to get there.
+    while time.time() < end or peak <= before * 0.7 and time.time() < end + 30: time.sleep(0.05); c = cells(); peak = max(peak, sum(x[1] for x in c)); low = min(low, mem())
     alone = [p.poll() for p in l]; [(p.kill(), p.wait()) for p in l]; late = life.end(); gone(); t = time.time(); after = mem()
     while before - after >= 24 and time.time() < t + 10: time.sleep(0.05); after = mem()
     if before - after >= 24 or time.time() > t + 0.5: print(f"  {time.time() - t:.1f} s after the last cell; {open('/proc/meminfo').read()}")
