@@ -128,12 +128,18 @@ struct Host {
     round: u64,
     next: u32,
     last: usize, // the processor of a machine that ran here last
+    away: bool,  // `own` is as it was left, and `loaded` may be somebody else's
+    loaded: u64, // which large registers are switched on (XCR0)
+    left: u64,   // when it came out the last time
 }
 static HOSTS: [Global<Option<Host>>; smp::MAX] = [const { Global::new(None) }; smp::MAX];
 /// How many numbers there are, and what the processors can do.
 static ABLE: Var<Option<(u32, u32)>> = Var::new(None);
 /// What stops a machine: all ports, and all registers of the model but a few.
 static MAPS: Var<usize> = Var::new(0);
+
+/// `svm::FREE`, if this is a virtual machine itself.
+static FREE: Var<usize> = Var::new(0);
 
 fn prepare() -> Res<()> {
     if MAPS.get() != 0 {
@@ -151,6 +157,7 @@ fn prepare() -> Res<()> {
     }
     ABLE.set(Some(can));
     MAPS.set(maps);
+    FREE.set(if cpuid(1, 0)[2] >> 31 != 0 && !pc::emulated() { svm::FREE } else { 0 });
     Ok(())
 }
 /// This processor, made ready for machines.
@@ -160,9 +167,33 @@ fn host() -> Res<&'static mut Host> {
         let _all = frame::no_charge();
         let (own, save) = (Block::new().ok_or(ENOMEM)?, Frame::zeroed().ok_or(ENOMEM)?);
         unsafe { svm::enable(save.pa()) };
-        *h = Some(Host { own, _save: save, round: 1, next: 1, last: 0 });
+        *h = Some(Host { own, _save: save, round: 1, next: 1, last: 0, away: false, loaded: XMASK.get(), left: 0 });
     }
     Ok(h.as_mut().unwrap())
+}
+
+/// Before another thread runs here, or the program goes on: what a trip leaves behind,
+/// because the next one mostly follows at once.
+pub fn home() {
+    if let Some(h) = HOSTS[smp::me().id.get()].get() {
+        if core::mem::replace(&mut h.away, false) && h.loaded != XMASK.get() {
+            h.loaded = XMASK.get();
+            unsafe { xsetbv(h.loaded) };
+        }
+    }
+}
+/// The shortest trip so far, in cycles: inside, and outside from one to the next.
+static TRIP: [Var<u64>; 2] = [const { Var::new(u64::MAX) }; 2];
+fn trip() -> u64 {
+    TRIP[0].get().saturating_add(TRIP[1].get())
+}
+/// How long a machine's clocks rest at least, in nanoseconds. Each time one rings costs
+/// a few trips, and they must not eat up the processor: neither when a machine asks for
+/// a very fast one, nor where we are a guest ourselves and a trip takes 200
+/// microseconds instead of one.
+fn rest() -> u64 {
+    let ns = trip() as u128 * 1_000_000_000 / machine::TSC_HZ.get().max(1) as u128;
+    (100 * ns).clamp(50_000, 8_000_000) as u64
 }
 
 // ---- memory ----
@@ -240,6 +271,7 @@ impl Machine {
                 break e;
             }
         };
+        home();
         xsave(v.fpu.ptr());
         xrstor(v.program.ptr());
         v.busy.set(false);
@@ -333,19 +365,23 @@ impl Machine {
         v.on.set(Some(here));
         sched::arm();
         smp::leave();
-        let (ours, theirs) = (XMASK.get(), v.xcr0.get());
+        let how = if core::mem::replace(&mut h.away, true) { svm::KNOWN } else { 0 } | FREE.get();
         unsafe {
-            if ours != theirs {
-                xsetbv(theirs);
+            if h.loaded != v.xcr0.get() {
+                h.loaded = v.xcr0.get();
+                xsetbv(h.loaded);
             }
             v.swap_debug(false);
             let begin = cycles();
-            svm::x86_enter_machine(v.block.pa(), v.regs.get(), h.own.pa());
-            v.count.get()[1] += cycles() - begin;
-            v.swap_debug(true);
-            if ours != theirs {
-                xsetbv(ours);
+            svm::x86_enter_machine(v.block.pa(), v.regs.get(), h.own.pa(), how);
+            let end = cycles();
+            if how & svm::KNOWN != 0 {
+                TRIP[1].set(TRIP[1].get().min(begin.saturating_sub(h.left)));
             }
+            TRIP[0].set(TRIP[0].get().min(end.saturating_sub(begin)));
+            h.left = end;
+            v.count.get()[1] += end.saturating_sub(begin);
+            v.swap_debug(true);
         }
         smp::enter();
         v.on.set(None);
@@ -783,6 +819,12 @@ impl Vcpu {
             smp::kick(smp::cpu(c));
         }
     }
+    fn quiet(&self) {
+        self.no_clock();
+        if self.pc.is_some() {
+            self.no_clocks();
+        }
+    }
     fn no_clock(&self) {
         if let Some(t) = self.due.replace(None) {
             time::remove(t);
@@ -805,6 +847,12 @@ impl Vcpu {
             0x800..=0x8ff => 0,
             _ => return None,
         })
+    }
+}
+impl Drop for Machine {
+    /// Clocks that go on ringing hold their processor.
+    fn drop(&mut self) {
+        self.cpus.iter().for_each(|v| v.quiet());
     }
 }
 impl Alarm for Vcpu {

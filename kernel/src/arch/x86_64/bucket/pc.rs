@@ -34,7 +34,7 @@ const TIMER_LINE: usize = 0; // of the five local ones
 const PC_ID: [u32; 3] = [u32::from_le_bytes(*b"Micr"), u32::from_le_bytes(*b"osof"), u32::from_le_bytes(*b"t Hv")];
 
 /// This computer is not one, but QEMU's emulation of one.
-fn emulated() -> bool {
+pub(super) fn emulated() -> bool {
     static KNOWN: Var<Option<bool>> = Var::new(None);
     KNOWN.get().unwrap_or_else(|| {
         let yes = cpuid(1, 0)[2] >> 31 != 0 && cpuid(0x4000_0000, 0)[1] == u32::from_le_bytes(*b"TCGT");
@@ -50,6 +50,7 @@ pub struct Whole {
     calls: Var<u64>,  // where it calls us
     time: Var<u64>,   // where it reads the time
     crash: Var<[u64; 5]>,
+    told: Var<bool>, // that it gave up
 }
 /// Of one processor.
 pub struct Side {
@@ -270,7 +271,12 @@ impl Machine {
             0x36 => s.local[4].set(line(x)),
             0x37 => s.error.set(line(x)),
             0x38 => v.start_timer(x as u32),
-            0x3e => v.clock.set((v.clock.get().0, x as u32 & 0xb)),
+            0x3e => {
+                v.clock.set((v.clock.get().0, x as u32 & 0xb));
+                if v.due.get().is_some() {
+                    v.start_timer(s.first.get().0); // at its new pace
+                }
+            }
             0x3f if s.wide() => v.take(x as usize & 0xff, false),
             _ => {}
         }
@@ -354,7 +360,7 @@ impl Vcpu {
                 if first == 0 {
                     return 0;
                 }
-                let gone = (time::now() - at) >> self.divider();
+                let gone = time::now().saturating_sub(at) >> self.divider();
                 match self.clock.get().0 >> 17 & 3 {
                     1 => first as u64 - gone % first as u64,
                     _ => (first as u64).saturating_sub(gone),
@@ -383,7 +389,7 @@ impl Vcpu {
             let every = (first as u64) << self.divider();
             let (_, next, when) = time::again(at + every, every);
             self.side().first.set((first, next - every));
-            self.due.set(Some(time::add(when, What::Ring(self.clone()))));
+            self.due.set(Some(time::add(when.max(time::now() + rest()), What::Ring(self.clone()))));
         }
     }
 
@@ -522,7 +528,9 @@ impl Vcpu {
         for (i, c) in s.clocks.iter().enumerate() {
             x[24 + 4 * i..28 + 4 * i].copy_from_slice(&[c.set.get(), c.count.get(), c.next.get(), c.said.get() as u64]);
         }
-        [r, x, *self.count.get()]
+        let mut n = *self.count.get();
+        n[30..].copy_from_slice(&[TRIP[0].get(), TRIP[1].get(), rest(), machine::TSC_HZ.get(), ABLE.get().map_or(0, |a| a.0 as u64), 0, 0, 0, 0, 0]);
+        [r, x, n]
     }
     /// Counts why it came out: all, cycles inside, devices, then `KINDS`.
     pub(super) fn counted(&self, why: u64, info: u64) {
@@ -553,6 +561,9 @@ impl Vcpu {
     }
 
     // ---- Microsoft's interface: clocks and messages ----
+    pub(super) fn no_clocks(&self) {
+        self.side().clocks.iter().for_each(|c| c.stop());
+    }
     fn clock_set(self: &Arc<Self>, i: usize, set: u64) {
         let c = &self.side().clocks[i];
         c.stop();
@@ -564,14 +575,15 @@ impl Vcpu {
         c.set.set(set);
         if set & ON != 0 {
             let n = c.count.get();
-            c.next.set(if set & EVERY != 0 { units() + n } else { n });
-            self.clock_wait(i);
+            c.next.set(if set & EVERY != 0 { units().saturating_add(n) } else { n });
+            self.clock_wait(i, 0);
         }
     }
-    fn clock_wait(self: &Arc<Self>, i: usize) {
+    /// `least`: how long it rests at least, in nanoseconds.
+    fn clock_wait(self: &Arc<Self>, i: usize, least: u64) {
         let c = &self.side().clocks[i];
         let left = c.next.get().saturating_sub(units()).min(1 << 50);
-        c.due.set(Some(time::add(time::now() + left * 100, What::Ring(Arc::new(Bell(Arc::downgrade(self), i))))));
+        c.due.set(Some(time::add(time::now() + (left * 100).max(least), What::Ring(Arc::new(Bell(Arc::downgrade(self), i))))));
     }
     fn clock_rings(self: &Arc<Self>, i: usize) {
         let c = &self.side().clocks[i];
@@ -581,7 +593,7 @@ impl Vcpu {
         }
         // Never too early: the two ways to tell the time differ by a hair.
         if units() < c.next.get() {
-            return self.clock_wait(i);
+            return self.clock_wait(i, 0);
         }
         if c.set.get() & DIRECT != 0 {
             self.take(c.set.get() as usize >> 4 & 0xff, false);
@@ -592,8 +604,8 @@ impl Vcpu {
         }
         if c.set.get() & EVERY != 0 {
             let every = c.count.get().max(500);
-            c.next.set((c.next.get() + every).max(units().saturating_sub(every)));
-            self.clock_wait(i);
+            c.next.set(c.next.get().saturating_add(every).max(units().saturating_sub(every)));
+            self.clock_wait(i, rest());
         } else {
             c.set.set(c.set.get() & !ON);
         }
@@ -835,7 +847,9 @@ impl Machine {
             }
             0x4000_0105 => {
                 let c = w.crash.get();
-                println!("machine {}: its system gave up: {:#x} {:#x} {:#x} {:#x} {:#x}", self.space, c[0], c[1], c[2], c[3], c[4]);
+                if !w.told.replace(true) {
+                    println!("machine {}: its system gave up: {:#x} {:#x} {:#x} {:#x} {:#x}", self.space, c[0], c[1], c[2], c[3], c[4]);
+                }
                 s.tell.set(Some(Tell::GaveUp));
             }
             _ if m >> 16 == 0x4000 => {}
@@ -897,6 +911,7 @@ impl Machine {
             x.set(0);
         }
         w.crash.set([0; 5]);
+        w.told.set(false);
         for v in self.cpus.iter().rev() {
             v.wish(if on && v.id == 0 { Wish::PowerOn } else { Wish::PowerOff });
         }

@@ -430,6 +430,7 @@ pub fn below(i: usize, n: usize) -> usize {
 }
 pub unsafe fn switch(old: &Thread, new: &Thread) {
     old.check_stack();
+    bucket::home();
     if old.state.get() != sched::State::Dead && !old.is_idle() {
         xsave(old.fpu.ptr());
     }

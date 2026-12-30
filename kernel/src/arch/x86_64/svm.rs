@@ -123,6 +123,10 @@ impl Block {
 // our own segments back in place. Called and left with interrupts off.
 //
 // The registers: rbx rcx rdx rsi rdi rbp r8..r15. rax and rsp are in the block.
+//
+// The fourth argument says what need not be done, see `KNOWN` and `FREE`. For a real
+// processor these are a few dozen cycles; where we are a guest ourselves each of these
+// instructions is a trip out of our own machine.
 global_asm!(
     r#"
 .global x86_enter_machine
@@ -136,10 +140,15 @@ x86_enter_machine:
     pushq %r15
     pushq %rdx
     pushq %rsi
+    testb $1, %cl
+    jnz 1f
     movq %rdx, %rax
     vmsave %rax
+1:
+    testb $2, %cl
+    jnz 1f
     clgi
-    sti
+1:
     movq %rdi, %rax
     vmload %rax
     movq %rsi, %r15
@@ -157,6 +166,8 @@ x86_enter_machine:
     movq 88(%r15), %r13
     movq 96(%r15), %r14
     movq 104(%r15), %r15
+    // It counts only after the next instruction.
+    sti
     vmrun %rax
     vmsave %rax
     pushq %r15
@@ -208,6 +219,10 @@ x86_enter_machine:
 "#,
     options(att_syntax)
 );
+/// Our own state is saved already, and has not changed.
+pub const KNOWN: usize = 1;
+/// No signal comes that cannot be held up with `cli` (an NMI).
+pub const FREE: usize = 2;
 extern "C" {
-    pub fn x86_enter_machine(block: usize, registers: *mut [u64; 14], own: usize);
+    pub fn x86_enter_machine(block: usize, registers: *mut [u64; 14], own: usize, how: usize);
 }
