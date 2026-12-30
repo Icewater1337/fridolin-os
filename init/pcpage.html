@@ -29,6 +29,7 @@ canvas { max-width: 100%; max-height: 100%; outline: none; cursor: default; touc
 <main id="list">
   <h1>PCs on this computer</h1>
   <div id="pcs"></div>
+  <p id="tight" class="hint"></p>
   <p id="said" role="status"></p>
   <h2>A new one</h2>
   <form id="new">
@@ -85,6 +86,7 @@ async function show() {
     }
     return row;
   }), ...(all.pcs.length ? [] : [el("p", "There is none yet.")]));
+  $("tight").textContent = all.room < 10 * 2 ** 30 ? `Only ${gb(all.room)} GB are free on this computer. When it is full, a PC cannot write any more, and breaks.` : "";
   const files = all.files || [], was = $("file").value;
   $("file").replaceChildren(...files.map(f => el("option", f.name)), ...(files.length ? [] : [el("option", "first add a file, below")]));
   if (was) $("file").value = was;

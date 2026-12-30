@@ -47,6 +47,7 @@ const (
 	pcRoom      = 64 << 10         // of each, in each direction: 64 MB for all of them
 	pcAnswers   = 10 * time.Second // so long a keeper has to say yes
 	pcMostFiles = 1 << 40
+	pcTight     = 10 // gigabytes: from here on the free room is mentioned
 	pcOffWithin = 2 * time.Minute
 )
 
@@ -213,6 +214,16 @@ func (k *pcs) needed() bool {
 	})
 }
 func (k *pcs) file(name string) string { return filepath.Join(k.folder, "files", name) }
+
+// room is how many bytes are free where the PCs' disks lie. They take it as they fill up,
+// and one that cannot write any more breaks.
+func (k *pcs) room() int64 {
+	var s syscall.Statfs_t
+	if syscall.Statfs(k.folder, &s) != nil {
+		return 0
+	}
+	return int64(s.Bavail) * s.Bsize
+}
 func (k *pcs) list() (l []*pcOne) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -550,6 +561,9 @@ func (k *pcs) table(asJSONText bool) ([]byte, error) {
 		rows = append(rows, r)
 		fmt.Fprintf(&b, "%-20s %-4s %6d MB  %2d processors  disk %d of %d GB  %s\n", r.Name, r.Status, r.Memory, r.CPUs, r.Used>>30, r.Disk, r.Installer)
 	}
+	if n := k.room() >> 30; n < pcTight {
+		fmt.Fprintf(&b, "only %d GB are free on this computer; a PC that cannot write breaks\n", n)
+	}
 	if asJSONText {
 		s, err := asJSON(rows)
 		return []byte(s), err
@@ -714,7 +728,11 @@ func (k *pcs) create(name string, has map[string][]string) ([]byte, error) {
 	}
 	k.all[name] = one
 	note("%s is new", name)
-	return []byte("now: pc start " + name + "\n"), nil
+	more := ""
+	if n := k.room() >> 30; n < int64(p.Disk) {
+		more = fmt.Sprintf("its disk may grow to %d GB, but only %d GB are free on this computer\n", p.Disk, n)
+	}
+	return []byte(more + "now: pc start " + name + "\n"), nil
 }
 
 // save keeps the plan, and makes the disk as large as it says.
@@ -797,6 +815,9 @@ func (p *pcOne) start() error {
 	}
 	if err := possible(); err != nil {
 		return err
+	}
+	if p.k.room() < 512<<20 {
+		return errors.New("the disk of this computer is full, and a PC that cannot write breaks")
 	}
 	fd, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {

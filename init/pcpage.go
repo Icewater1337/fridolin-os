@@ -288,7 +288,7 @@ func (x *pcPage) answer(w http.ResponseWriter, q *http.Request) {
 			return
 		}
 		h.Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"pcs": json.RawMessage(b), "files": l})
+		json.NewEncoder(w).Encode(map[string]any{"pcs": json.RawMessage(b), "files": l, "room": x.k.room()})
 	case q.Method == "POST" && p == "/do":
 		var args []string
 		if json.NewDecoder(io.LimitReader(q.Body, 1<<20)).Decode(&args) != nil || len(args) == 0 || !slices.Contains([]string{"new", "set", "start", "stop", "rm", "drop", "get"}, args[0]) {
