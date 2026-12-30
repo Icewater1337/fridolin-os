@@ -438,10 +438,9 @@ impl Vcpu {
             None => s.free.get().is_some() && s.free.get() == served && wanted == [0; 4],
         };
         let new = if only { n.or(served) } else { None };
-        if new.is_some() != s.free.get().is_some() {
-            if !self.word().is_some_and(|w| user::put(w, new.is_some() as u32).is_ok()) {
-                return s.free.set(None);
-            }
+        let same = new.is_some() == s.free.get().is_some();
+        if !same && !self.word().is_some_and(|w| user::put(w, new.is_some() as u32).is_ok()) {
+            return s.free.set(None);
         }
         s.free.set(new);
     }
