@@ -363,6 +363,10 @@ def quiet(what, rounds):
         if least < 0.03 and i > 3:
             break
     say(what, f"{100 * least:.1f}% of a processor")
+    a, t = trips(), time.time()
+    time.sleep(30)
+    b, t = trips(), time.time() - t
+    say("      out in a second for", ", ".join(f"{k} {(b[k] - a.get(k, 0)) / t:.0f}" for k in b if b[k] - a.get(k, 0) > t))
     return least
 
 

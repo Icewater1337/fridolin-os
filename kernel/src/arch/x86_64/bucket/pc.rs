@@ -77,6 +77,7 @@ pub struct Side {
     sources: [Var<u64>; 16],
     fresh: Var<bool>, // a message to leave, or a place for one
     clocks: [Clock; 4],
+    calm: Var<u32>, // so many beats in a row found it asleep, and nothing else woke it
 }
 /// Something the program has to know.
 #[derive(Clone, Copy)]
@@ -101,6 +102,13 @@ impl Alarm for Bell {
         }
     }
 }
+
+/// A clock that rings again and again is a beat. A processor that sleeps, and that only its
+/// beat wakes, gets 64 of them in a second, as in any PC. Windows asks for 575, and leaves
+/// it at that while it has nothing to do. It looks at the time itself, so it misses nothing.
+/// Whatever else happens brings the full pace back.
+const CALM: u32 = 8;
+const SLOW: u64 = 15_625_000;
 
 const ON: u64 = 1; // bits of a clock
 const EVERY: u64 = 2;
@@ -141,6 +149,7 @@ impl Side {
             sources: [const { Var::new(0) }; 16],
             fresh: Var::new(false),
             clocks: Default::default(),
+            calm: Var::new(0),
         };
         s.clean(true);
         s
@@ -312,6 +321,10 @@ impl Vcpu {
         (self.id as u32 >> 4) << 16 | 1 << (self.id & 15)
     }
     fn take(&self, n: usize, held: bool) {
+        self.side().calm.set(0);
+        self.takes(n, held);
+    }
+    fn takes(&self, n: usize, held: bool) {
         if n >= 16 {
             let s = self.side();
             s.held.set(if held { with(s.held.get(), n) } else { without(s.held.get(), n) });
@@ -596,8 +609,10 @@ impl Vcpu {
         if units() < c.next.get() {
             return self.clock_wait(i, 0);
         }
+        let calm = &self.side().calm;
+        calm.set(if self.life.get() == Life::Halted { calm.get().saturating_add(1) } else { 0 });
         if c.set.get() & DIRECT != 0 {
-            self.take(c.set.get() as usize >> 4 & 0xff, false);
+            self.takes(c.set.get() as usize >> 4 & 0xff, false);
         } else {
             c.said.set(true);
             self.side().fresh.set(true);
@@ -606,7 +621,7 @@ impl Vcpu {
         if c.set.get() & EVERY != 0 {
             let every = c.count.get().max(500);
             c.next.set(c.next.get().saturating_add(every).max(units().saturating_sub(every)));
-            self.clock_wait(i, rest());
+            self.clock_wait(i, if calm.get() > CALM { SLOW } else { rest() });
         } else {
             c.set.set(c.set.get() & !ON);
         }
@@ -634,7 +649,7 @@ impl Vcpu {
             if user::put(place + 4, 24u32).is_ok() && user::put(place + 8, body).is_ok() && user::put(place, RANG).is_ok() {
                 let to = s.sources[source].get();
                 if to >> 16 & 1 == 0 {
-                    self.take(to as usize & 0xff, false);
+                    self.takes(to as usize & 0xff, false);
                 }
             }
         }
