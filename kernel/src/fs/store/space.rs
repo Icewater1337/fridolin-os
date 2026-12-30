@@ -145,7 +145,7 @@ impl Space {
             }
         }
     }
-    /// The next free blocks the disk is to be told of. They count as used until
+    /// The next free blocks the disk is to be told of. They are held until
     /// `forgotten`, so that nobody takes them meanwhile.
     pub fn take_free(&mut self, most: u64) -> Option<(u64, u64)> {
         let (from, end) = match self.all {
@@ -164,13 +164,15 @@ impl Space {
         } else if rest < end {
             self.news.push((rest, (end - rest) as u32));
         }
-        let free = &self.counts.free;
-        free.set(free.get() - n);
+        let c = &self.counts;
+        c.free.set(c.free.get() - n);
+        c.held.set(c.held.get() + n);
         Some((start, n))
     }
     pub fn forgotten(&mut self, start: u64, n: u64) {
         (start..start + n).for_each(|b| self.used[(b / 64) as usize] &= !(1 << (b % 64)));
         let c = &self.counts;
+        c.held.set(c.held.get() - n);
         c.free.set(c.free.get() + n);
         c.forgot.set(c.forgot.get() + n);
     }
