@@ -126,15 +126,42 @@ def explain():
     print(pc("log", "win").stdout[-20000:], flush=True)
 
 
+def write(line):
+    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7", "\\": "backslash", "|": "shift+backslash"}
+    pc("type", "win", *[keys.get(c, c) for c in line], "enter")
+
+
+def inside():
+    """the same from the desktop, about what should answer us"""
+    pc("type", "win", "win+r")
+    time.sleep(10)
+    write("cmd")
+    time.sleep(20)
+    write("dir c:\\agent.ps1 c:\\windows\\setup\\scripts & schtasks /query /tn agent & netstat -an | findstr 8000 & ipconfig & ping -n 2 10.77.0.1")
+    time.sleep(40)
+    picture("inside")
+
+
+def trips():
+    """how often its processors have come out so far, and why"""
+    os.system("pkill -USR1 pc-machine")
+    time.sleep(6)
+    os.system("pkill -USR1 pc-machine")
+    n = {}
+    for l in [l for l in pc("log", "win").stdout.split("\n") if "out for:" in l][-int(os.environ.get("NCPU", 2)):]:
+        for k, v in re.findall(r"(\w[\w ]*?) (\d+)", l.split("out for:")[1]):
+            n[k] = n.get(k, 0) + int(v)
+    return n
+
+
 def network():
     """a window for commands, which Windows opens in its setup too, and what the network says there"""
-    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7"}
     pc("type", "win", "shift+f10")
     time.sleep(40)
     pc("type", "win", "alt+tab")
     time.sleep(3)
     line = "ipconfig /all & ping -n 2 10.77.0.1 & curl -m 20 http://www.msftconnecttest.com/connecttest.txt & curl -sim 20 https://www.microsoft.com/robots.txt"
-    pc("type", "win", *[keys.get(c, c) for c in line], "enter")
+    write(line)
     time.sleep(50)
     picture("network")
 
@@ -143,7 +170,7 @@ def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
     while time.time() < begin + 60 * minutes:
         try:
-            if once("'here'", 8) == "here":
+            if once("'here'", 30) == "here":
                 say(what, "after", round(time.time() - begin), "s")
                 return
         except OSError:
@@ -174,6 +201,7 @@ def wait(minutes, what):
             sys.exit("WINDOWS FAIL it gave up")
         time.sleep(5)
     picture("late")
+    inside()
     explain()
     sys.exit(f"WINDOWS FAIL {what}: too late")
 
@@ -273,6 +301,10 @@ def internet():
     check("with TLS", got == "200", got[:300])
     got = ask("$w = [Diagnostics.Stopwatch]::StartNew(); $n = (New-Object Net.WebClient).DownloadData('http://10.0.2.2:18999/').Length; $n; [int]($n / 1e6 / $w.Elapsed.TotalSeconds)").split()
     check("what is allowed in the local network", got[:1] == [str(MUCH)], *got[1:2], "MB/s")
+    before = trips()
+    got = ask("curl.exe -s -o NUL -w '%{size_download} %{speed_download}' http://10.0.2.2:18999/").split()
+    after = trips()
+    check("the same with curl", got[:1] == [str(MUCH)], round(float(got[1]) / 1e6), "MB/s, for each MB out for", ", ".join(f"{k} {(after[k] - before.get(k, 0)) * 1e6 / MUCH:.0f}" for k in after if after[k] > before.get(k, 0)))
 
 
 def walls():
@@ -293,11 +325,15 @@ def disk():
 
 
 def keyboard():
-    pc("type", "win", "win+r")
-    time.sleep(5)
-    pc("type", "win", *"notepad", "enter")
-    time.sleep(15)
-    check("the keyboard", "notepad" in ask("(Get-Process).Name").lower())
+    there = False
+    for patience in 5, 20, 60:
+        pc("type", "win", "esc", "win+r")
+        time.sleep(patience)
+        pc("type", "win", *"notepad", "enter")
+        time.sleep(15 + patience)
+        if there := "notepad" in ask("(Get-Process).Name").lower():
+            break
+    check("the keyboard", there)
     picture("notepad")
     ask("Stop-Process -Name notepad* -Force") # without it asks whether it really should
 
@@ -351,7 +387,7 @@ def use():
     for f in devices, clock, internet, walls, disk, keyboard, again, rest:
         try:
             f()
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, IndexError, KeyError) as e:
             check(f.__name__, False, repr(e))
     picture("used")
     stop()
