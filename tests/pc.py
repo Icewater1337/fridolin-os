@@ -47,7 +47,7 @@ def ask(method, path, body=None, **head):
     c = http.client.HTTPConnection("127.0.0.1", 17779, timeout=20)
     c.request(method, path, body, {k.replace("_", "-"): v for k, v in head.items()})
     r = c.getresponse()
-    return r.status, r.read(), r.getheader("Set-Cookie")
+    return r.status, r.read()
 
 
 def inside():
@@ -85,20 +85,23 @@ def inside():
     ok("and no network", len(open(f"/proc/{keeper}/net/dev").read().split("\n")) <= 4, open(f"/proc/{keeper}/net/dev").read())
 
     # The page: only with a link, and only for itself.
-    ok("no page without a link", ask("GET", "/")[0] == 403 and ask("GET", "/list")[0] == 403 and ask("GET", "/screen/own")[0] == 403)
+    ok("nothing without a link", b"own" not in ask("GET", "/")[1].split(b"<script>")[0].split() and ask("GET", "/list")[0] == 403 and ask("GET", "/screen/own")[0] == 403)
     link = re.search(r"/login\?key=\S+", good("open"))[0]
-    status, _, cookie = ask("GET", link)
-    ok("the link", status == 200 and "HttpOnly" in cookie and "SameSite=Strict" in cookie)
-    cookie = cookie.split(";")[0]
+    status, b = ask("GET", link)
+    key = re.search(r"'pc', '([\w-]{32})'", b.decode())[1]
+    ok("the link", status == 200)
+    let_in = {"Authorization": "Bearer " + key}
     ok("works once", ask("GET", link)[0] == 403)
-    status, b, _ = ask("GET", "/list", Cookie=cookie)
+    # A browser would send a cookie to the PC's own ports too.
+    ok("no cookie", ask("GET", "/list", Cookie="pc=" + key)[0] == 403)
+    status, b = ask("GET", "/list", **let_in)
     ok("the list", status == 200 and [(p["name"], p["status"]) for p in json.loads(b)["pcs"]] == [("own", "on")], b.decode())
     here = "http://127.0.0.1:17779"
-    ok("not for other pages", ask("POST", "/do", '["stop","own","--force"]', Cookie=cookie, Origin="http://example.com")[0] == 403 and ask("POST", "/do", '["stop","own","--force"]', Cookie=cookie)[0] == 403)
-    ok("nor all commands", ask("POST", "/do", '["log","own"]', Cookie=cookie, Origin=here)[0] == 400)
+    ok("not for other pages", ask("POST", "/do", '["stop","own","--force"]', **let_in, Origin="http://example.com")[0] == 403 and ask("POST", "/do", '["stop","own","--force"]', **let_in)[0] == 403)
+    ok("nor all commands", ask("POST", "/do", '["log","own"]', **let_in, Origin=here)[0] == 400)
 
     s = socket.create_connection(("127.0.0.1", 17779), 20)
-    s.sendall(f"GET /screen/own HTTP/1.1\r\nHost: 127.0.0.1:17779\r\nOrigin: {here}\r\nCookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(bytes(16)).decode()}\r\n\r\n".encode())
+    s.sendall(f"GET /screen/own HTTP/1.1\r\nHost: 127.0.0.1:17779\r\nOrigin: {here}\r\nSec-WebSocket-Protocol: pc, {key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(bytes(16)).decode()}\r\n\r\n".encode())
     f = s.makefile("rb")
     ok("a socket", b" 101 " in f.readline())
     while f.readline() != b"\r\n":

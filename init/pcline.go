@@ -50,7 +50,7 @@ func getMessage(r io.Reader, most int) ([]byte, error) {
 // ---- inside: the keeper ----
 
 func (k *pcKeeper) listen(line io.ReadWriteCloser) *mux {
-	m := newMux(line, false, 256, func(s *stream, text []byte) {
+	m := newMuxOf(pcRoom, line, false, 256, func(s *stream, text []byte) {
 		var w pcWish
 		json.Unmarshal(text, &w)
 		if w.Do != "connect" {

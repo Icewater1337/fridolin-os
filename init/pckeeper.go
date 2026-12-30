@@ -404,6 +404,7 @@ type fileAs struct {
 
 func pcIntoCell(args []string, ram uint64, bound bool, files []fileAs) error {
 	var n []string
+	most := uint64(64 << 20) // nothing that it writes to gets longer
 	for i, f := range files {
 		fd := -1
 		if f.name != "" {
@@ -414,15 +415,22 @@ func pcIntoCell(args []string, ram uint64, bound bool, files []fileAs) error {
 			} else if err != nil {
 				return fmt.Errorf("%s: %w", f.name, err)
 			}
+			var st syscall.Stat_t
+			if f.how&syscall.O_ACCMODE != syscall.O_RDONLY && syscall.Fstat(fd, &st) == nil {
+				most = max(most, uint64(st.Size))
+			}
 		}
 		n = append(n, strconv.Itoa(fd))
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: most, Max: most}); err != nil {
+		return err
 	}
 	me, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	// Its memory, the tables for that, its screen, and this program.
-	most := ram + ram/128 + 384<<20
+	most = ram + ram/128 + 384<<20
 	cell := []string{"--clearenv", "--unshare-net"}
 	if bound {
 		cell = append(cell, "--die-with-parent")
@@ -495,6 +503,7 @@ type listener struct {
 	k    *pcKeeper
 	to   io.Writer
 	cd   *diskFile
+	mu   sync.Mutex // any processor may say something
 	line []byte
 
 	pressed int
@@ -503,6 +512,8 @@ type listener struct {
 }
 
 func (l *listener) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.to != nil {
 		l.to.Write(b)
 	}

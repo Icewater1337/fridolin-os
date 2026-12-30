@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -463,6 +464,16 @@ func (l *logFile) open() error {
 }
 func (l *logFile) Close() { l.f.Close() }
 
+// plain is text without what a terminal would take for orders.
+func plain(b []byte) []byte {
+	return bytes.Map(func(r rune) rune {
+		if r < ' ' && r != '\n' && r != '\t' || r >= 0x7f && r < 0xa0 {
+			return -1
+		}
+		return r
+	}, b)
+}
+
 // copy writes line by line with the time before it. When the file is full it
 // becomes the old one, and the one before that goes.
 func (l *logFile) copy(r io.Reader) {
@@ -470,6 +481,7 @@ func (l *logFile) copy(r io.Reader) {
 	for {
 		line, err := b.ReadSlice('\n')
 		if len(line) > 0 {
+			line = plain(line)
 			out := append([]byte(time.Now().UTC().Format("2006-01-02T15:04:05.000Z ")), line...)
 			if out[len(out)-1] != '\n' {
 				out = append(out, '\n')

@@ -27,7 +27,7 @@ const (
 	muxMore  = 5 // there is room for so many bytes more
 
 	muxPart = 32 << 10
-	muxRoom = 256 << 10 // so much may be under way in each direction of a stream
+	muxRoom = 256 << 10 // the usual room of a stream
 
 	muxWithin = 30 * time.Second // a part has to get into the line, or it is dead
 )
@@ -40,6 +40,7 @@ type mux struct {
 	line   io.ReadWriteCloser
 	opened func(s *stream, request []byte)
 	most   int // streams that the other side may have open, or that still keep us busy
+	room   int // so much may be under way in each direction of a stream; both ends agree
 
 	out sync.Mutex
 
@@ -53,7 +54,10 @@ type mux struct {
 
 // newMux begins with one end of a line. Exactly one of the two is first.
 func newMux(line io.ReadWriteCloser, first bool, most int, opened func(*stream, []byte)) *mux {
-	m := &mux{line: line, opened: opened, most: most, streams: map[uint32]*stream{}, next: 2, over: make(chan struct{})}
+	return newMuxOf(muxRoom, line, first, most, opened)
+}
+func newMuxOf(room int, line io.ReadWriteCloser, first bool, most int, opened func(*stream, []byte)) *mux {
+	m := &mux{line: line, opened: opened, most: most, room: room, streams: map[uint32]*stream{}, next: 2, over: make(chan struct{})}
 	if first {
 		m.next = 1
 	}
@@ -183,7 +187,7 @@ func (m *mux) take(id uint32, kind byte, data []byte) error {
 	defer s.mu.Unlock()
 	switch kind {
 	case muxData:
-		if s.ended || len(s.in)+s.owed+len(data) > muxRoom {
+		if s.ended || len(s.in)+s.owed+len(data) > m.room {
 			return errors.New("more data than there is room for")
 		}
 		if s.closed {
@@ -200,7 +204,7 @@ func (m *mux) take(id uint32, kind byte, data []byte) error {
 		if len(data) != 4 {
 			return errors.New("no number")
 		}
-		s.room = min(s.room+int(binary.LittleEndian.Uint32(data)), muxRoom)
+		s.room = min(s.room+int(min(binary.LittleEndian.Uint32(data), 1<<30)), m.room)
 	default:
 		return errors.New("an unknown kind of part")
 	}
@@ -229,7 +233,7 @@ type stream struct {
 }
 
 func newStream(m *mux, id uint32) *stream {
-	s := &stream{m: m, id: id, room: muxRoom}
+	s := &stream{m: m, id: id, room: m.room}
 	s.news = sync.NewCond(&s.mu)
 	return s
 }
@@ -303,7 +307,7 @@ func (s *stream) Read(p []byte) (int, error) {
 	}
 	s.owed += n
 	more := 0
-	if s.owed >= muxRoom/4 && !s.ended && s.err == nil {
+	if s.owed >= s.m.room/4 && !s.ended && s.err == nil {
 		more, s.owed = s.owed, 0
 	}
 	s.mu.Unlock()

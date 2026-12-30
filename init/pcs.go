@@ -43,7 +43,9 @@ const (
 	pcsRest     = 20 * time.Second // after so long with nothing to do it goes
 	pcsSocket   = "socket"
 	pcsPort     = 17779 // the page, for this computer only
-	pcStreams   = 2048
+	pcStreams   = 1024
+	pcRoom      = 64 << 10         // of each, in each direction: 64 MB for all of them
+	pcAnswers   = 10 * time.Second // so long a keeper has to say yes
 	pcMostFiles = 1 << 40
 	pcOffWithin = 2 * time.Minute
 )
@@ -850,7 +852,7 @@ func (p *pcOne) start() error {
 	}
 	r := &pcRuns{proc: c.Process, since: time.Now(), ended: make(chan struct{})}
 	way := newWay(plan)
-	r.line = newMux(ours, true, pcStreams, way.serve)
+	r.line = newMuxOf(pcRoom, ours, true, pcStreams, way.serve)
 	for _, a := range plan.Publish {
 		if err := r.door(a); err != nil {
 			note("%s: %v", plan.Name, err)
@@ -872,7 +874,7 @@ func (p *pcOne) start() error {
 		}
 		r.line.end(errLine)
 		p.mu.Lock()
-		r.result = strings.TrimSpace(last.text())
+		r.result = string(plain([]byte(last.text())))
 		p.runs = nil
 		p.mu.Unlock()
 		note("%s is off (%v)", plan.Name, cmp.Or(fmt.Sprint(err), "well"))
@@ -922,7 +924,11 @@ func (p *pcOne) end(force, all bool) error {
 	}
 	if !force {
 		for wait := pcOffWithin; wait > 0; wait -= 20 * time.Second {
-			r.ask(pcWish{Do: "button"})
+			go func() { // the keeper may be deaf
+				if s, err := r.ask(pcWish{Do: "button"}); err == nil {
+					s.Close()
+				}
+			}()
 			select {
 			case <-r.ended:
 				return nil
@@ -945,6 +951,8 @@ func (r *pcRuns) ask(w pcWish) (*stream, error) {
 	if err != nil {
 		return nil, err
 	}
+	late := time.AfterFunc(pcAnswers, func() { s.fail(errors.New("no answer")) })
+	defer late.Stop()
 	var ok [1]byte
 	if _, err := io.ReadFull(s, ok[:]); err != nil || ok[0] != 0 {
 		s.Close()
@@ -1107,6 +1115,10 @@ func (w *way) allowed(a netip.AddrPort) bool {
 	if !to.Is4() || thisComputer(to) || to.As4()[0] == 0 || to.As4()[0] >= 224 {
 		return false
 	}
+	// Public by their numbers, but for the inside of networks; clouds have services there.
+	if to == netip.AddrFrom4([4]byte{168, 63, 129, 16}) || netip.PrefixFrom(netip.AddrFrom4([4]byte{192}), 24).Contains(to) {
+		return false
+	}
 	for _, r := range w.plan.Allow {
 		if p, port, err := pcRule(r); err == nil && p.Contains(to) && (port == 0 || port == int(a.Port())) {
 			return true
@@ -1184,7 +1196,7 @@ func (w *way) serve(s *stream, text []byte) {
 		w.name <- struct{}{}
 		defer func() { <-w.name }()
 		s.Write([]byte{0})
-		if b, err := getMessage(s, 4096); err == nil {
+		if b, err := getMessage(s, 512); err == nil && question(b) {
 			if a, err := askNames(b); err == nil {
 				putMessage(s, a)
 				s.CloseWrite()
@@ -1192,6 +1204,35 @@ func (w *way) serve(s *stream, text []byte) {
 			}
 		}
 	}
+}
+
+// question: an ordinary one for one name, and nothing else. This computer's name server
+// may trust it with more than a PC should have.
+func question(q []byte) bool {
+	two := func(at int) int { return int(q[at])<<8 | int(q[at+1]) }
+	if len(q) < 17 || q[2]&0xf8 != 0 || two(4) != 1 || two(6) != 0 || two(8) != 0 || two(10) > 1 {
+		return false
+	}
+	at := 12
+	for q[at] != 0 {
+		if q[at] > 63 || at > 12+255 || at+int(q[at])+6 > len(q) {
+			return false
+		}
+		at += 1 + int(q[at])
+	}
+	at++
+	if len(q) < at+4 {
+		return false
+	}
+	kind := two(at)
+	if kind == 0 || kind >= 249 && kind <= 254 || two(at+2) != 1 { // not whole zones
+		return false
+	}
+	at += 4
+	if two(10) == 0 {
+		return at == len(q)
+	}
+	return len(q) >= at+11 && q[at] == 0 && two(at+1) == 41 && len(q) == at+11+two(at+9) // EDNS
 }
 
 // askNames passes a question on to the server that this computer asks itself.

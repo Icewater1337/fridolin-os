@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -210,13 +211,17 @@ func pcSum(s string) string {
 }
 
 func (x *pcPage) allowed(q *http.Request) bool {
-	c, err := q.Cookie("pc")
-	if err != nil {
-		return false
+	// Not a cookie: a browser sends those to every port of this computer, and at another
+	// one may sit a program of the PC itself ("--publish"). The page keeps it and shows it.
+	key, ok := strings.CutPrefix(q.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		if key, ok = strings.CutPrefix(q.Header.Get("Sec-WebSocket-Protocol"), "pc, "); !ok {
+			return false
+		}
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	t, ok := x.known[pcSum(c.Value)]
+	t, ok := x.known[pcSum(key)]
 	return ok && time.Since(t) < pcsStays
 }
 func (x *pcPage) login(w http.ResponseWriter, q *http.Request) {
@@ -238,10 +243,8 @@ func (x *pcPage) login(w http.ResponseWriter, q *http.Request) {
 	x.known[pcSum(s)] = time.Now()
 	b, _ := json.Marshal(x.known)
 	os.WriteFile(x.file("sessions"), b, 0o600)
-	http.SetCookie(w, &http.Cookie{Name: "pc", Value: s, Path: "/", HttpOnly: true, Secure: q.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(pcsStays / time.Second)})
-	// Not a redirect: a strict cookie would not come along from another site's link.
 	w.Header().Set("Content-Type", "text/html")
-	io.WriteString(w, `<meta http-equiv="refresh" content="0;url=/">`)
+	fmt.Fprintf(w, "<script>localStorage.setItem('pc', '%s'); location.replace('/')</script>", s)
 }
 
 func (x *pcPage) answer(w http.ResponseWriter, q *http.Request) {
@@ -252,6 +255,11 @@ func (x *pcPage) answer(w http.ResponseWriter, q *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	if q.URL.Path == "/login" {
 		x.login(w, q)
+		return
+	}
+	if q.Method == "GET" && (q.URL.Path == "/" || strings.HasPrefix(q.URL.Path, "/pc/")) { // it holds no secret
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(pcPageText)
 		return
 	}
 	if !x.allowed(q) {
@@ -297,9 +305,6 @@ func (x *pcPage) answer(w http.ResponseWriter, q *http.Request) {
 		if err := x.k.get("-", []string{p[len("/files/"):]}, q.Body, func(string) {}); err != nil {
 			bad(err)
 		}
-	case q.Method == "GET" && (p == "/" || strings.HasPrefix(p, "/pc/")):
-		h.Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(pcPageText)
 	default:
 		http.NotFound(w, q)
 	}
@@ -359,13 +364,14 @@ func unpack(b []byte) (w, h int, tiles []pc.Tile, err error) {
 	if w*h > 4096*4096 {
 		return 0, 0, nil, errors.New("a screen that is too large")
 	}
+	left := w * h // no place comes twice
 	for range two(b[4:]) {
 		var g [6]byte
 		if _, err := io.ReadFull(r, g[:]); err != nil {
 			return 0, 0, nil, err
 		}
 		t := pc.Tile{X: two(g[:]), Y: two(g[2:]), W: int(g[4]), H: int(g[5])}
-		if t.X+t.W > w || t.Y+t.H > h {
+		if left -= t.W * t.H; left < 0 || t.X+t.W > w || t.Y+t.H > h {
 			return 0, 0, nil, errors.New("a piece that is outside of its screen")
 		}
 		t.RGB = make([]byte, 3*t.W*t.H)
@@ -400,7 +406,7 @@ func openSocket(w http.ResponseWriter, q *http.Request) (*webSocket, error) {
 	}
 	c.SetDeadline(time.Time{})
 	s := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	_, err = c.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(s[:]) + "\r\n\r\n"))
+	_, err = c.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: pc\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(s[:]) + "\r\n\r\n"))
 	return &webSocket{Conn: c, r: rw.Reader}, err
 }
 func (s *webSocket) put(kind byte, b []byte) error {

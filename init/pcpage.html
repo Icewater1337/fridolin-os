@@ -56,8 +56,9 @@ canvas { max-width: 100%; max-height: 100%; outline: none; cursor: default; touc
 <script>
 "use strict";
 const $ = id => document.getElementById(id), say = t => $("said").textContent = t;
+const key = localStorage.getItem("pc") || "none", mine = { Authorization: "Bearer " + key }; // from the link of "pc open"
 async function ask(args) {
-  const a = await fetch("/do", { method: "POST", body: JSON.stringify(args) });
+  const a = await fetch("/do", { method: "POST", headers: mine, body: JSON.stringify(args) });
   if (!a.ok) throw new Error(await a.text());
 }
 function el(tag, text, ...more) { const e = document.createElement(tag); if (text) e.textContent = text; e.append(...more); return e }
@@ -68,7 +69,7 @@ function button(text, what, main) {
 }
 let last = "";
 async function show() {
-  let a; try { a = await fetch("/list") } catch { return }
+  let a; try { a = await fetch("/list", { headers: mine }) } catch { return }
   if (!a.ok) { say(await a.text()); return }
   const text = await a.text(); if (text === last) return; last = text;
   const all = JSON.parse(text), gb = n => (n / 2 ** 30).toFixed(1);
@@ -97,7 +98,7 @@ $("new").onsubmit = async e => {
 $("add").onclick = () => $("pick").click();
 $("pick").onchange = () => {
   const f = $("pick").files[0]; if (!f) return;
-  const x = new XMLHttpRequest(); x.open("PUT", "/files/" + encodeURIComponent(f.name));
+  const x = new XMLHttpRequest(); x.open("PUT", "/files/" + encodeURIComponent(f.name)); x.setRequestHeader("Authorization", mine.Authorization);
   $("add").disabled = true;
   x.upload.onprogress = e => $("load").textContent = `${f.name}: ${(100 * e.loaded / e.total).toFixed(0)} %`;
   x.onloadend = () => { $("add").disabled = false; $("load").textContent = x.status === 200 ? "" : x.responseText || "It did not arrive."; $("pick").value = ""; show() };
@@ -117,32 +118,38 @@ const send = (...b) => { if (line && line.readyState === 1) line.send(new Uint8A
 async function paint(b) {
   const d = new DataView(b), w = d.getUint16(0, true), h = d.getUint16(2, true);
   let n = d.getUint16(4, true);
-  if (w > 4096 || h > 4096) throw new Error("size");
+  if (w > 4096 || h > 4096) { $("state").textContent = "This screen is larger than what this page can show. Choose a smaller one in Windows."; return }
   if (!w || !h) { $("state").textContent = "The screen is dark."; return }
   $("state").textContent = "";
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h }
-  const t = new Uint8Array(await new Response(new Blob([new Uint8Array(b, 6)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+  // No place comes twice, so this is the most there can be. The other side is not trusted.
+  const t = new Uint8Array(3 * w * h + 6 * n), r = new Blob([new Uint8Array(b, 6)]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+  let got = 0;
+  for (let part; !(part = await r.read()).done; got += part.value.length) {
+    if (got + part.value.length > t.length) { r.cancel(); throw new Error("too much") }
+    t.set(part.value, got);
+  }
   for (let p = 0; n > 0; n--) {
     const x = t[p] | t[p + 1] << 8, y = t[p + 2] | t[p + 3] << 8, tw = t[p + 4], th = t[p + 5];
     p += 6;
-    if (!tw || !th || x + tw > w || y + th > h || p + 3 * tw * th > t.length) throw new Error("piece");
+    if (!tw || !th || x + tw > w || y + th > h || p + 3 * tw * th > got) throw new Error("piece");
     const i = g.createImageData(tw, th), q = i.data;
     for (let k = 0; k < q.length; k += 4) { q[k] = t[p++]; q[k + 1] = t[p++]; q[k + 2] = t[p++]; q[k + 3] = 255 }
     g.putImageData(i, x, y);
   }
 }
 function connect() {
-  const mine = name; if (!mine) return;
-  const s = line = new WebSocket(location.origin.replace("http", "ws") + "/screen/" + mine);
+  const it = name; if (!it) return;
+  const s = line = new WebSocket(location.origin.replace("http", "ws") + "/screen/" + it, ["pc", key]);
   s.binaryType = "arraybuffer";
   s.onmessage = async e => { try { await paint(e.data) } catch { send(5); return } if (s === line) send(3) };
   s.onclose = async () => {
-    if (s !== line || name !== mine) return;
+    if (s !== line || name !== it) return;
     line = null;
-    const a = await fetch("/list").then(a => a.json()).catch(() => null), p = a && a.pcs.find(p => p.name === mine);
+    const a = await fetch("/list", { headers: mine }).then(a => a.json()).catch(() => null), p = a && a.pcs.find(p => p.name === it);
     $("state").replaceChildren(!a ? "No connection." : !p || p.status === "on" ? "One moment …" : "It is off. ");
-    if (p && p.status !== "on") $("state").append(button("Switch on", async () => { await ask(["start", mine]); connect() }, true));
-    else setTimeout(() => { if (name === mine && !line) connect() }, 1500);
+    if (p && p.status !== "on") $("state").append(button("Switch on", async () => { await ask(["start", it]); connect() }, true));
+    else setTimeout(() => { if (name === it && !line) connect() }, 1500);
   };
 }
 function open(n) { history.pushState(null, "", "/pc/" + n); route() }
