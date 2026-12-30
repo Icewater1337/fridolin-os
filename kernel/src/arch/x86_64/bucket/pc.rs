@@ -174,6 +174,7 @@ impl Side {
                 c.count.set(0);
                 c.said.set(false);
             }
+            self.fresh.set(false);
         }
     }
     fn wide(&self) -> bool {
@@ -827,12 +828,12 @@ impl Machine {
             }
             0x4000_0072 => v.priority(x as u32),
             0x4000_0073 => {
-                s.assist.set(x);
+                v.empty(s.assist.replace(x), x, 4);
                 s.free.set(None);
             }
             0x4000_0080 => s.control.set(x & 1),
-            0x4000_0082 => s.events.set(x),
-            0x4000_0083 => s.messages.set(x),
+            0x4000_0082 => v.empty(s.events.replace(x), x, PAGE),
+            0x4000_0083 => v.empty(s.messages.replace(x), x, PAGE),
             0x4000_0084 => s.fresh.set(true), // it has read one: is there another?
             0x4000_0090..=0x4000_009f => {
                 let n = x as usize & 0xff;
@@ -939,6 +940,16 @@ impl Vcpu {
     fn page(&self, x: u64) -> Option<usize> {
         let p = x as usize & !(PAGE - 1);
         (p < SIZE).then_some(SLOT + p)
+    }
+    /// A page that it names for us is empty at first, whatever was in that memory. It relies
+    /// on that: after a restart the last message of the system before may still be there, and
+    /// as long as nobody has read it, no other comes.
+    fn empty(&self, old: u64, new: u64, n: usize) {
+        if new & 1 != 0 && new != old {
+            if let Some(p) = self.page(new) {
+                let _ = user::write(p, &[0; PAGE][..n]);
+            }
+        }
     }
     fn keep(&self, m: u32, x: u64) {
         let mut k = self.side().kept.lock();

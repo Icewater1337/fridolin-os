@@ -132,6 +132,10 @@ def wait(minutes, what):
         if " on " not in pc("ls").stdout:
             print(pc("log", "win").stdout[-3000:])
             sys.exit("WINDOWS FAIL it is off")
+        if "gave up" in pc("log", "win").stdout:
+            picture("gave-up")
+            explain()
+            sys.exit("WINDOWS FAIL it gave up")
         time.sleep(5)
     picture("late")
     explain()
