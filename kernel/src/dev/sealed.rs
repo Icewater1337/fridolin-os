@@ -137,7 +137,15 @@ impl Disk for Sealed {
         let pages: Vec<Frame> = if r.op == Op::Write {
             // What is in memory stays readable, so the disk gets a copy.
             let seal = |(i, f): (usize, &Frame)| {
-                let out = Frame::spare();
+                // Without any memory left: what is on its way to the disk gives some back.
+                let end = crate::time::now() + 10_000_000_000;
+                let out = loop {
+                    match Frame::if_spare() {
+                        Some(f) => break f,
+                        None if crate::time::now() > end => break Frame::spare(),
+                        None => self.under.poll(),
+                    }
+                };
                 self.cipher.page(r.block + i as u64, f, &out, true);
                 out
             };

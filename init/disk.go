@@ -41,6 +41,9 @@ func openDisk(want []place) {
 		say("the disk is left alone: %v", err)
 		return
 	}
+	if dataStore == dataDisk && ownSlot() >= 0 {
+		say("the data is not encrypted")
+	}
 	err = store("open " + dataStore)
 	if err != nil {
 		// Only a disk with nothing on it is formatted; the kernel makes sure.

@@ -31,6 +31,10 @@ fn crc(b: &[u8]) -> u32 {
     }
     !b.iter().fold(!0, |c, x| c >> 8 ^ t[(c as u8 ^ x) as usize])
 }
+/// The one that tables of partitions use, CRC-32.
+fn other_crc(b: &[u8]) -> u32 {
+    !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
+}
 fn bytes(at: usize, len: usize) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) }
 }
@@ -60,20 +64,26 @@ fn origin() -> Option<Guid> {
     }
     None
 }
+/// Reads the table of partitions: the disk's number and how many entries are in `buf`
+/// now. It is there twice, in the second sector and in the last.
+fn table(disk: &Disk, buf: usize) -> Option<(Guid, usize)> {
+    [1, disk.last].into_iter().find_map(|place| unsafe {
+        if !disk.read(place * disk.sector as u64, buf, disk.sector) || at::<[u8; 8]>(buf, 0) != *b"EFI PART" {
+            return None;
+        }
+        let (want, sum, id) = (at::<u32>(buf, 16), at::<u32>(buf, 88), at(buf, 56));
+        let (list, n, size) = (at::<u64>(buf, 72), at::<u32>(buf, 80) as usize, at::<u32>(buf, 84));
+        bytes(buf + 16, 4).fill(0);
+        let good = other_crc(bytes(buf, 92)) == want && size == 128 && n <= 128 && list <= disk.last;
+        (good && disk.read(list * disk.sector as u64, buf, up(n * 128)) && other_crc(bytes(buf, n * 128)) == sum).then_some((id, n))
+    })
+}
 fn look(disk: Disk, buf: usize, from: Option<Guid>) -> Option<Home> {
     unsafe {
-        // The table's head is in the second sector.
-        if !disk.read(disk.sector as u64, buf, PAGE) || at::<[u8; 8]>(buf, 0) != *b"EFI PART" {
-            return None;
-        }
-        let id = at(buf, 56);
-        let (list, n, size) = (at::<u64>(buf, 72), at::<u32>(buf, 80).min(128) as usize, at::<u32>(buf, 84) as usize);
-        if size != 128 || !disk.read(list * disk.sector as u64, buf, up(n * size)) {
-            return None;
-        }
+        let (id, n) = table(&disk, buf)?;
         let mut h = Home { disk, id, state: None, slots: [(0, 0); 2] };
         let mut ours = from.is_none();
-        for e in (0..n).map(|i| buf + i * size) {
+        for e in (0..n).map(|i| buf + i * 128) {
             let (kind, own): (Guid, Guid) = (at(e, 0), at(e, 16));
             let (start, end) = (at::<u64>(e, 32), at::<u64>(e, 40));
             ours |= Some(own) == from && kind != [0; 16];
@@ -118,14 +128,19 @@ impl State {
     fn write(&mut self, h: &Home, buf: usize) -> bool {
         let Some(place) = h.state else { return false };
         self.number += 1;
+        let place = place + self.number % 2 * PAGE as u64;
         let b = bytes(buf, PAGE);
+        // Only over a state, or where nothing is.
+        if !h.disk.read(place, buf, PAGE) || b[..8] != *b"FOSBOOT1" && b.iter().any(|x| *x != 0) {
+            return false;
+        }
         b.fill(0);
         b[..8].copy_from_slice(b"FOSBOOT1");
         b[8..16].copy_from_slice(&self.number.to_le_bytes());
         b[16..21].copy_from_slice(&[self.current, self.trial, self.tries, self.starts, self.failed]);
         let sum = crc(&b[..508]);
         b[508..512].copy_from_slice(&sum.to_le_bytes());
-        h.disk.write(place + self.number % 2 * PAGE as u64, buf, PAGE)
+        h.disk.write(place, buf, PAGE)
     }
 }
 
@@ -189,6 +204,7 @@ fn load(h: &Home, slot: usize, whole: bool) -> Result<Loaded, &'static str> {
     if !h.disk.read(start, all, len) {
         return Err("cannot be read");
     }
+    bytes(all, PAGE).copy_from_slice(b); // the one that was looked at
     efi::free(head, PAGE);
     let l = Loaded { at: all, len };
     let is = |b: &[u8], at: usize| crc(b) == u32::from_le_bytes(bytes(l.at + at, 4).try_into().unwrap());

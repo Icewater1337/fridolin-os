@@ -242,6 +242,20 @@ def refused():
     says("--ro-bind", "/", "/", "--uid", "x"); says("--ro-bind", "/", "/", "--chdir", "/not/there"); says(); assert subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true"]).returncode == 0
     b = ctypes.create_string_buffer(b"what?\0x\0"); w = ctypes.c_uint(9); a = (ctypes.c_char_p * 2)(b"true"); no(lambda: call(20307, 20307, b, 8, b"/bin/true", a, a, ctypes.byref(w)), E.EINVAL); assert w.value == 0
     for text in (b"\0", b"\0" * 99, b"bind\0", b"bind\0/", b"uid\0", b"uid\0-1\0", b"uid\x004294967295\0", b"tmpfs\0" + b"x" * 5000 + b"\0", b"tmpfs\0/../../..\0", b"symlink\0a\0/\0", b"dir\0\0", b"chdir\0/etc/passwd\0", b"bind\0/etc/passwd\0/\0"): no(lambda: call(20307, 20307, text, len(text), b"/bin/true", a, a, None))
+def service():
+    "a service has a user of its own and no cell: root's shell at the console must not do what it types"
+    import pty
+    pid, fd = pty.fork()
+    if pid == 0:
+        become(10001)
+        for n in ("console", "kmsg"):
+            for how in (os.O_RDONLY, os.O_WRONLY): no(lambda: os.open("/dev/" + n, how), E.EACCES)
+        no(lambda: fcntl.ioctl(0, 0x5412, b"x"), E.EPERM); os.write(1, b"fine"); os._exit(0)
+    out = b""
+    try:
+        while b := os.read(fd, 999): out += b
+    except OSError: pass
+    os.waitpid(pid, 0); os.close(fd); assert out == b"fine", out
 def many():
     "they come and go; nothing may add up"
     def free(): return next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemFree"))
@@ -250,6 +264,6 @@ def many():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["inside"]: inside(json.loads(sys.argv[2]))
     os.system("cp /usr/bin/id /tmp/suid-id; chmod 4755 /tmp/suid-id")
-    for name, f in (("ordinary user, no network", lambda: attack(1000, False, False)), ("ordinary user, terminal", lambda: attack(1000, True, True)), ("root, terminal", lambda: attack(0, True, False)), ("root", lambda: attack(0, False, True)), ("leading", leading), ("posing", posing), ("everybody", everybody), ("endings", endings), ("refused", refused), ("many", many)):
+    for name, f in (("ordinary user, no network", lambda: attack(1000, False, False)), ("ordinary user, terminal", lambda: attack(1000, True, True)), ("root, terminal", lambda: attack(0, True, False)), ("root", lambda: attack(0, False, True)), ("leading", leading), ("posing", posing), ("everybody", everybody), ("endings", endings), ("refused", refused), ("service", service), ("many", many)):
         t = time.time(); f(); print(f"{name}: ok ({time.time() - t:.1f} s)", flush=True)
     print("CELLS PASS")

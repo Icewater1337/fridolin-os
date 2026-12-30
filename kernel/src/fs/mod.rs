@@ -254,7 +254,7 @@ impl Dentry {
         }
         Ok(d)
     }
-    fn forget(&self, name: &[u8]) {
+    pub fn forget(&self, name: &[u8]) {
         let d = self.children.lock().remove(name);
         if let Some(d) = d {
             d.gone.set(true);

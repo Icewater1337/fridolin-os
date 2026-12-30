@@ -433,7 +433,8 @@ sys load            look for new services and for changes
 sys log kernel      and what the kernel said; "crash" if it broke once
 sys update FROM     a new version of the system, a file or an address. It is on
                     trial after the start that follows. "later" leaves that start to
-                    you, "unsigned" takes what nobody has signed
+                    you, "unsigned" takes what nobody has signed, "older" also a
+                    version from before the one that runs
 sys keys [LAYOUT]   the layout of a keyboard at this machine: us, uk, de, ch
 sys password [add]  another password for the encrypted data, or one more
 sys off             switch the machine off

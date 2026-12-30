@@ -79,15 +79,18 @@ Put the file where the PC can reach it, then there, with a path or an address:
 sys update http://ADDRESS/system-amd64.update
 ```
 
-1. It goes into the half of the disk that is not in use. The system in use is not touched.
-2. Everything is checked: the signature, each part, and what the disk has kept.
+1. Everything is looked at first: the signature, each part, and that it is not older than
+   what runs. A file that is not right changes nothing.
+2. It goes into the half of the disk that is not in use, and is read again from there. The
+   system in use is not touched.
 3. The PC starts anew, with the new version **on trial**: all services have to run for half
    a minute within ten minutes.
 4. If they do not, or the kernel breaks, or the power goes twice, the version before is back
    by itself. `sys` says so, and `sys log crash` what happened.
 
-A cut of the power at any moment leaves one version that works. `sys update FILE later`
-waits with the new start until you do it. fridolin itself does not update alone here: it
+A cut of the power at any moment leaves one version that works; while the password is waited
+for, a cut does not count against a version. `sys update FILE later` waits with the new start
+until you do it, `sys update FILE older` goes back to a version from before on purpose. fridolin itself does not update alone here: it
 comes with the system.
 
 ## Trying it without the PC

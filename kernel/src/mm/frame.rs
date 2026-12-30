@@ -377,10 +377,13 @@ impl Frame {
     /// From the reserve, for work that frees memory in the end or must not stop
     /// half way. The caller limits how many there are at a time.
     pub fn spare() -> Frame {
+        Frame::if_spare().expect("memory for the kernel")
+    }
+    pub fn if_spare() -> Option<Frame> {
         let _all = no_charge();
-        let pa = alloc_block(0).expect("memory for the kernel");
+        let pa = alloc_block(0)?;
         A.get().info[pa / PAGE].refs = 1;
-        Frame(pa)
+        Some(Frame(pa))
     }
     pub fn zeroed() -> Option<Frame> {
         let f = Frame::new()?;

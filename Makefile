@@ -52,9 +52,10 @@ out/loader-$(ARCH).efi: FORCE out/mkimage | out
 
 # Kernel and image in one file: what a slot of a disk has, and what an update is.
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null)
+MADE := $(shell git log -1 --format=%ct 2>/dev/null || date +%s)
 OPTIONS = init=/sbin/init
 out/%-$(ARCH).fos: out/%-$(ARCH).img out/kernel-$(ARCH) out/mkimage
-	@out/mkimage -system out/kernel-$(ARCH) -version "$(VERSION)" -options "$(OPTIONS)" -o $@ $<
+	@out/mkimage -system out/kernel-$(ARCH) -version "$(VERSION)" -made $(MADE) -options "$(OPTIONS)" -o $@ $<
 # An update of a running system, signed with a key of whoever builds it. Its public
 # half has to be in the system: see docs/INSTALL.md.
 UPDATE_KEY ?= $(HOME)/.config/fridolin-os/update-key

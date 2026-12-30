@@ -39,6 +39,35 @@ pub struct Found {
     pub name: &'static str, // what it is to us, if anything
     pub part: Arc<dyn Disk>,
 }
+/// The checksum that tables of partitions use, CRC-32.
+fn sum(b: &[u8]) -> u32 {
+    !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
+}
+/// The table is there twice, at the beginning and at the end. The first whole one
+/// counts: the disk's number and the list.
+fn table(d: &Arc<dyn Disk>) -> Option<([u8; 16], Vec<u8>)> {
+    let sector = d.sector();
+    [1, d.blocks() * (PAGE / sector) as u64 - 1].into_iter().find_map(|at| {
+        let mut head = disk::bytes_now(d, at * sector as u64, 512)?;
+        let (want, sums, id) = (num(&head, 16, 4) as u32, num(&head, 88, 4) as u32, head[56..72].try_into().ok()?);
+        head[16..20].fill(0);
+        let (list, count, size) = (num(&head, 72, 8), num(&head, 80, 4), num(&head, 84, 4));
+        if head[..8] != *b"EFI PART" || num(&head, 12, 4) != 92 || sum(&head[..92]) != want || size != 128 || count > 1024 || list > d.blocks() * 8 {
+            return None;
+        }
+        let list = disk::bytes_now(d, list * sector as u64, count as usize * 128)?;
+        if sum(&list) != sums {
+            return None;
+        }
+        if at != 1 {
+            println!("the table of partitions at the beginning of the disk is damaged, the one at its end is used");
+        }
+        Some((id, list))
+    })
+}
+fn num(b: &[u8], at: usize, n: usize) -> u64 {
+    b[at..at + n].iter().rev().fold(0, |v, x| v << 8 | *x as u64)
+}
 /// The number of a disk and its partitions.
 pub fn find(d: &Arc<dyn Disk>) -> Option<([u8; 16], Vec<Found>)> {
     const KINDS: [([u8; 16], &[&str]); 4] = [
@@ -48,13 +77,7 @@ pub fn find(d: &Arc<dyn Disk>) -> Option<([u8; 16], Vec<Found>)> {
         (*b"\xf5\x53\x03\xb8\x15\xed\xe3\x4d\xb4\x42\x29\x01\x7d\x68\x9c\x28", &["data"]),
     ];
     let sector = d.sector();
-    let head = disk::bytes_now(d, sector as u64, 512)?;
-    let num = |b: &[u8], at: usize, n: usize| b[at..at + n].iter().rev().fold(0u64, |v, x| v << 8 | *x as u64);
-    let (list, count, size) = (num(&head, 72, 8), num(&head, 80, 4).min(128) as usize, num(&head, 84, 4));
-    if head[..8] != *b"EFI PART" || size != 128 || list > d.blocks() {
-        return None;
-    }
-    let list = disk::bytes_now(d, list * sector as u64, count * 128)?;
+    let (id, list) = table(d)?;
     let mut out: Vec<Found> = Vec::new();
     for (i, e) in list.chunks_exact(128).enumerate() {
         let per = (PAGE / sector) as u64;
@@ -67,7 +90,7 @@ pub fn find(d: &Arc<dyn Disk>) -> Option<([u8; 16], Vec<Found>)> {
         let name = names.iter().copied().find(|n| out.iter().all(|f| f.name != *n)).unwrap_or("");
         out.push(Found { number: i + 1, name, part: Arc::new(Part { on: d.clone(), start: start / per, blocks: (end - start) / per }) });
     }
-    Some((head[56..72].try_into().ok()?, out))
+    Some((id, out))
 }
 /// The number that the loader gives for the disk it started from.
 pub fn home() -> Option<[u8; 16]> {

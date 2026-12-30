@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 const page = 4096
@@ -224,6 +225,7 @@ func main() {
 	efi := flag.String("efi", "", "loader to turn into a program for the firmware")
 	system := flag.String("system", "", "kernel to put into one file with the image that follows")
 	version := flag.String("version", "", "with -system: its version")
+	made := flag.Int64("made", time.Now().Unix(), "with -system: when its source was last changed, in seconds since 1970")
 	options := flag.String("options", "", "with -system: options for the kernel")
 	stick := flag.String("stick", "", "loader to put onto a stick with the system that follows")
 	disk := flag.String("disk", "", "loader to put onto a disk with the system that follows")
@@ -250,7 +252,7 @@ func main() {
 		}
 		return
 	case *system != "":
-		replace(*out, func(f *os.File) error { return wholeSystem(f, *system, flag.Arg(0), *version, *options) })
+		replace(*out, func(f *os.File) error { return wholeSystem(f, *system, flag.Arg(0), *version, *made, *options) })
 		return
 	case *stick != "":
 		replace(*out, func(f *os.File) error { return makeStick(f, *stick, flag.Arg(0)) })

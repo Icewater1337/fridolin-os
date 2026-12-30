@@ -155,12 +155,12 @@ func portable(name string) ([]byte, error) {
 }
 
 // wholeSystem puts a kernel and an image into one file.
-func wholeSystem(w *os.File, kernel, image, version, options string) error {
+func wholeSystem(w *os.File, kernel, image, version string, made int64, options string) error {
 	b, err := os.ReadFile(kernel)
 	if err != nil {
 		return err
 	}
-	s := parts.System{Version: version, Options: options}
+	s := parts.System{Version: version, Made: made, Options: options}
 	if bytes.HasPrefix(b, []byte(elf.ELFMAG)) {
 		f, err := elf.NewFile(bytes.NewReader(b))
 		if err != nil {

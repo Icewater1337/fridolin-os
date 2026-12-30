@@ -22,6 +22,9 @@ pub fn kernel(l: &Loaded, line: &Line) -> Result<(), &'static str> {
     let direct = efi::pages_at(place, memory);
     if !direct {
         say!("the kernel's place is still in use");
+        if !efi::ordinary(place, place + memory.next_multiple_of(PAGE)) {
+            return Err("and not only for now: it cannot start on this computer");
+        }
     }
     let put = |b: &[u8]| {
         bytes(place, b.len()).copy_from_slice(b);

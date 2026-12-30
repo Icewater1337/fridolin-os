@@ -95,8 +95,13 @@ func proveWell() {
 	if s.Trial == me {
 		standing.Store(", on trial")
 	}
-	if s.Failed >= 0 {
-		say("the last new version did not work. This is the one before")
+	if s.Failed < 0 && s.Current != me && s.Trial != me {
+		// The loader gave up on it: it did not get this far several times in a row.
+		s.Failed = s.Current
+	}
+	failed := s.Failed
+	if failed >= 0 {
+		say("the version in slot %c did not work. This is the one before", "ab"[failed&1])
 	}
 	long, most := seconds("well", 30), seconds("trial", 600)
 	began, since := time.Now(), time.Now()
@@ -117,14 +122,69 @@ func proveWell() {
 	if s.Trial == me {
 		say("the new version works")
 	}
-	if s.Trial >= 0 || s.Current != me || s.Starts > 0 || s.Number == 0 {
-		s.Trial, s.Current, s.Starts = -1, me, 0
-		if err := errors.Join(parts.WriteState(f, s), f.Sync()); err != nil {
-			say("the state of the system: %v", err)
-			return
-		}
+	// Meanwhile an update may have put a new version on trial.
+	if lock, err := updating(true); err == nil {
+		defer lock.Close()
+	}
+	if now, err := parts.ReadState(f); err == nil {
+		s = now
+	}
+	if s.Trial == me {
+		s.Trial = -1
+	}
+	if s.Trial < 0 {
+		s.Failed = failed
+	}
+	s.Current, s.Starts = me, 0
+	if err := errors.Join(parts.WriteState(f, s), f.Sync()); err != nil {
+		say("the state of the system: %v", err)
+		return
 	}
 	standing.Store(", works")
+}
+
+// notCounted takes back that this start counts, for as long as it waits for somebody:
+// power cuts meanwhile do not speak against this version. It gives what makes the start
+// count again.
+func notCounted() func() {
+	me := ownSlot()
+	f, err := os.OpenFile(ours+"state", os.O_RDWR, 0)
+	if err != nil || me < 0 {
+		return func() {}
+	}
+	change := func(n int) {
+		s, err := parts.ReadState(f)
+		if err != nil {
+			return
+		}
+		if s.Trial == me {
+			s.Tries = max(0, s.Tries-n)
+		} else {
+			s.Starts = max(0, s.Starts+n)
+		}
+		parts.WriteState(f, s)
+		f.Sync()
+	}
+	change(-1)
+	return func() { change(1); f.Close() }
+}
+
+// updating is held by who changes the slots or what is known about them.
+func updating(wait bool) (*os.File, error) {
+	os.MkdirAll("/run/system", 0o755)
+	lock, err := os.OpenFile("/run/system/update", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	if syscall.Flock(int(lock.Fd()), how) != nil {
+		lock.Close()
+		return nil, errors.New("another update is under way")
+	}
+	return lock, nil
 }
 func notWell() string {
 	if !mounted("/data") {
@@ -188,13 +248,16 @@ func updateMain(w []string) error {
 		return errors.New("this system does not come from a disk with two slots")
 	}
 	var from string
-	var unsigned, later bool
+	var since int64
+	var unsigned, later, older bool
 	for _, x := range w {
 		switch {
 		case x == "unsigned":
 			unsigned = true
 		case x == "later":
 			later = true
+		case x == "older":
+			older = true
 		case from == "":
 			from = x
 		default:
@@ -204,15 +267,11 @@ func updateMain(w []string) error {
 	if from == "" {
 		return errors.New(usage)
 	}
-	// One at a time.
-	lock, err := os.OpenFile("/run/system/update", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := updating(false)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return errors.New("another update is under way")
-	}
 	var r io.ReadCloser
 	if strings.HasPrefix(from, "http://") || strings.HasPrefix(from, "https://") {
 		a, err := http.Get(from)
@@ -237,11 +296,33 @@ func updateMain(w []string) error {
 		return err
 	}
 	defer other.Close()
+	if own, err := os.Open(ours + slotNames[me]); err == nil && !older {
+		if s, err := parts.ReadSystem(own); err == nil {
+			since = s.Made
+		}
+		own.Close()
+	}
+	// All of it is looked at before the other slot loses what is in it: that is the way
+	// back until then.
+	file, whole := r.(*os.File)
+	if i, err := file.Stat(); !whole || err != nil || !i.Mode().IsRegular() {
+		if file, err = fetch(r, room); err != nil {
+			return err
+		}
+		defer file.Close()
+	}
 	slots := [2]parts.Slot{other, other} // the one in use is not touched
 	keys, _ := os.ReadFile("/etc/system/update-keys")
 	more, _ := os.ReadFile("/data/system/update-keys")
-	rules := parts.Rules{Arch: archNumber(), Room: room, Keys: parts.Keys(string(keys) + "\n" + string(more)), Unsigned: unsigned, Tell: progress()}
-	s, err := parts.Update(state, slots, me, r, rules, 2)
+	rules := parts.Rules{Arch: archNumber(), Room: room, Keys: parts.Keys(string(keys) + "\n" + string(more)), Unsigned: unsigned, Since: since}
+	if _, err := parts.Check(file, rules); err != nil {
+		return err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	rules.Tell = progress()
+	s, err := parts.Update(state, slots, me, file, rules, 2)
 	if err != nil {
 		return err
 	}
@@ -252,6 +333,29 @@ func updateMain(w []string) error {
 	fmt.Println("the machine starts anew")
 	os.Exit(ask([]string{"reboot"}))
 	return nil
+}
+
+// fetch puts an update into a file, next to the data.
+func fetch(r io.Reader, most int64) (*os.File, error) {
+	os.MkdirAll("/data/system", 0o755)
+	f, err := os.CreateTemp("/data/system", "update-")
+	if err != nil {
+		return nil, err
+	}
+	os.Remove(f.Name()) // it goes with whoever has it open
+	n, err := io.Copy(f, io.LimitReader(r, most+1))
+	if err == nil && n > most {
+		err = errors.New("that is too long for an update")
+	}
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	fmt.Printf("%d MB are here\n", n>>20)
+	return f, nil
 }
 
 // progress says every now and then how far it is.

@@ -27,8 +27,10 @@ for at, n in ((0, 1), (1, 40), (1000, 256), (70000, 3)):
     need(node("createDecipheriv", key, at, there) == b, "the other way round")
 # What is before it can be written, the rest only through it.
 need(os.pwrite(raw, b"head" * 1024, 4096) == 4096); fails(os.pwrite, raw, b"x" * 4096, FIRST * 4096); fails(do, "format vda erase"); fails(do, "open vda")
+do("lock vda"); need(not os.path.exists("/dev/vda-clear"), "still open"); need(os.pwrite(raw, there, (at + FIRST) * 4096) == len(there), "cannot be written"); os.close(clear)
+do(f"unlock vda {FIRST} {key.hex()}"); clear = os.open("/dev/vda-clear", os.O_RDWR); need(os.pread(clear, len(b), at * 4096) == b, "not the same after unlocking again")
 # A file system on it, busy, while programs compute with all their registers.
-do("format vda-clear erase"); do("open vda-clear"); do("create vda-clear:data"); os.makedirs("/s", exist_ok=True); do("mount vda-clear:data /s"); fails(do, f"unlock vda {FIRST} {key.hex()}")
+do("format vda-clear erase"); do("open vda-clear"); do("create vda-clear:data"); os.makedirs("/s", exist_ok=True); do("mount vda-clear:data /s"); fails(do, f"unlock vda {FIRST} {key.hex()}"); fails(do, "lock vda")
 marks = [b"SECRET%08d" % i for i in range(1000)]; stop = time.monotonic() + seconds; wrong = []; sums = 0; written = 0
 def compute(k):
     global sums

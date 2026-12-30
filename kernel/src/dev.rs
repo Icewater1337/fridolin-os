@@ -44,7 +44,9 @@ const NOBODYS: usize = 7;
 pub fn fill(dir: &Arc<dyn Inode>, all: bool) -> Res<()> {
     let node = |name: &str, what: New, mode: u32| dir.create(name.as_bytes(), what, mode, 0, 0).map(drop);
     for (name, major, minor) in &SMALL[..if all { SMALL.len() } else { NOBODYS }] {
-        node(name, New::Node(fs::S_IFCHR, major << 8 | minor), 0o666)?;
+        // Whoever can use the console could type for its shell, which is root's.
+        let mode = if matches!(*name, "console" | "kmsg") { 0o600 } else { 0o666 };
+        node(name, New::Node(fs::S_IFCHR, major << 8 | minor), mode)?;
     }
     node("shm", New::Dir, 0o1777)?;
     node("pts", New::Dir, 0o755)?;
@@ -56,7 +58,8 @@ pub fn fill(dir: &Arc<dyn Inode>, all: bool) -> Res<()> {
 /// The disks and their partitions in /dev. In /dev/ours are links to those of the disk
 /// that we were started from, by what they are: loader, state, system-a, system-b, data.
 pub fn name_disks() -> Res<()> {
-    let dev = fs::folder("/dev").inode.clone();
+    let place = fs::folder("/dev");
+    let dev = place.inode.clone();
     if dev.lookup(b"ours").is_err() {
         dev.create(b"ours", New::Dir, 0o755, 0, 0)?;
     }
@@ -64,6 +67,7 @@ pub fn name_disks() -> Res<()> {
     for (dir, kind) in [(&dev, fs::S_IFBLK), (&ours, fs::S_IFLNK)] {
         for e in dir.list()?.iter().filter(|e| e.mode & fs::S_IFMT == kind && dir.lookup(&e.name).is_ok_and(|i| kind == fs::S_IFLNK || i.stat().rdev >> 8 == disk::MAJOR)) {
             dir.unlink(&e.name, false)?;
+            if kind == fs::S_IFBLK { place.d.forget(&e.name) } else { fs::folder("/dev/ours").d.forget(&e.name) }
         }
     }
     for k in disk::all() {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"fridolin-os/parts"
@@ -76,10 +77,13 @@ func unlock(disk string) (string, error) {
 	}
 	defer con.Close()
 	in := bufio.NewReader(con)
+	counts := notCounted()
 	for {
 		word, err := hidden(con, in, "\nThe data is encrypted. Password: ")
 		if err != nil {
-			return "", err
+			// Ctrl-D, or no console for now. There is no way past this.
+			time.Sleep(time.Second)
+			continue
 		}
 		key, _, err := l.Key(word)
 		if err == parts.ErrPassword {
@@ -89,6 +93,7 @@ func unlock(disk string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		counts()
 		return disk + "-clear", openLocks(disk, l, key)
 	}
 }
@@ -103,6 +108,7 @@ func lock(disk, password string) error {
 		return err
 	}
 	defer f.Close()
+	store("lock " + disk) // from an attempt before
 	// Nor may something of before look like locks.
 	if _, err := f.WriteAt(make([]byte, parts.LocksLength), 0); err != nil {
 		return err

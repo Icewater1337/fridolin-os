@@ -91,6 +91,24 @@ pub fn key() -> bool {
         input != 0 && at::<extern "efiapi" fn(usize, *mut [u16; 2]) -> Status>(input, 8)(input, &mut k) == 0
     }
 }
+/// Is all of this ordinary memory that nobody keeps after `leave`?
+#[cfg(target_arch = "x86_64")]
+pub fn ordinary(start: usize, end: usize) -> bool {
+    const ROOM: usize = 256 << 10;
+    let Some(map) = pages(ROOM, u32::MAX as usize) else { return false };
+    let (mut len, mut key, mut size, mut version) = (ROOM, 0usize, 0usize, 0u32);
+    let there = unsafe { boot!(56, fn(*mut usize, usize, *mut usize, *mut usize, *mut u32), &mut len, map, &mut key, &mut size, &mut version) == 0 };
+    let mut found = 0;
+    for e in (map..map + if there { len } else { 0 }).step_by(size.max(40)) {
+        let (kind, from, n): (u32, u64, u64) = unsafe { (at(e, 0), at(e, 8), at(e, 24)) };
+        if matches!(kind, 1..=4 | 7) {
+            let (from, to) = (from as usize, from as usize + n as usize * 4096);
+            found += to.min(end).saturating_sub(from.max(start));
+        }
+    }
+    free(map, ROOM);
+    found == end - start
+}
 /// Ends the firmware's part. Gives the memory map: where, its length, and the size of
 /// an entry.
 pub fn leave() -> Option<(usize, usize, usize)> {
@@ -142,6 +160,7 @@ pub struct Disk {
     io: usize,
     media: u32,
     pub sector: usize,
+    pub last: u64, // the last sector
 }
 impl Disk {
     /// All that are whole, not a part of another.
@@ -151,7 +170,7 @@ impl Disk {
             unsafe {
                 let m: usize = at(io, 8);
                 let (there, part) = (at::<u8>(m, 5) != 0, at::<u8>(m, 6) != 0);
-                let d = Disk { io, media: at(m, 0), sector: at::<u32>(m, 12) as usize };
+                let d = Disk { io, media: at(m, 0), sector: at::<u32>(m, 12) as usize, last: at(m, 24) };
                 (there && !part && [512, 1024, 2048, 4096].contains(&d.sector)).then_some(d)
             }
         })

@@ -554,7 +554,7 @@ impl Tty {
             }
             0x5411 => user::put(arg, 0i32)?,
             // Whoever has a terminal in common with others could type for them.
-            0x5412 if cell::here() != 0 => return Err(EPERM),
+            0x5412 if cell::here() != 0 || !proc::cred().has(proc::cap::SYS_ADMIN) => return Err(EPERM),
             0x5412 => {
                 let c: u8 = user::get(arg)?;
                 self.input(&[c], 0);

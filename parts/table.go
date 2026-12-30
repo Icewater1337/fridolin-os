@@ -132,11 +132,12 @@ func WriteTable(w io.WriterAt, size int64, sector int64, l []Part) error {
 	return nil
 }
 
-// ReadTable gives the partitions of a disk.
-func ReadTable(r io.ReaderAt) ([]Part, error) {
-	for _, sector := range []int64{512, Page} {
+// ReadTable gives the partitions of a disk, by the first whole one of its two tables.
+func ReadTable(r io.ReaderAt, size int64) ([]Part, error) {
+	for _, x := range [][2]int64{{512, 512}, {Page, Page}, {512, size - 512}, {Page, size - Page}} {
+		sector, at := x[0], x[1]
 		b := make([]byte, sector)
-		if _, err := r.ReadAt(b, sector); err != nil || string(b[:8]) != "EFI PART" {
+		if _, err := r.ReadAt(b, at); err != nil || string(b[:8]) != "EFI PART" {
 			continue
 		}
 		want := le.Uint32(b[16:])

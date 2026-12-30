@@ -159,11 +159,13 @@ impl Device {
     /// may have happened, whichever way they come.
     pub fn start(&self, who: Arc<dyn Interrupt>) {
         let mut command = r16(self.regs + 4);
-        let line = match (arch::message_line(), self.caps(17).first()) {
+        // Where its table is: in one of its pieces of memory, says the device.
+        let place = |c: &usize| self.bars.get(r32(c + 4) as usize & 7).filter(|b| b.0 != 0).map(|b| (*c, b.0));
+        let line = match (arch::message_line(), self.caps(17).first().and_then(place)) {
             // Written to memory, all of them to the same place.
-            (Some(line), Some(&c)) => {
+            (Some(line), Some((c, bar))) => {
                 let (at, n) = (r32(c + 4), (r16(c + 2) & 0x7ff) as usize + 1);
-                let table = self.bars[at as usize & 7].0 + (at & !7) as usize;
+                let table = bar + (at & !7) as usize;
                 let (address, data) = arch::message(line);
                 for i in 0..n {
                     let e = table + 16 * i;

@@ -74,7 +74,7 @@ func disks() (l []found) {
 		n, _ := strconv.ParseInt(f[3], 10, 64)
 		d.size = n * parts.Page
 		if f, err := os.Open("/dev/" + d.name); err == nil {
-			d.parts, _ = parts.ReadTable(f)
+			d.parts, _ = parts.ReadTable(f, d.size)
 			f.Close()
 		}
 		// Not what we came from, should it be visible.
@@ -203,6 +203,10 @@ func put(d found, s *parts.System, system io.Reader, keep bool, password string)
 		if err := parts.WriteTable(w, d.size, int64(sector), d.parts); err != nil {
 			return err
 		}
+		// Options and versions of before lie where the new ones will: they must not come back.
+		if _, err := w.WriteAt(make([]byte, state.Length), state.Start); err != nil {
+			return err
+		}
 		if err := w.Sync(); err != nil {
 			return err
 		}
@@ -226,13 +230,29 @@ func put(d found, s *parts.System, system io.Reader, keep bool, password string)
 	if err := parts.WriteState(into(state), parts.State{Number: 1, Trial: -1, Failed: -1}); err != nil {
 		return err
 	}
-	if layout, all := layouts(); len(all) > 0 && !(keep && layout == all[0]) {
-		if err := setOption(into(state), "keys", layout); err != nil {
-			return err
+	options := ""
+	if layout, all := layouts(); len(all) > 0 {
+		options = "keys=" + layout
+		if keep && layout == all[0] { // nobody chose one now
+			for _, x := range strings.Fields(parts.ReadOptions(into(state))) {
+				if strings.HasPrefix(x, "keys=") {
+					options = x
+				}
+			}
 		}
+	}
+	if err := parts.WriteOptions(into(state), options); err != nil {
+		return err
 	}
 	if _, err := parts.PutSystem(into(slot), system, parts.Rules{Arch: archNumber(), Room: slot.Length, Unsigned: true, Tell: progress()}); err != nil {
 		return err
+	}
+	for i, p := range d.parts {
+		if p.Kind == parts.KindSystem && &d.parts[i] != slot {
+			if _, err := w.WriteAt(make([]byte, parts.Page), p.Start); err != nil {
+				return err
+			}
+		}
 	}
 	if err := parts.WriteESP(w, *loader, int64(sector), parts.LoaderName(s.Arch), b); err != nil {
 		return err

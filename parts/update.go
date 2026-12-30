@@ -93,97 +93,31 @@ type Rules struct {
 	Arch     uint32
 	Room     int64 // the length of the slot
 	Keys     []ed25519.PublicKey
-	Unsigned bool // or without a signature
+	Unsigned bool  // or without a signature
+	Since    int64 // not made before this, see System
 	Tell     func(s *System, done int64)
+}
+
+// Check reads an update, or a bare system, to its end and says whether PutSystem
+// would take it.
+func Check(from io.Reader, r Rules) (*System, error) {
+	s, _, err := through(nil, from, r)
+	return s, err
 }
 
 // PutSystem writes an update, or a bare system, into a slot that is not in use.
 // The slot has a system only when all of it is there and right: its first page is
 // cleared before anything else, and written after everything else is safe.
 func PutSystem(to Slot, from io.Reader, r Rules) (*System, error) {
-	in := bufio.NewReaderSize(from, 1<<20)
-	head, err := in.Peek(72)
+	s, first, err := through(to, from, r)
 	if err != nil {
-		return nil, errors.New("that is no update")
-	}
-	var signature []byte
-	var body io.Reader = in
-	switch string(head[:8]) {
-	case updateMagic:
-		signature = bytes.Clone(head[8:72])
-		in.Discard(72)
-		if body, err = gzip.NewReader(in); err != nil {
-			return nil, err
-		}
-	case systemMagic:
-	default:
-		return nil, errors.New("that is no update")
-	}
-	if signature == nil && !r.Unsigned {
-		return nil, errors.New("it is not signed")
-	}
-	if len(r.Keys) == 0 && !r.Unsigned {
-		return nil, errors.New("this system knows no key, so it cannot tell who made the update")
-	}
-	first := make([]byte, Page)
-	if _, err := io.ReadFull(body, first); err != nil {
 		return nil, err
-	}
-	s, err := ReadSystem(bytes.NewReader(first))
-	switch {
-	case err != nil:
-		return nil, err
-	case s.Arch != r.Arch:
-		return nil, errors.New("it is for another kind of processor")
-	case s.Length > r.Room:
-		return nil, fmt.Errorf("it has %d MB, but there is only room for %d MB", s.Length>>20, r.Room>>20)
-	}
-	if _, err := to.WriteAt(make([]byte, Page), 0); err != nil {
-		return nil, err
-	}
-	if err := to.Sync(); err != nil {
-		return nil, err
-	}
-	h, c := sha512.New(), &Checker{}
-	h.Write(first)
-	c.Write(first)
-	b := make([]byte, 1<<20)
-	for at := int64(Page); ; {
-		n, err := io.ReadFull(body, b)
-		if n > 0 {
-			h.Write(b[:n])
-			if _, err := c.Write(b[:n]); err != nil {
-				return nil, err
-			}
-			if _, err := to.WriteAt(b[:n], at); err != nil {
-				return nil, err
-			}
-			at += int64(n)
-			if r.Tell != nil {
-				r.Tell(s, at)
-			}
-		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		} else if err != nil {
-			return nil, err
-		}
-	}
-	if err := c.Done(); err != nil {
-		return nil, err
-	}
-	good := r.Unsigned
-	for _, k := range r.Keys {
-		good = good || signature != nil && ed25519.Verify(k, signed(h.Sum(nil)), signature)
-	}
-	if !good {
-		return nil, errors.New("nobody whom this system trusts has signed it")
 	}
 	if err := to.Sync(); err != nil {
 		return nil, err
 	}
 	// Read again what the disk has made of it, before it counts.
-	c = &Checker{}
+	c := &Checker{}
 	c.Write(first)
 	if _, err := io.Copy(c, io.NewSectionReader(to, Page, s.Length-Page)); err != nil {
 		return nil, fmt.Errorf("the disk did not keep it: %w", err)
@@ -195,6 +129,97 @@ func PutSystem(to Slot, from io.Reader, r Rules) (*System, error) {
 		return nil, err
 	}
 	return s, to.Sync()
+}
+
+// through looks at all of an update and gives its first page. If there is a slot,
+// the rest is in it then, not yet safe.
+func through(to Slot, from io.Reader, r Rules) (*System, []byte, error) {
+	fail := func(err error) (*System, []byte, error) { return nil, nil, err }
+	in := bufio.NewReaderSize(from, 1<<20)
+	head, err := in.Peek(72)
+	if err != nil {
+		return fail(errors.New("that is no update"))
+	}
+	var signature []byte
+	var body io.Reader = in
+	switch string(head[:8]) {
+	case updateMagic:
+		signature = bytes.Clone(head[8:72])
+		in.Discard(72)
+		if body, err = gzip.NewReader(in); err != nil {
+			return fail(err)
+		}
+	case systemMagic:
+	default:
+		return fail(errors.New("that is no update"))
+	}
+	if signature == nil && !r.Unsigned {
+		return fail(errors.New("it is not signed"))
+	}
+	if len(r.Keys) == 0 && !r.Unsigned {
+		return fail(errors.New("this system knows no key, so it cannot tell who made the update"))
+	}
+	first := make([]byte, Page)
+	if _, err := io.ReadFull(body, first); err != nil {
+		return fail(err)
+	}
+	s, err := ReadSystem(bytes.NewReader(first))
+	switch {
+	case err != nil:
+		return fail(err)
+	case s.Arch != r.Arch:
+		return fail(errors.New("it is for another kind of processor"))
+	case s.Made < r.Since:
+		return fail(fmt.Errorf("version %s is older than what runs. To take it anyway: older", s.Version))
+	case s.Length > r.Room:
+		return fail(fmt.Errorf("it has %d MB, but there is only room for %d MB", s.Length>>20, r.Room>>20))
+	}
+	if to != nil {
+		if _, err := to.WriteAt(make([]byte, Page), 0); err != nil {
+			return fail(err)
+		}
+		if err := to.Sync(); err != nil {
+			return fail(err)
+		}
+	}
+	h, c := sha512.New(), &Checker{}
+	h.Write(first)
+	c.Write(first)
+	b := make([]byte, 1<<20)
+	for at := int64(Page); ; {
+		n, err := io.ReadFull(body, b)
+		if n > 0 {
+			h.Write(b[:n])
+			if _, err := c.Write(b[:n]); err != nil {
+				return fail(err)
+			}
+			if to != nil {
+				if _, err := to.WriteAt(b[:n], at); err != nil {
+					return fail(err)
+				}
+			}
+			at += int64(n)
+			if r.Tell != nil {
+				r.Tell(s, at)
+			}
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		} else if err != nil {
+			return fail(err)
+		}
+	}
+	if err := c.Done(); err != nil {
+		return fail(err)
+	}
+	good := r.Unsigned
+	for _, k := range r.Keys {
+		good = good || signature != nil && ed25519.Verify(k, signed(h.Sum(nil)), signature)
+	}
+	if !good {
+		return fail(errors.New("nobody whom this system trusts has signed it"))
+	}
+	return s, first, nil
 }
 
 // Update puts a system into the slot that is not in use and has the loader try it

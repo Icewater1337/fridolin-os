@@ -169,6 +169,9 @@ pub fn all() -> Vec<Known> {
     let mut out = Vec::new();
     for (i, d) in DISKS.lock().iter().enumerate() {
         let first = 16 * i as u64;
+        if d.name.is_empty() {
+            continue;
+        }
         out.push(Known { name: d.name.clone(), disk: d.disk.clone(), minor: first, ours: "" });
         out.extend(d.parts.iter().map(|p| Known { name: parts::name(&d.name, p.number), disk: p.part.clone(), minor: first + p.number as u64, ours: if d.home { p.name } else { "" } }));
     }
@@ -198,11 +201,17 @@ pub fn unlock(name: &str, d: Arc<dyn Disk>, first: u64, key: &[u8; 64]) -> Res<(
     let new = Whole { name: format!("{}-clear", name), disk: clear, parts: Vec::new(), home: false, under: Some(d), locks: first };
     let mut l = DISKS.lock();
     // The numbers of those after it must not change.
-    match l.iter().position(|w| w.name == new.name) {
+    match l.iter().position(|w| w.name == new.name || w.name.is_empty()) {
         Some(i) => l[i] = new,
         None => l.push(new),
     }
     Ok(())
+}
+/// The opposite: the disk is as before.
+pub fn lock(d: &Arc<dyn Disk>) {
+    if let Some(w) = DISKS.lock().iter_mut().find(|w| w.under.as_ref().is_some_and(|u| Arc::ptr_eq(u, d))) {
+        (w.under, w.name) = (None, String::new());
+    }
 }
 /// Are these the same, or is one a part of the other?
 pub fn touch(a: &Arc<dyn Disk>, b: &Arc<dyn Disk>) -> bool {
@@ -212,11 +221,13 @@ pub fn touch(a: &Arc<dyn Disk>, b: &Arc<dyn Disk>) -> bool {
         Arc::ptr_eq(&d.disk, a) && part(b) || Arc::ptr_eq(&d.disk, b) && part(a)
     })
 }
-/// Looks at the partitions again. Those of before are gone, but for whoever has them
-/// open.
+/// Looks at the partitions again, when none is in use.
 pub fn look_again(minor: u64) -> Res<()> {
     let i = minor as usize / 16;
     let d = DISKS.lock().get(i).map(|d| d.disk.clone()).ok_or(ENXIO)?;
+    if crate::fs::store::control::uses(&d) || crate::fs::image::uses(&d) {
+        return Err(EBUSY);
+    }
     let (id, found) = parts::find(&d).unwrap_or_default();
     let mut l = DISKS.lock();
     l[i].home = parts::home().is_some_and(|h| h == id);

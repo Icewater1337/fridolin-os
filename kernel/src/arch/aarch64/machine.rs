@@ -98,7 +98,14 @@ pub fn clocks_init() {
     MULT.set(((1_000_000_000u128 << 32) / hz as u128) as u64);
     BASE.set(ticks());
     unsafe {
-        // Distributor: group 1, routing by processor.
+        // Distributor: group 1, routing by processor. Whoever ran here before, the
+        // firmware or a kernel that broke, may have left lines open, or a line that
+        // still counts as being served: that one would never interrupt again.
+        for i in 1..(rd(GICD + 4) as usize & 31) + 1 {
+            for what in [0x180, 0x380, 0x280] {
+                wr(GICD + what + 4 * i, u32::MAX);
+            }
+        }
         wr(GICD, 0x12);
         enable_line(UART_IRQ as usize);
         own_part();
@@ -128,6 +135,9 @@ pub unsafe fn own_part() {
     c.arch.part.set(g);
     wr(g + 0x14, rd(g + 0x14) & !2);
     while rd(g + 0x14) & 4 != 0 {}
+    for what in [0x10180, 0x10380, 0x10280] {
+        wr(g + what, u32::MAX);
+    }
     wr(g + 0x10080, u32::MAX);
     for i in [KICK, ASK, TIMER_IRQ as usize] {
         let p = phys_to_virt(g + 0x10400 + i) as *mut u8;

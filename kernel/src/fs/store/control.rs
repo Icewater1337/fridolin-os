@@ -61,6 +61,14 @@ fn run(line: &str) -> Res<()> {
             disk::unlock(d, k, first.parse().map_err(|_| EINVAL)?, &key)?;
             crate::dev::name_disks()
         }
+        ["lock", d] => {
+            let k = disk(d)?;
+            if uses(&k) {
+                return Err(EBUSY);
+            }
+            disk::lock(&k);
+            crate::dev::name_disks()
+        }
         ["format", d] | ["format", d, "erase"] => {
             let k = disk(d)?;
             if uses(&k) || disk::locks(&k).is_some() {

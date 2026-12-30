@@ -68,8 +68,12 @@ fast disk.
   security chip would change that; it is not built.
 - **Without the password the data is lost.** `sys password add` makes a second one, for
   a safe place.
-- What is not hidden: how much is written and where, which blocks are free (`TRIM`),
-  and the system itself, which is the same for all.
+- What is not hidden: how much is written and where, which blocks are free (`TRIM`), the
+  system itself, which is the same for all, and the last 32 KB of what the kernel said
+  before it broke, if it did.
+- **What it does not protect from: somebody who changes the disk, or the PC, and puts it
+  back.** They could put a system there that notes the password. Or a disk that is not
+  encrypted: then no password is asked for, and the start says "the data is not encrypted".
 - An update on trial has all the time it needs while it waits for the password.
 
 ## Faults that testing found
@@ -102,6 +106,7 @@ there is:
 
 ```
 format vda [erase]      open vda      close vda [drop]      check vda [data]
+unlock vda FIRST KEY    lock vda      (encryption: makes the disk vda-clear, or ends it)
 create vda:data         snapshot vda:data vda:data@monday   delete vda:data@monday
 copy vda:data@monday vda:other        mount vda:data /data  unmount /data
 ```

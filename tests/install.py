@@ -19,8 +19,8 @@ def path(n): return f"{out}/{n}"
 if not os.path.exists(path("key")): open(path("key.pub"), "w").write(run("out/mkimage", "-newkey", "-o", path("key")))
 key = open(path("key.pub")).read().strip()
 small, memory = (f"out/small-{arch}.img", "2G") if part != "whole" else (f"out/system-{arch}.img", "6G")
-def make(v, options="", pack=True):
-    run("out/mkimage", "-system", f"out/kernel-{arch}", "-version", v, "-options", f"init=/sbin/init well=3 again=1 {options}".strip(), "-o", path(v), small)
+def make(v, options="", pack=True, made=None):
+    run("out/mkimage", "-system", f"out/kernel-{arch}", "-version", v, "-made", str(made or int(v[1:])), "-options", f"init=/sbin/init well=3 again=1 {options} {os.environ.get('MORE', '')}".strip(), "-o", path(v), small)
     if pack: run("out/mkimage", "-update", path("key"), "-o", path(v + ".update"), path(v))
 def installed(v): run("out/mkimage", "-disk", f"out/loader-{arch}.efi", "-size", "3", "-sector", sector, "-o", disk, path(v))
 disk = path("disk")
@@ -68,6 +68,12 @@ class Machine:
         while self.pump(0.2) and time.time() < end: pass
         os.close(self.fd); os.waitpid(self.pid, 0)
 
+def need(ok, what):
+    if not ok: print("INSTALL FAIL:", what); sys.exit(1)
+def everything(): log.flush(); return open(path("log")).read()
+def state(): # the partition with what is known about the two versions
+    with open(disk, "rb") as f: f.seek(273 << 20); return f.read(1 << 20)
+
 if part == "stick":
     word = "correct horse"; mark = "%016x" % random.getrandbits(64)
     make("v1", pack=False); make("v2"); make("v3")
@@ -85,8 +91,11 @@ if part == "stick":
     m.expect("version v1: 100 %"); m.expect("The system is installed"); m.type(""); m.wait()
 
     # From the disk now.
+    # Nobody types the password, and the power goes: that does not speak against the system.
+    for n in range(4): m = Machine("-again"); m.expect("Password: "); m.kill()
     m = Machine("-again")
-    m.expect("Password: "); m.type("wrong " + word); m.expect("That is not it"); m.open(word); m.prompt(); m.sh("sys", r"system: v1 in slot a\b(?s:.*)data: on the disk \S+5, encrypted\n")
+    m.expect("Password: "); need("has not come up" not in everything(), "starts without a password count"); [(time.sleep(0.3), os.write(m.fd, b"\x04"), m.expect("Password: ")) for _ in range(3)]
+    m.type("wrong " + word); m.expect("That is not it"); m.open(word); m.prompt(); m.sh("sys", r"system: v1 in slot a\b(?s:.*)data: on the disk \S+5, encrypted\n")
     m.type("sys password"); m.expect("up to now"); m.type("nothing"); m.expect("that is not the password"); m.type("sys password"); m.expect("up to now"); m.type(word); word = "ein anderes Wort"; m.expect("The new"); m.type(word); m.expect("once more"); m.type(word); m.prompt(); m.sh("sys keys; sys keys fr; sys keys ch", "de, of us, (?s:.*)there are the layouts"); m.sh("cat /proc/cmdline", "slot=a disk=[0-9a-f]{32}")
     m.sh("echo precious " + mark + " > /data/root/x; mkdir -p /data/system; for i in 1 2 3; do sys update " + url + "v2.update later; echo $? again; done", "knows no key(?s:.*)1 again")
     m.sh(f"echo {key} > /data/system/update-keys; sys update {url}nothing", "404")
@@ -96,6 +105,8 @@ if part == "stick":
     m.type(f"sys update {url}v2.update"); m.expect("version v2 is on trial"); m.expect("a new version is on trial"); m.open(word); m.prompt()
     m.expect("the new version works"); m.sh("sys; cat x", r"system: v2 in slot b\b(?s:.*)precious")
     m.type(f"sys update {url}v3.update"); m.expect("a new version is on trial"); m.open(word); m.prompt(); m.expect("the new version works"); m.sh("sys; cat x", r"system: v3 in slot a\b(?s:.*)precious")
+    # The version before stays where it is, whatever is wrong with an update.
+    m.sh(f"sys update {url}v2.update; echo status $?", r"older than what runs(?s:.*)status 1"); m.sh(f"sys update {url}damaged.update; echo status $?", r"sys: (?s:.*)status 1"); m.sh("head -c 7 /dev/ours/system-b; echo; ls /data/system", "FOSSYS1\nupdate-keys\n")
     m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
     # The stick again: the system new, the data still there.
     m = Machine("-stick", path("stick"))
@@ -107,8 +118,12 @@ if part == "stick":
         while b := f.read(1 << 24):
             # The blocks of its file system are not there, nor what is in the files.
             if mark.encode() in b or any(b[i:i + 4] == b"FNOD" for i in range(0, len(b), 4096)): sys.exit("INSTALL FAIL: the data can be read on the disk")
-    log.flush()
-    if word in open(path("log")).read() or "correct horse" in open(path("log")).read(): sys.exit("INSTALL FAIL: a password was shown")
+    if word in everything() or "correct horse" in everything(): sys.exit("INSTALL FAIL: a password was shown")
+    # And everything erased: nothing of before is left to start with.
+    m = Machine("-again", "-append", "leftover=1"); m.open(word); m.prompt(); m.sh("cat /proc/cmdline", "leftover=1"); m.type("sys off"); m.expect(r"power off \(0\)"); m.wait(); need(b"leftover" in state(), "the test looks at the wrong place")
+    m = Machine("-stick", path("stick")); m.expect("only look at it"); m.type("1"); m.expect("On which"); m.type("1"); m.expect("on this disk already"); m.type("2"); m.expect("write ERASE"); m.type("ERASE"); m.expect("  2  do not"); m.type("2")
+    m.expect("The system is installed"); m.type(""); m.wait(); need(b"leftover" not in state(), "options of before are still there")
+    m = Machine("-again"); m.expect("the data is not encrypted"); m.prompt(); m.sh("head -c 7 /dev/ours/system-b | od -An -c; ls /data/root", r"\\0 +\\0"); m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
 elif part == "whole":
     make("v1", pack=False); make("v2"); run("out/mkimage", "-stick", f"out/loader-{arch}.efi", "-o", path("stick"), path("v1"))
     with open(disk, "wb") as f: f.truncate(16 << 30)
@@ -135,11 +150,14 @@ elif part == "bad":
 
     # One in which a service does not run: it notices that itself.
     m.sh("mkdir -p /data/system/services; printf 'run /bin/sh -c \"! grep -q broken /proc/cmdline && exec sleep 100000\"\\n' > /data/system/services/works; sys load; sleep 1; sys", "works +runs since")
-    m.type(f"sys update {url}v4.update"); m.expect("system v4"); m.expect("does not work here: works does not run. Back"); m.expect("system v2"); m.expect("the last new version did not work")
+    m.type(f"sys update {url}v4.update"); m.expect("system v4"); m.expect("does not work here: works does not run. Back"); m.expect("system v2"); m.expect("the version in slot b did not work")
     m.prompt(); m.sh("sys", r"system: v2 in slot a\b(?s:.*)works +runs since")
     m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
+    # The table of partitions at the beginning is damaged; there is another one at the end.
+    with open(disk, "r+b") as f: f.seek(int(sector) + 60); f.write(b"garbage")
+    m = Machine("-again"); m.prompt(); m.sh("sys; cat x", r"system: v2 in slot a"); m.type("sys off"); m.expect(r"power off \(0\)"); m.wait()
 elif part == "cuts":
-    make("v2"); make("v5"); installed("v2")
+    make("v2", made=7); make("v5", made=7); installed("v2")
     # In the middle of an update, again and again. What starts then is whole: the kernel
     # looks at every page, and all files are read.
     r, came = random.Random(), {}

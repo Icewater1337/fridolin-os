@@ -115,6 +115,10 @@ fn command(kind: u32, space: u32, page: usize, words: &[u32]) -> [u32; 16] {
 }
 /// Finds the disk behind this controller and starts to use it.
 pub fn start(d: &Device) -> Result<(), &'static str> {
+    // One that gave up half way must not write to memory that is free again.
+    begin(d).inspect_err(|_| _ = d.bars[0].0 != 0 && switch(d.bars[0].0, false, 1_000_000_000))
+}
+fn begin(d: &Device) -> Result<(), &'static str> {
     let regs = d.bars[0].0;
     if regs == 0 {
         return Err("it has no address");
@@ -158,9 +162,7 @@ pub fn start(d: &Device) -> Result<(), &'static str> {
         return Err("its sectors have a size that we do not know");
     }
     let q = Queue::new(1, bell, step).ok_or(memory)?;
-    let one = 1 | (SIZE as u32 - 1) << 16;
-    order(&admin, command(5, 0, q.answers.pa(), &[one, 3])).map_err(|_| "it takes no ring for answers")?;
-    order(&admin, command(1, 0, q.asks.pa(), &[one, 1 | 1 << 16])).map_err(|_| "it takes no ring for requests")?;
+    let (asks, answers) = (q.asks.pa(), q.answers.pa());
     let lists = (0..SIZE / 4).map(|_| Frame::zeroed()).collect::<Option<Vec<_>>>().ok_or(memory)?;
     let disk = Arc::new(Nvme {
         regs,
@@ -175,7 +177,12 @@ pub fn start(d: &Device) -> Result<(), &'static str> {
         running: Mutex::new((0..SIZE).map(|_| None).collect()),
         waiting: Mutex::new(VecDeque::new()),
     });
+    // Interrupts first: which one a ring gets is settled when it is made. QEMU 8.2
+    // never sends any otherwise.
     d.start(disk.clone());
+    let one = 1 | (SIZE as u32 - 1) << 16;
+    order(&admin, command(5, 0, answers, &[one, 3])).map_err(|_| "it takes no ring for answers")?;
+    order(&admin, command(1, 0, asks, &[one, 1 | 1 << 16])).map_err(|_| "it takes no ring for requests")?;
     disk::add("nvme", disk, alloc::string::String::from_utf8_lossy(&model).trim());
     core::mem::forget(admin); // the controller still knows it
     Ok(())

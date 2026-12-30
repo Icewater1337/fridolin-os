@@ -35,7 +35,11 @@ func startsFrom(disks []string, line string) error {
 		return err
 	}
 	defer f.Close()
-	l, err := parts.ReadTable(f)
+	i, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	l, err := parts.ReadTable(f, i.Size())
 	if err != nil {
 		return err
 	}

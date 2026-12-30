@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
+	"maps"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -209,9 +211,19 @@ func TestRefused(t *testing.T) {
 	arm[16] = 183
 	binary.LittleEndian.PutUint32(arm[20:], 0)
 	binary.LittleEndian.PutUint32(arm[20:], Sum(arm[:Page]))
-	rules := Rules{Arch: 62, Room: 1 << 20, Keys: []ed25519.PublicKey{public}}
+	rules := Rules{Arch: 62, Room: 1 << 20, Keys: []ed25519.PublicKey{public}, Since: 1000}
+	made := func(when uint64) []byte {
+		b := bytes.Clone(fresh)
+		binary.LittleEndian.PutUint64(b[696:], when)
+		binary.LittleEndian.PutUint32(b[20:], 0)
+		binary.LittleEndian.PutUint32(b[20:], Sum(b[:Page]))
+		return b
+	}
+	before := pack(made(999), private)
+	fresh = made(1000)
+	good = pack(fresh, private)
 	bad := map[string][]byte{
-		"somebody else's": pack(fresh, other), "not signed": fresh, "nothing": nil, "short": good[:len(good)/2], "for ARM": pack(arm, private),
+		"from before": before, "somebody else's": pack(fresh, other), "not signed": fresh, "nothing": nil, "short": good[:len(good)/2], "for ARM": pack(arm, private),
 		"signature": flip(good, 20), "head": pack(flip(fresh, 30), private), "kernel": pack(flip(fresh, 5000), private), "last page": pack(flip(fresh, len(fresh)-5), private),
 		"too much": pack(append(bytes.Clone(fresh), make([]byte, Page)...), private), "too little": pack(fresh[:len(fresh)-Page], private),
 	}
@@ -249,13 +261,17 @@ func TestTable(t *testing.T) {
 		if err := WriteESP(d, l[0], sector, LoaderName(62), []byte("hello")); err != nil {
 			t.Fatal(err)
 		}
-		got, err := ReadTable(d)
-		if err != nil || len(got) != len(l) {
-			t.Fatal(err, got)
-		}
-		for i := range l {
-			if got[i] != l[i] {
-				t.Error(got[i], l[i])
+		// Whole, and with one of its two copies damaged.
+		for _, at := range []int64{-1, sector + 60, 2*sector + 40, size - sector + 60} {
+			x := maps.Clone(d)
+			if at >= 0 {
+				b := make([]byte, 1)
+				x.ReadAt(b, at)
+				x.WriteAt([]byte{b[0] ^ 1}, at)
+			}
+			got, err := ReadTable(x, size)
+			if err != nil || !slices.Equal(got, l) {
+				t.Error(at, err, got)
 			}
 		}
 	}

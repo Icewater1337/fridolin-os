@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"strings"
+	"unicode"
 )
 
 const Page = 4096
@@ -37,9 +39,11 @@ func Sum(b []byte) uint32 { return crc32.Checksum(b, crc) }
 //	136  checksums: offset, length, checksum
 //	160  image: offset, length, length of its table of files
 //	184  options for the kernel, 512 bytes of text
+//	696  when its source was last changed, in seconds since 1970: what is newer
 type System struct {
 	Arch    uint32
 	Version string
+	Made    int64
 	Options string
 	Length  int64
 	Kernel  Kernel
@@ -130,6 +134,7 @@ func (s *System) head() []byte {
 	le.PutUint64(b[168:], uint64(s.Image.Length))
 	le.PutUint64(b[176:], uint64(s.Image.Table))
 	copy(b[184:695], s.Options)
+	le.PutUint64(b[696:], uint64(s.Made))
 	le.PutUint32(b[20:], Sum(b))
 	return b
 }
@@ -148,7 +153,7 @@ func ReadSystem(r io.ReaderAt) (*System, error) {
 		return nil, ErrNoSystem
 	}
 	n := func(at int) int64 { return int64(le.Uint64(b[at:])) }
-	s := &System{Arch: le.Uint32(b[16:]), Version: text(b[24:88]), Options: text(b[184:696]), Length: n(8), kcrc: le.Uint32(b[128:]), scrc: le.Uint32(b[152:])}
+	s := &System{Arch: le.Uint32(b[16:]), Version: plain(text(b[24:88])), Made: n(696), Options: text(b[184:696]), Length: n(8), kcrc: le.Uint32(b[128:]), scrc: le.Uint32(b[152:])}
 	s.Kernel = Kernel{n(88), n(96), n(104), n(112), n(120)}
 	s.Sums.Offset, s.Sums.Length = n(136), n(144)
 	s.Image.Offset, s.Image.Length, s.Image.Table = n(160), n(168), n(176)
@@ -159,6 +164,16 @@ func ReadSystem(r io.ReaderAt) (*System, error) {
 		return nil, ErrNoSystem
 	}
 	return s, nil
+}
+
+// plain leaves only what does nothing to a terminal.
+func plain(s string) string {
+	return strings.Map(func(c rune) rune {
+		if unicode.IsPrint(c) {
+			return c
+		}
+		return '?'
+	}, s)
 }
 func text(b []byte) string {
 	b, _, _ = bytes.Cut(b, []byte{0})
