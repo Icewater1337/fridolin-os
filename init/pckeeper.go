@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -37,10 +41,16 @@ type pcKeeper struct {
 	low     uint64
 	high    uint64
 	machine *pc.Machine
+	net     *pc.Net
 	end     chan int
 	begin   sync.Once
 	turn    sync.Mutex // one new start at a time
 	off     bool
+
+	watched atomic.Bool // see explain
+	asking  sync.Mutex
+	asks    map[[3]uint64]int
+	last    pc.Registers
 }
 
 func (k *pcKeeper) At(addr, size uint64) []byte {
@@ -53,6 +63,9 @@ func (k *pcKeeper) At(addr, size uint64) []byte {
 	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(nil), slot+uintptr(addr))), size)
 }
 func (k *pcKeeper) Interrupt(address, data uint64) {
+	if k.watched.Load() {
+		k.note(nil, 100, address, data)
+	}
 	ioctlAt(k.fd, bucketInterrupt, unsafe.Pointer(&[2]uint64{address, data}))
 }
 func (k *pcKeeper) Controller(cpu int, at uint64, write bool, value uint32) uint32 {
@@ -116,11 +129,65 @@ func (k *pcKeeper) run(cpu int) {
 			k.finish(125)
 			return
 		}
+		if k.watched.Load() {
+			at := r[4]
+			if r[2] == pc.WhyPort {
+				at = 0
+			}
+			k.note(r, r[2], r[3], at)
+		}
 		if !k.machine.Handle(r) {
 			k.finish(125)
 			select {}
 		}
 	}
+}
+
+// explain shows every five seconds what a machine does that seems to do nothing: whoever
+// sends the signal USR1 wants to know it, until the next one.
+func (k *pcKeeper) explain() {
+	wish := make(chan os.Signal, 1)
+	signal.Notify(wish, syscall.SIGUSR1)
+	var tick <-chan time.Time
+	for {
+		select {
+		case <-wish:
+			k.watched.Store(!k.watched.Load())
+			if tick = nil; k.watched.Load() {
+				tick = time.Tick(5 * time.Second)
+			}
+			continue
+		case <-tick:
+		}
+		type ask struct {
+			what [3]uint64
+			n    int
+		}
+		var l []ask
+		k.asking.Lock()
+		for w, n := range k.asks {
+			l = append(l, ask{w, n})
+		}
+		clear(k.asks)
+		r := k.last
+		k.asking.Unlock()
+		slices.SortFunc(l, func(a, b ask) int { return b.n - a.n })
+		for _, a := range l[:min(len(l), 16)] {
+			k.Log("%7d times %d: %#x %#x", a.n, a.what[0], a.what[1], a.what[2])
+		}
+		if d, ok := k.machine.Installer.(*diskFile); ok {
+			k.Log("%d MB of the installer read", d.read.Load()>>20)
+		}
+		k.Log("registers % x", r[8:30])
+	}
+}
+func (k *pcKeeper) note(r *pc.Registers, what, a, b uint64) {
+	k.asking.Lock()
+	k.asks[[3]uint64{what, a, b}]++
+	if r != nil {
+		k.last = *r
+	}
+	k.asking.Unlock()
 }
 
 // block is memory that has a number, for Place.
@@ -147,6 +214,7 @@ func (k *pcKeeper) Memory(size int) (*pc.Block, error) {
 type diskFile struct {
 	f    *os.File
 	size int64
+	read atomic.Int64
 }
 
 func newDiskFile(f *os.File) (*diskFile, error) {
@@ -189,7 +257,12 @@ func (d *diskFile) move(call uintptr, p [][]byte, at int64) error {
 	}
 	return nil
 }
-func (d *diskFile) Read(p [][]byte, at int64) error  { return d.move(syscall.SYS_PREADV, p, at) }
+func (d *diskFile) Read(p [][]byte, at int64) error {
+	for _, b := range p {
+		d.read.Add(int64(len(b)))
+	}
+	return d.move(syscall.SYS_PREADV, p, at)
+}
 func (d *diskFile) Write(p [][]byte, at int64) error { return d.move(syscall.SYS_PWRITEV, p, at) }
 func (d *diskFile) Flush() error                     { return syscall.Fdatasync(int(d.f.Fd())) }
 
@@ -249,6 +322,10 @@ func pcMachineMain(args []string) int {
 	disk := fs.String("disk", "", "a file as its disk")
 	installer := fs.String("installer", "", "a file as its USB drive")
 	size := fs.String("screen", "1280x800", "the size of its screen")
+	address := fs.String("address", "52:54:00:01:02:03", "of its network card")
+	number := fs.String("number", "1", "its serial number")
+	wire := fs.Int("wire", -1, "an open file as the line out of it")
+	answers := fs.String("answers", "", "a file with answers for the installer of Windows; \"usual\" only lets it pass without a TPM")
 	serial := fs.Bool("serial", false, "show what comes out of its serial port")
 	bound := fs.Bool("bound", false, "it ends with whoever started it")
 	fd := fs.String(inCell[1:], "", "the open files, for the second step")
@@ -257,7 +334,7 @@ func pcMachineMain(args []string) int {
 	}
 	if *fd == "" {
 		fmt.Fprintf(os.Stderr, "pc: %v\n", pcIntoCell(args, *ram<<20, *bound, []fileAs{
-			{"/dev/bucket", os.O_RDWR}, {*firmware, os.O_RDONLY}, {*settings, os.O_RDWR}, {*disk, os.O_RDWR}, {*installer, os.O_RDONLY}}))
+			{"/dev/bucket", os.O_RDWR}, {*firmware, os.O_RDONLY}, {*settings, os.O_RDWR}, {*disk, os.O_RDWR}, {*installer, os.O_RDONLY}, {strings.TrimPrefix(*answers, "usual"), os.O_RDONLY}}))
 		return 125
 	}
 	var files []*os.File
@@ -268,12 +345,22 @@ func pcMachineMain(args []string) int {
 			files = append(files, nil)
 		}
 	}
-	c := pc.Config{CPUs: *cpus, Memory: *ram << 20, Address: [6]byte{0x52, 0x54, 0, 1, 2, 3}, Serial: "1", Clock: func() int64 { return time.Now().Unix() }}
+	c := pc.Config{CPUs: *cpus, Memory: *ram << 20, Serial: *number, Clock: func() int64 { return time.Now().Unix() }}
 	fmt.Sscanf(*size, "%dx%d", &c.Width, &c.Height)
+	if a, err := net.ParseMAC(*address); err == nil && len(a) == 6 {
+		c.Address = [6]byte(a)
+	}
 	if *serial {
 		c.Said = os.Stdout
 	}
-	code, err := runPC(c, files)
+	if *answers != "" {
+		text := usualAnswers
+		if len(files) > 5 && files[5] != nil {
+			text, _ = io.ReadAll(files[5])
+		}
+		c.Extra = pc.SmallDrive("autounattend.xml", text)
+	}
+	code, err := runPC(c, files, *wire)
 	if err != nil {
 		fmt.Printf("pc: %v\n", err)
 		return 125
@@ -316,8 +403,8 @@ func pcIntoCell(args []string, ram uint64, bound bool, files []fileAs) error {
 	return enterCell(append(cell, args...))
 }
 
-func runPC(c pc.Config, files []*os.File) (int, error) {
-	k := &pcKeeper{files: files, fd: int(files[0].Fd()), low: min(c.Memory, pcHole), end: make(chan int, 1)}
+func runPC(c pc.Config, files []*os.File, wire int) (int, error) {
+	k := &pcKeeper{files: files, fd: int(files[0].Fd()), low: min(c.Memory, pcHole), end: make(chan int, 1), asks: map[[3]uint64]int{}}
 	k.high = c.Memory - k.low
 	if err := ioctl(k.fd, bucketMake, uintptr(c.CPUs|asPC)); err != nil {
 		return 0, fmt.Errorf("make: %w", err)
@@ -346,13 +433,96 @@ func runPC(c pc.Config, files []*os.File) (int, error) {
 			*to = d
 		}
 	}
+	c.Network = func(f []byte, checked bool) {
+		if k.net != nil {
+			k.net.Take(f, checked)
+		}
+	}
+	cd, _ := c.Installer.(*diskFile)
+	c.Said = &listener{k: k, to: c.Said, cd: cd}
 	if k.machine, err = pc.New(k, c); err != nil {
 		return 0, err
 	}
+	if wire >= 0 {
+		line, err := lineOf(wire)
+		if err != nil {
+			return 0, err
+		}
+		k.net = pc.NewNet(k.machine.Card.Receive, outside{k.listen(line)}, k.Log)
+	}
 	signal.Ignore(syscall.SIGPIPE)
+	go k.explain()
 	for i := range c.CPUs {
 		go k.run(i)
 	}
 	k.Restart()
 	return <-k.end, nil
 }
+
+// listener hears what the firmware says at the serial port. A CD for installing Windows
+// starts only if somebody presses a key within five seconds. As long as there is nothing
+// on the disk that could start instead, that is what everybody wants.
+type listener struct {
+	k    *pcKeeper
+	to   io.Writer
+	cd   *diskFile
+	line []byte
+
+	pressed int
+}
+
+func (l *listener) Write(b []byte) (int, error) {
+	if l.to != nil {
+		l.to.Write(b)
+	}
+	l.line = append(l.line, b...)
+	if bytes.HasSuffix(l.line, []byte("\n")) {
+		if l.cd != nil && bytes.Contains(l.line, []byte("BdsDxe: starting")) && bytes.Contains(l.line, []byte("CD drive")) && l.k.empty() {
+			go l.press()
+		}
+		l.line = l.line[:0]
+	}
+	if len(l.line) > 1000 {
+		l.line = l.line[:0]
+	}
+	return len(b), nil
+}
+
+// press until the CD is read in earnest.
+func (l *listener) press() {
+	for before := l.cd.read.Load(); l.cd.read.Load() < before+4<<20; {
+		time.Sleep(500 * time.Millisecond)
+		if l.pressed++; l.pressed > 40 {
+			return
+		}
+		l.k.machine.Keyboard.Key(0x1b, true) // an x
+		time.Sleep(50 * time.Millisecond)
+		l.k.machine.Keyboard.Key(0x1b, false)
+	}
+}
+
+// empty: there are no parts on the disk yet.
+func (k *pcKeeper) empty() bool {
+	d := k.machine.Disk
+	if d == nil {
+		return true
+	}
+	b := make([]byte, 1024)
+	return d.Read([][]byte{b}, 0) == nil && !bytes.Equal(b[512:520], []byte("EFI PART"))
+}
+
+// usualAnswers: the installer of Windows 11 wants a chip (TPM) and a check of what
+// starts that this PC does not have. Microsoft's own switches for tests turn these two
+// questions off. Everything else it asks as usual.
+var usualAnswers = []byte(`<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+</unattend>
+`)

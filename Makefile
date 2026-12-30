@@ -44,6 +44,12 @@ out/lean-$(ARCH): out/kernel-$(ARCH) out/mkimage
 INSIDE_amd64 = out/lean-amd64=/lib/fridolin-os/kernel
 INSIDE = $(INSIDE_$(ARCH)) out/loader-$(ARCH).efi=/lib/fridolin-os/loader.efi
 INNER = $(foreach f,$(INSIDE),$(firstword $(subst =, ,$(f))))
+# What PCs in machines of ours start with, Windows for example (docs/WINDOWS.md).
+FIRMWARE_amd64 = out/firmware=/usr/lib/fridolin-os
+FIRMWARE = $(FIRMWARE_$(ARCH))
+FIRMWARE_FILES = $(if $(FIRMWARE),out/firmware/pc-firmware)
+out/firmware/pc-firmware: image/Dockerfile | out
+	docker build --platform linux/amd64 --target firmware --output type=local,dest=out/firmware image && touch $@
 
 # The loader, for the firmware of a real computer or a virtual one.
 out/loader-$(ARCH).efi: FORCE out/mkimage | out
@@ -86,7 +92,7 @@ out/mkimage: $(wildcard tools/mkimage/*.go parts/*.go)
 out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 	go build -o $@ ./tools/$*
 
-out/init-$(ARCH): $(wildcard init/*.go parts/*.go) go.mod | out
+out/init-$(ARCH): $(wildcard init/*.go init/*.html parts/*.go pc/*.go) go.mod | out
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags=-s -o $@ ./init
 
 # Docker only fetches and unpacks the ordinary programs.
@@ -94,10 +100,10 @@ out/root-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target tests --output type=tar,dest=$@ image
 
 DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
-WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(KNOWN) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride
+WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(FIRMWARE) $(KNOWN) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride
 comma := ,
-$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(shell find tests image/files -type f -not -name '*.pyc')
-	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) tests=/tests
+$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find tests image/files -type f -not -name '*.pyc')
+	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(FIRMWARE) tests=/tests
 
 # The system with fridolin, built from the checkout next to this one. That
 # one is only read. FRIDOLIN names another place.
@@ -121,7 +127,7 @@ $(FRIDE_SOURCE)/version: FORCE | out
 out/fride-$(ARCH): $(FRIDE_SOURCE)/version
 	cd $(FRIDE_SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$$(cat version)" -o $(CURDIR)/$@ .
 
-$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(INNER) $(shell find image/files image/system -type f)
+$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find image/files image/system -type f)
 	out/mkimage -o $@ $(WHOLE)
 
 system: out/kernel-$(ARCH) $(SYSTEM) out/vm
@@ -181,7 +187,7 @@ out:
 lint:
 	cd kernel && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
 	cd loader && cargo clippy --quiet --release --target $(TARGET) -- -D warnings
-	go vet ./tools/... ./parts
+	go vet ./tools/... ./parts ./pc
 	GOOS=linux GOARCH=$(ARCH) go vet ./init/...
 
 # Large, and used again.

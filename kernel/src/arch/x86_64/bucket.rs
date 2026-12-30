@@ -716,7 +716,7 @@ impl Vcpu {
         const OURS: u64 = 1 << 24; // its flag is for its own interrupts only
         let b = &self.block;
         self.life.set(Life::Runs);
-        if b.get::<u64>(at::EVENT) & VALID == 0 && self.nmi.replace(false) {
+        if b.get::<u64>(at::EVENT) & VALID == 0 && !self.steps() && self.nmi.replace(false) {
             b.set(at::EVENT, VALID | 2 << 8 | 2);
         }
         if self.pc.is_some() {

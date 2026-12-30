@@ -1,6 +1,7 @@
 package pc
 
 import (
+	"bytes"
 	"encoding/binary"
 	"sync"
 )
@@ -27,10 +28,16 @@ type Screen struct {
 	mu   sync.Mutex
 	set  [11]uint16
 	edid [256]byte
+}
 
-	seen          []byte // as it was when somebody looked last
+// View is somebody who looks at it, with what they have seen last.
+type View struct {
+	s             *Screen
+	seen          []byte
 	width, height int
 }
+
+func (s *Screen) View() *View { return &View{s: s} }
 
 // Tile is a rectangle that has changed.
 type Tile struct {
@@ -88,9 +95,10 @@ func (s *Screen) write(at uint64, size int, v uint64) {
 	}
 }
 
-// Look gives the size, and all that has changed since the last time; all of it, if
-// `whole` or the size is new. There is one who looks, whoever that passes it on to.
-func (s *Screen) Look(whole bool) (w, h int, news []Tile) {
+// Look gives the size, and all that has changed since the last time. The size is 0 as
+// long as there is no picture.
+func (v *View) Look() (w, h int, news []Tile) {
+	s := v.s
 	s.mu.Lock()
 	set := s.set
 	s.mu.Unlock()
@@ -100,8 +108,9 @@ func (s *Screen) Look(whole bool) (w, h int, news []Tile) {
 	if set[enabled]&1 == 0 || set[depth] != 32 || w == 0 || h == 0 || line < 4*w || from+line*h > len(s.block.Bytes) {
 		return 0, 0, nil
 	}
-	if s.width != w || s.height != h {
-		s.seen, s.width, s.height, whole = make([]byte, 4*w*h), w, h, true
+	whole := v.width != w || v.height != h
+	if whole {
+		v.seen, v.width, v.height = make([]byte, 4*w*h), w, h
 	}
 	all := s.block.Bytes[from:]
 	for y := 0; y < h; y += TileSize {
@@ -109,10 +118,10 @@ func (s *Screen) Look(whole bool) (w, h int, news []Tile) {
 		for x := 0; x < w; x += TileSize {
 			tw := min(TileSize, w-x)
 			changed := whole
-			for r := 0; r < th; r++ {
+			for r := range th {
 				a := all[(y+r)*line+4*x:][:4*tw]
-				b := s.seen[4*((y+r)*w+x):][:4*tw]
-				if string(a) != string(b) {
+				b := v.seen[4*((y+r)*w+x):][:4*tw]
+				if !bytes.Equal(a, b) {
 					copy(b, a)
 					changed = true
 				}
@@ -121,8 +130,8 @@ func (s *Screen) Look(whole bool) (w, h int, news []Tile) {
 				continue
 			}
 			t := Tile{X: x, Y: y, W: tw, H: th, RGB: make([]byte, 0, 3*tw*th)}
-			for r := 0; r < th; r++ {
-				b := s.seen[4*((y+r)*w+x):][:4*tw]
+			for r := range th {
+				b := v.seen[4*((y+r)*w+x):][:4*tw]
 				for i := 0; i < len(b); i += 4 {
 					t.RGB = append(t.RGB, b[i+2], b[i+1], b[i])
 				}

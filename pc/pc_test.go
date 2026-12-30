@@ -1,0 +1,415 @@
+package pc
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/rand"
+	"sync"
+	"testing"
+	"time"
+)
+
+// A PC without a processor: the tests touch its devices as a system would.
+
+type bare struct {
+	t      testing.TB
+	memory []byte
+	mu     sync.Mutex
+	heard  []uint64 // the data of the interrupts
+}
+
+func (k *bare) At(at, size uint64) []byte {
+	if n := uint64(len(k.memory)); at < n && size <= n-at {
+		return k.memory[at : at+size : at+size]
+	}
+	return nil
+}
+func (k *bare) Interrupt(_, data uint64) {
+	k.mu.Lock()
+	if len(k.heard) < 1000 {
+		k.heard = append(k.heard, data)
+	}
+	k.mu.Unlock()
+}
+func (k *bare) Controller(int, uint64, bool, uint32) uint32 { return 0 }
+func (k *bare) Place(*Block, uint64, Access)                {}
+func (k *bare) Memory(size int) (*Block, error)             { return &Block{Bytes: make([]byte, size)}, nil }
+func (k *bare) Restart()                                    {}
+func (k *bare) Off()                                        {}
+func (k *bare) Log(string, ...any)                          {}
+
+type ramDisk struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (d *ramDisk) Size() int64 { return int64(len(d.b)) }
+func (d *ramDisk) each(p [][]byte, at int64, f func(disk, piece []byte)) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, b := range p {
+		f(d.b[at:at+int64(len(b))], b)
+		at += int64(len(b))
+	}
+	return nil
+}
+func (d *ramDisk) Read(p [][]byte, at int64) error {
+	return d.each(p, at, func(disk, b []byte) { copy(b, disk) })
+}
+func (d *ramDisk) Write(p [][]byte, at int64) error {
+	return d.each(p, at, func(disk, b []byte) { copy(disk, b) })
+}
+func (d *ramDisk) Forget(at, size int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	clear(d.b[at : at+size])
+	return nil
+}
+func (d *ramDisk) Flush() error { return nil }
+
+type noSettings struct{}
+
+func (noSettings) Load() []byte     { return make([]byte, 8192) }
+func (noSettings) Save(int, []byte) {}
+
+const usbPlace, diskPlace, cardPlace = 0xc000_0000, 0xc100_0000, 0xc200_0000
+
+func newPC(t testing.TB) (*Machine, *bare, *ramDisk) {
+	k := &bare{t: t, memory: make([]byte, 64<<20)}
+	d := &ramDisk{b: content(1 << 20)}
+	m, err := New(k, Config{CPUs: 1, Memory: 64 << 20, Firmware: make([]byte, 4096), Settings: noSettings{}, Disk: d,
+		Installer: &ramDisk{b: content(1 << 20)}, Width: 640, Height: 480, Clock: func() int64 { return 1 }, Network: func([]byte, bool) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Reset()
+	for place, at := range map[int]uint64{2 << 3: diskPlace, 3 << 3: usbPlace, m.Card.f.place: cardPlace} {
+		m.store(0, ecamPlace+uint64(place)<<12+0x10, 4, at)
+		m.store(0, ecamPlace+uint64(place)<<12+4, 2, 6)
+	}
+	return m, k, d
+}
+
+// Windows does not use a device whose list of interrupts lies outside its registers.
+func TestInterruptsLieInside(t *testing.T) {
+	m, _, _ := newPC(t)
+	for _, f := range m.bus.all() {
+		if f.msix == 0 {
+			continue
+		}
+		n := uint64(binary.LittleEndian.Uint16(f.space[f.msix+2:])&0x7ff) + 1
+		for i, size := range []uint64{16 * n, (n + 63) / 64 * 8} {
+			w := binary.LittleEndian.Uint32(f.space[int(f.msix)+4+4*i:])
+			if b := f.bars[w&7]; uint64(w&^7)+size > b.size {
+				t.Errorf("device %#x: %#x is outside of its %#x bytes", f.place, w&^7, b.size)
+			}
+		}
+	}
+}
+
+// ring is what a driver has in memory for the USB controller.
+type ring struct {
+	m     *Machine
+	at, n uint64
+}
+
+func (r *ring) put(p uint64, status, control uint32) uint64 {
+	at := r.at + 16*r.n
+	r.n++
+	r.m.store(0, at, 8, p)
+	r.m.store(0, at+8, 4, uint64(status))
+	r.m.store(0, at+12, 4, uint64(control|1))
+	return at
+}
+
+// It asks a device who it is, in the way of Windows' driver: with "event data", whose
+// length has to be that of the answer alone, without the question.
+func TestUSB(t *testing.T) {
+	m, k, _ := newPC(t)
+	set := func(at uint64, v uint64) { m.store(0, usbPlace+at, 4, v) }
+	const events, table, slots, orders, in, own, asks, buffer = 0x10000, 0x11000, 0x12000, 0x13000, 0x14000, 0x15000, 0x16000, 0x17000
+	set(0x3000, 0xfee00000)
+	set(0x3008, 0x41)
+	set(0x300c, 0)
+	m.store(0, ecamPlace+3<<15+uint64(m.bus.list[3<<3].msix)+2, 2, 0x8000)
+	m.store(0, table, 8, events)
+	m.store(0, table+8, 4, 256)
+	set(0x1028, 1)
+	set(0x1038, events)
+	set(0x103c, 0)
+	set(0x1030, table)
+	set(0x1034, 0)
+	set(0x1020, 2)
+	set(0x70, slots)
+	set(0x74, 0)
+	set(0x58, orders|1)
+	set(0x5c, 0)
+	set(0x40, usbRuns|usbTells)
+	seen := uint64(0)
+	next := func() (p uint64, status, control uint32) {
+		t.Helper()
+		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if c := uint32(m.load(0, events+16*seen+12, 4)); c&1 == 1 {
+				p, status = m.load(0, events+16*seen, 8), uint32(m.load(0, events+16*seen+8, 4))
+				seen++
+				set(0x1038, events+16*seen|8)
+				set(0x103c, 0)
+				return p, status, c
+			}
+		}
+		t.Fatal("nothing happens")
+		return
+	}
+	o := &ring{m: m, at: orders}
+	order := func(p uint64, control uint32) uint32 {
+		t.Helper()
+		o.put(p, 0, control)
+		set(usbBells, 0)
+		_, status, c := next()
+		if status>>24 != wentWell || c>>10&63 != saidCommand {
+			t.Fatalf("order %#x: %#x %#x", control, status, c)
+		}
+		return c >> 24
+	}
+	set(0x440, 1<<9|1<<4) // bring the keyboard to life
+	if _, _, c := next(); c>>10&63 != saidSocket {
+		t.Fatalf("%#x", c)
+	}
+	slot := order(0, enableSlot<<10)
+	m.store(0, slots+8*uint64(slot), 8, own)
+	m.store(0, in+4, 4, 3)
+	m.store(0, in+0x20, 4, 1<<27|3<<20)
+	m.store(0, in+0x24, 4, 1<<16)
+	m.store(0, in+0x40+4, 4, 64<<16|4<<3)
+	m.store(0, in+0x40+8, 8, asks|1)
+	order(in, addressDevice<<10|slot<<24)
+	a := &ring{m: m, at: asks}
+	a.put(0x0012_0000_0100_0680, 8, aSetup<<10|1<<6|3<<16)
+	a.put(buffer, 18, aData<<10|1<<16|1<<4|2)
+	a.put(0xabc0, 0, anEcho<<10|1<<5)
+	a.put(0, 0, aStatus<<10|1<<4|2)
+	a.put(0xdef0, 0, anEcho<<10|1<<5)
+	set(usbBells+4*uint64(slot), 1)
+	if p, status, c := next(); p != 0xabc0 || status != wentWell<<24|18 || c>>16 != slot<<8|1 || c&4 == 0 {
+		t.Errorf("data: %#x %#x %#x", p, status, c)
+	}
+	if p, status, _ := next(); p != 0xdef0 || status != wentWell<<24 {
+		t.Errorf("status: %#x %#x", p, status)
+	}
+	if d := k.At(buffer, 19); d[0] != 18 || d[1] != 1 || d[17] != 1 || d[18] != 0 {
+		t.Errorf("% x", d)
+	}
+	k.mu.Lock()
+	if len(k.heard) == 0 || k.heard[0] != 0x41 {
+		t.Errorf("interrupts: %x", k.heard)
+	}
+	k.mu.Unlock()
+}
+
+func TestDisk(t *testing.T) {
+	m, k, d := newPC(t)
+	const asks, answers, asks1, answers1, buffer, list = 0x20000, 0x21000, 0x22000, 0x23000, 0x30000, 0x24000
+	set := func(at uint64, v uint64, size int) { m.store(0, diskPlace+at, size, v) }
+	set(0x24, 15|15<<16, 4)
+	set(0x28, asks, 8)
+	set(0x30, answers, 8)
+	set(0x14, 6<<16|4<<20|1, 4)
+	if m.load(0, diskPlace+0x1c, 4) != 1 {
+		t.Fatal("it does not begin")
+	}
+	place := map[int][2]uint64{0: {asks, answers}, 1: {asks1, answers1}}
+	n := map[int]uint64{}
+	do := func(q int, words ...uint64) uint32 {
+		t.Helper()
+		i := n[q]
+		n[q]++
+		for w := range uint64(16) {
+			v := uint64(0)
+			if w < uint64(len(words)) {
+				v = words[w]
+			}
+			m.store(0, place[q][0]+64*i+4*w, 4, v)
+		}
+		set(0x1000+8*uint64(q), i+1, 4)
+		at := place[q][1] + 16*i + 12
+		for end := time.Now().Add(3 * time.Second); m.load(0, at, 4)>>16&1 == 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("no answer")
+			}
+		}
+		set(0x1004+8*uint64(q), i+1, 4)
+		return uint32(m.load(0, at, 4) >> 17)
+	}
+	if s := do(0, 6, 0, 0, 0, 0, 0, buffer, 0, 0, 0, 1); s != 0 || !bytes.Contains(k.At(buffer, 4096), []byte("fridolin")) {
+		t.Fatalf("who are you: %#x", s)
+	}
+	if s := do(0, 5, 0, 0, 0, 0, 0, answers1, 0, 0, 0, 1|15<<16, 1); s != 0 {
+		t.Fatalf("a queue for answers: %#x", s)
+	}
+	if s := do(0, 1, 0, 0, 0, 0, 0, asks1, 0, 0, 0, 1|15<<16, 1|1<<16); s != 0 {
+		t.Fatalf("a queue: %#x", s)
+	}
+	block := d.Size() / int64(m.load(0, buffer, 0+8)|1) // only so that it is used
+	_ = block
+	// 12 KB, whose pages do not lie one after the other.
+	want := content(3 * 4096)
+	for i, p := range []uint64{buffer, buffer + 0x5000, buffer + 0x2000} {
+		copy(k.At(p, 4096), want[4096*i:])
+		if i > 0 {
+			m.store(0, list+8*uint64(i-1), 8, p)
+		}
+	}
+	blocks := uint64(3 * 4096 / diskBlock)
+	if s := do(1, 1, 1, 0, 0, 0, 0, buffer, 0, list, 0, 4, 0, blocks-1); s != 0 || !bytes.Equal(d.b[4*diskBlock:][:len(want)], want) {
+		t.Errorf("writing: %#x", s)
+	}
+	if s := do(1, 2, 1, 0, 0, 0, 0, buffer+0x8000, 0, 0, 0, 4, 0, 4096/diskBlock-1); s != 0 || !bytes.Equal(k.At(buffer+0x8000, 4096), want[:4096]) {
+		t.Errorf("reading: %#x", s)
+	}
+	if s := do(1, 2, 1, 0, 0, 0, 0, buffer, 0, 0, 0, uint64(len(d.b)/diskBlock), 0, 0); s&0xff != badRange {
+		t.Errorf("behind the end: %#x", s)
+	}
+	if s := do(1, 2, 1, 0, 0, 0, 0, 1<<40&0xffff_ffff, 1<<8, 0, 0, 0, 0, 0); s == 0 {
+		t.Error("into memory that is not there")
+	}
+}
+
+// Instructions that touch a device, as compilers write them.
+func TestInstructions(t *testing.T) {
+	const flags = flagC | flagZ | flagS | flagO
+	type regs map[int]uint64
+	for _, c := range []struct {
+		name   string
+		code   string
+		device uint64 // what is there before
+		regs   regs   // before; rbx (3) is the device
+		want   uint64 // there afterwards
+		after  regs
+		flags  uint64
+	}{
+		{"mov eax,[rbx]", "\x8b\x03", 0x1122334455667788, regs{0: ^uint64(0)}, 0x1122334455667788, regs{0: 0x55667788}, 0},
+		{"mov rax,[rbx]", "\x48\x8b\x03", 0x1122334455667788, nil, 0x1122334455667788, regs{0: 0x1122334455667788}, 0},
+		{"mov ax,[rbx]", "\x66\x8b\x03", 0x7788, regs{0: 0xffff_ffff}, 0x7788, regs{0: 0xffff_7788}, 0},
+		{"mov ah,[rbx]", "\x8a\x23", 0x99, regs{0: 0x1111}, 0x99, regs{0: 0x9911}, 0},
+		{"mov sil,[rbx]", "\x40\x8a\x33", 0x99, regs{6: 0x1111}, 0x99, regs{6: 0x1199}, 0},
+		{"mov [rbx],ecx", "\x89\x0b", ^uint64(0), regs{1: 0x12345678}, 0xffffffff_12345678, nil, 0},
+		{"mov [rbx+rcx*4-8],r9d", "\x44\x89\x4c\x8b\xf8", 0, regs{1: 2, 9: 7}, 7, nil, 0},
+		{"mov dword [rbx],imm", "\xc7\x03\x01\x02\x03\x04", 0, nil, 0x04030201, nil, 0},
+		{"mov qword [rbx],-1", "\x48\xc7\x03\xff\xff\xff\xff", 0, nil, ^uint64(0), nil, 0},
+		{"movzx eax,byte [rbx]", "\x0f\xb6\x03", 0xf1f2, regs{0: ^uint64(0)}, 0xf1f2, regs{0: 0xf2}, 0},
+		{"movsx rax,word [rbx]", "\x48\x0f\xbf\x03", 0x8001, nil, 0x8001, regs{0: 0xffffffff_ffff8001}, 0},
+		{"movsxd rax,dword [rbx]", "\x48\x63\x03", 0x80000001, nil, 0x80000001, regs{0: 0xffffffff_80000001}, 0},
+		{"or dword [rbx],8", "\x83\x0b\x08", 0x11, nil, 0x19, nil, 0},
+		{"and dword [rbx],~1", "\x83\x23\xfe", 1, nil, 0, nil, flagZ},
+		{"add [rbx],eax", "\x01\x03", 0xffff_ffff, regs{0: 1}, 0, nil, flagC | flagZ},
+		{"sub ecx,[rbx]", "\x2b\x0b", 2, regs{1: 1}, 2, regs{1: 0xffff_ffff}, flagC | flagS},
+		{"cmp dword [rbx],5", "\x83\x3b\x05", 5, nil, 5, nil, flagZ},
+		{"test byte [rbx],80h", "\xf6\x03\x80", 0x80, nil, 0x80, nil, flagS},
+		{"test [rbx],ecx", "\x85\x0b", 6, regs{1: 1}, 6, nil, flagZ},
+		{"xchg [rbx],eax", "\x87\x03", 5, regs{0: 9}, 9, regs{0: 5}, 0},
+		{"lock cmpxchg [rbx],ecx", "\xf0\x0f\xb1\x0b", 5, regs{0: 5, 1: 9}, 9, nil, flagZ},
+		{"the same, others there", "\xf0\x0f\xb1\x0b", 6, regs{0: 5, 1: 9}, 6, regs{0: 6}, flagC | flagS},
+		{"lock xadd [rbx],ecx", "\xf0\x0f\xc1\x0b", 5, regs{1: 9}, 14, regs{1: 5}, 0},
+		{"lock bts dword [rbx],3", "\xf0\x0f\xba\x2b\x03", 0, nil, 8, nil, 0},
+		{"btr dword [rbx],3", "\x0f\xba\x33\x03", 8, nil, 0, nil, flagC},
+		{"inc dword [rbx]", "\xff\x03", 1, nil, 2, nil, 0},
+		{"not dword [rbx]", "\xf7\x13", 0, nil, 0xffff_ffff, nil, 0},
+		{"stosd", "\xab", 0, regs{0: 7, 7: 0xd000_0000}, 7, regs{7: 0xd000_0004}, 0},
+		{"rep stosb", "\xf3\xaa", 0, regs{0: 7, 1: 3, 7: 0xd000_0000}, 0x070707, regs{1: 0, 7: 0xd000_0003}, 0},
+		{"rep movsd", "\xf3\xa5", 0x2_00000001, regs{1: 2, 6: 0xd000_0000, 7: 0x8000}, 0x2_00000001, regs{1: 0, 6: 0xd000_0008, 7: 0x8008}, 0},
+	} {
+		m, k, _ := newPC(t)
+		var there uint64
+		m.memory.change(0, false, region{from: 0xd000_0000, size: 8,
+			get: func(at uint64, size int) uint64 { return part(there, at, size) },
+			set: func(at uint64, size int, v uint64) { there = mix(there, v, at, size) }})
+		// Tables that show everything where it is.
+		put(k.At(0x1000, 8), 8, 0x2003)
+		for i := range uint64(4) {
+			put(k.At(0x2000+8*i, 8), 8, i<<30|0x83)
+		}
+		var r Registers
+		r[atWhy], r[atA] = WhyTouched, 0xd000_0000
+		r[atCR0], r[atCR3], r[atCR4], r[atEFER], r[atKind] = 0x8000_0001, 0x1000, 0x20, 0x500, 0xa9b
+		r[atIP], r[atFlags] = 0x4ffe, 2 // the instruction lies on two pages
+		copy(k.At(0x4ffe, 15), c.code)
+		r[atRegs+3] = 0xd000_0000
+		for n, v := range c.regs {
+			r[atRegs+n] = v
+		}
+		before := r
+		there = c.device
+		if !m.Handle(&r) {
+			t.Errorf("%s: not known", c.name)
+			continue
+		}
+		if there != c.want || r[atIP] != 0x4ffe+uint64(len(c.code)) {
+			t.Errorf("%s: %#x is there instead of %#x, next is %#x", c.name, there, c.want, r[atIP])
+		}
+		if r[atFlags]&flags != c.flags {
+			t.Errorf("%s: flags %#x instead of %#x", c.name, r[atFlags]&flags, c.flags)
+		}
+		for n := range 16 {
+			want, ok := c.after[n]
+			if !ok {
+				want = before[atRegs+n]
+			}
+			if r[atRegs+n] != want {
+				t.Errorf("%s: register %d is %#x instead of %#x", c.name, n, r[atRegs+n], want)
+			}
+		}
+	}
+}
+
+// Whatever a machine writes into its devices and into the memory they look at, we go
+// on, and it reaches nothing but its own.
+func TestHostile(t *testing.T) {
+	r := rand.New(rand.NewSource(3))
+	end := time.Now().Add(4 * time.Second)
+	for time.Now().Before(end) {
+		m, k, _ := newPC(t)
+		r.Read(k.memory[:1<<20])
+		some := func() uint64 {
+			switch r.Intn(5) {
+			case 0:
+				return uint64(r.Intn(0x100000)) &^ 0x3f
+			case 1:
+				return uint64(r.Intn(64))
+			case 2:
+				return uint64(len(k.memory)-r.Intn(100)) &^ 3
+			case 3:
+				return ^uint64(0) >> r.Intn(64)
+			}
+			return r.Uint64()
+		}
+		for range 3000 {
+			size := []int{1, 2, 4, 4, 4, 8}[r.Intn(6)]
+			place := []uint64{usbPlace, diskPlace, cardPlace, ecamPlace, lineChip}[r.Intn(5)]
+			at := uint64(r.Intn(0x4000)) &^ uint64(size-1)
+			switch r.Intn(4) {
+			case 0:
+				at &= 0x1f0
+			case 1:
+				if place == usbPlace {
+					at = []uint64{0x40, 0x58, 0x5c, 0x70, 0x74, 0x1028, 0x1030, 0x1034, 0x1038, 0x2000, 0x2004, 0x2008}[r.Intn(12)]
+				}
+			}
+			if place == ecamPlace {
+				at = uint64(r.Intn(6))<<15 | at&0xff
+			}
+			if r.Intn(3) == 0 {
+				m.load(0, place+at, size)
+			} else {
+				m.store(0, place+at, size, some())
+			}
+			if p := uint64(r.Intn(0x10000)); m.ports.find(p) != nil {
+				var x Registers
+				x[atWhy], x[atWhat], x[atA], x[atRegs] = WhyPort, p, uint64([]int{0x10, 0x20, 0x40}[r.Intn(3)]|r.Intn(2)), some()
+				m.Handle(&x)
+			}
+		}
+		m.Card.Receive(content(r.Intn(3000)))
+		m.Keyboard.Key(4, true)
+		m.Pointer.Move(5, 5, 1, 0)
+	}
+}

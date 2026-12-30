@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PCs</title>
+<style>
+:root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 18%, transparent); --soft: color-mix(in srgb, currentColor 6%, transparent); --main: #2563eb }
+* { box-sizing: border-box }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif }
+main { max-width: 46rem; margin: 0 auto; padding: 2rem 1rem }
+h1 { font-size: 1.5rem; margin: 0 0 1.5rem } h2 { font-size: 1.05rem; margin: 2.5rem 0 .75rem }
+button, input, select { font: inherit; padding: .4rem .8rem; border: 1px solid var(--line); border-radius: .4rem; background: Canvas; color: inherit; min-height: 2.4rem }
+button { cursor: pointer } button:hover { background: var(--soft) } button:disabled { opacity: .5; cursor: default }
+button.main { background: var(--main); border-color: var(--main); color: #fff }
+:focus-visible { outline: 2px solid var(--main); outline-offset: 2px }
+.one { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; padding: .9rem 0; border-top: 1px solid var(--line) }
+.one > div { flex: 1 1 14rem } .one b { font-size: 1.05rem } small, .hint { opacity: .7 }
+form { display: grid; grid-template-columns: max-content 1fr; gap: .7rem 1rem; align-items: center }
+form .hint { grid-column: 2; font-size: .9rem; margin-top: -.4rem }
+form button { grid-column: 2; justify-self: start }
+#said { min-height: 1.5rem; margin: 1rem 0; color: #c2410c }
+#screen { position: fixed; inset: 0; display: none; flex-direction: column; background: #111; color: #eee }
+#bar { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: .35rem .6rem; background: #1c1c1f }
+#bar b { flex: 1 } #bar button { background: #2a2a2e; border-color: #444; color: #eee; min-height: 2rem; padding: .2rem .7rem }
+#place { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center }
+canvas { max-width: 100%; max-height: 100%; outline: none; cursor: default; touch-action: none }
+#state { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center }
+</style>
+<main id="list">
+  <h1>PCs on this computer</h1>
+  <div id="pcs"></div>
+  <p id="said" role="status"></p>
+  <h2>A new one</h2>
+  <form id="new">
+    <label for="name">Name</label><input id="name" required pattern="[a-z0-9][a-z0-9_.\-]*" placeholder="windows" autocomplete="off">
+    <span class="hint">Small letters and numbers.</span>
+    <label for="file">Install from</label><select id="file"></select>
+    <label for="memory">Memory</label><select id="memory"><option value="4G">4 GB<option value="8G" selected>8 GB<option value="16G">16 GB<option value="32G">32 GB</select>
+    <label for="cpus">Processors</label><select id="cpus"><option>2<option selected>4<option>6<option>8<option>12</select>
+    <label for="disk">Disk</label><select id="disk"><option value="64G" selected>64 GB<option value="128G">128 GB<option value="256G">256 GB<option value="512G">512 GB</select>
+    <span class="hint">It takes only as much room as is in it.</span>
+    <label for="size">Screen</label><select id="size"><option>1280x800<option>1440x900<option>1600x1000<option>1920x1080</select>
+    <button class="main">Make it</button>
+  </form>
+  <h2>Files to install from</h2>
+  <div id="files"></div>
+  <p><button id="add">Add a file from this device</button> <input id="pick" type="file" accept=".iso,.img" hidden> <small id="load"></small></p>
+  <p class="hint">For Windows this is the ISO file that Microsoft offers for download. The licence for it is yours to have.</p>
+</main>
+<div id="screen">
+  <div id="bar"><button id="back">All PCs</button><b id="title"></b>
+    <button id="cad">Ctrl+Alt+Del</button><button id="full">Full screen</button><button id="power">Power button</button></div>
+  <div id="place"><canvas id="c" tabindex="0" width="1" height="1" aria-label="The screen of the PC"></canvas></div>
+  <div id="state" role="status"></div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), say = t => $("said").textContent = t;
+async function ask(args) {
+  const a = await fetch("/do", { method: "POST", body: JSON.stringify(args) });
+  if (!a.ok) throw new Error(await a.text());
+}
+function el(tag, text, ...more) { const e = document.createElement(tag); if (text) e.textContent = text; e.append(...more); return e }
+function button(text, what, main) {
+  const b = el("button", text); if (main) b.className = "main";
+  b.onclick = async () => { b.disabled = true; say(""); try { await what() } catch (e) { say(e.message) } b.disabled = false; show() };
+  return b;
+}
+let last = "";
+async function show() {
+  let a; try { a = await fetch("/list") } catch { return }
+  if (!a.ok) { say(await a.text()); return }
+  const text = await a.text(); if (text === last) return; last = text;
+  const all = JSON.parse(text), gb = n => (n / 2 ** 30).toFixed(1);
+  $("pcs").replaceChildren(...all.pcs.map(p => {
+    const on = p.status === "on";
+    const row = el("div", "", el("div", "", el("b", p.name), el("br"), el("small", `${on ? "on" : "off"} · ${p.memory / 1024} GB memory · ${p.cpus} processors · ${gb(p.used)} of ${p.disk} GB used` + (p.installer ? ` · ${p.installer} is in` : ""))));
+    row.className = "one";
+    if (on) row.append(button("Screen", () => open(p.name), true), button("Switch off", () => ask(["stop", p.name])), button("Pull the plug", async () => { if (confirm(`What is not saved in ${p.name} is lost.`)) await ask(["stop", p.name, "--force"]) }));
+    else {
+      row.append(button("Switch on", async () => { await ask(["start", p.name]); open(p.name) }, true));
+      if (p.installer) row.append(button("Take the file out", () => ask(["set", p.name, "--installer=none"])));
+      row.append(button("Remove", async () => { if (prompt(`This erases ${p.name} with all that is on its disk. Type its name to do it.`) === p.name) await ask(["rm", p.name]) }));
+    }
+    return row;
+  }), ...(all.pcs.length ? [] : [el("p", "There is none yet.")]));
+  const files = all.files || [], was = $("file").value;
+  $("file").replaceChildren(...files.map(f => el("option", f.name)), ...(files.length ? [] : [el("option", "first add a file, below")]));
+  if (was) $("file").value = was;
+  $("files").replaceChildren(...files.map(f => { const r = el("div", "", el("div", f.name, el("small", ` ${gb(f.size)} GB`)), button("Remove", async () => { if (confirm(`Remove ${f.name}?`)) await ask(["drop", f.name]) })); r.className = "one"; return r }));
+}
+$("new").onsubmit = async e => {
+  e.preventDefault(); say("");
+  try { await ask(["new", $("name").value, ...["memory", "cpus", "disk"].map(n => `--${n}=${$(n).value}`), `--screen=${$("size").value}`, `--installer=${$("file").value}`]); $("name").value = "" } catch (x) { say(x.message) }
+  show();
+};
+$("add").onclick = () => $("pick").click();
+$("pick").onchange = () => {
+  const f = $("pick").files[0]; if (!f) return;
+  const x = new XMLHttpRequest(); x.open("PUT", "/files/" + encodeURIComponent(f.name));
+  $("add").disabled = true;
+  x.upload.onprogress = e => $("load").textContent = `${f.name}: ${(100 * e.loaded / e.total).toFixed(0)} %`;
+  x.onloadend = () => { $("add").disabled = false; $("load").textContent = x.status === 200 ? "" : x.responseText || "It did not arrive."; $("pick").value = ""; show() };
+  x.send(f);
+};
+
+// ---- a screen ----
+const codes = {}; // the keys by their place, as USB counts them
+"KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM KeyN KeyO KeyP KeyQ KeyR KeyS KeyT KeyU KeyV KeyW KeyX KeyY KeyZ Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Enter Escape Backspace Tab Space Minus Equal BracketLeft BracketRight Backslash - Semicolon Quote Backquote Comma Period Slash CapsLock F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 PrintScreen ScrollLock Pause Insert Home PageUp Delete End PageDown ArrowRight ArrowLeft ArrowDown ArrowUp NumLock NumpadDivide NumpadMultiply NumpadSubtract NumpadAdd NumpadEnter Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9 Numpad0 NumpadDecimal IntlBackslash ContextMenu"
+  .split(" ").forEach((c, i) => codes[c] = 4 + i);
+"ControlLeft ShiftLeft AltLeft MetaLeft ControlRight ShiftRight AltRight MetaRight".split(" ").forEach((c, i) => codes[c] = 0xe0 + i);
+Object.assign(codes, { IntlRo: 0x87, KanaMode: 0x88, IntlYen: 0x89 });
+const c = $("c"), g = c.getContext("2d", { alpha: false });
+let name = "", line = null, wheel = 0;
+const send = (...b) => { if (line && line.readyState === 1) line.send(new Uint8Array(b)) };
+
+async function paint(b) {
+  const d = new DataView(b), w = d.getUint16(0, true), h = d.getUint16(2, true);
+  let n = d.getUint16(4, true);
+  if (w > 4096 || h > 4096) throw new Error("size");
+  if (!w || !h) { $("state").textContent = "The screen is dark."; return }
+  $("state").textContent = "";
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h }
+  const t = new Uint8Array(await new Response(new Blob([new Uint8Array(b, 6)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+  for (let p = 0; n > 0; n--) {
+    const x = t[p] | t[p + 1] << 8, y = t[p + 2] | t[p + 3] << 8, tw = t[p + 4], th = t[p + 5];
+    p += 6;
+    if (!tw || !th || x + tw > w || y + th > h || p + 3 * tw * th > t.length) throw new Error("piece");
+    const i = g.createImageData(tw, th), q = i.data;
+    for (let k = 0; k < q.length; k += 4) { q[k] = t[p++]; q[k + 1] = t[p++]; q[k + 2] = t[p++]; q[k + 3] = 255 }
+    g.putImageData(i, x, y);
+  }
+}
+function connect() {
+  const mine = name; if (!mine) return;
+  const s = line = new WebSocket(location.origin.replace("http", "ws") + "/screen/" + mine);
+  s.binaryType = "arraybuffer";
+  s.onmessage = async e => { try { await paint(e.data) } catch { send(5); return } if (s === line) send(3) };
+  s.onclose = async () => {
+    if (s !== line || name !== mine) return;
+    line = null;
+    const a = await fetch("/list").then(a => a.json()).catch(() => null), p = a && a.pcs.find(p => p.name === mine);
+    $("state").replaceChildren(!a ? "No connection." : !p || p.status === "on" ? "One moment …" : "It is off. ");
+    if (p && p.status !== "on") $("state").append(button("Switch on", async () => { await ask(["start", mine]); connect() }, true));
+    else setTimeout(() => { if (name === mine && !line) connect() }, 1500);
+  };
+}
+function open(n) { history.pushState(null, "", "/pc/" + n); route() }
+function route() {
+  const n = location.pathname.startsWith("/pc/") ? decodeURIComponent(location.pathname.slice(4)) : "";
+  if (line) { const l = line; line = null; l.close() }
+  name = n; document.title = n || "PCs"; $("title").textContent = n;
+  $("screen").style.display = n ? "flex" : "none"; $("list").style.display = n ? "none" : "";
+  if (n) { $("state").textContent = "One moment …"; connect(); c.focus() } else { last = ""; show() }
+}
+window.onpopstate = route;
+$("back").onclick = () => { history.pushState(null, "", "/"); route() };
+$("cad").onclick = () => { for (const k of [0xe0, 0xe2, 0x4c]) send(1, k, 1); for (const k of [0x4c, 0xe2, 0xe0]) send(1, k, 0); c.focus() };
+$("power").onclick = () => { ask(["stop", name]).catch(e => $("state").textContent = e.message); c.focus() };
+$("full").onclick = async () => { await $("screen").requestFullscreen(); if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => 0); c.focus() };
+document.onfullscreenchange = () => $("bar").style.display = document.fullscreenElement ? "none" : "";
+c.onkeydown = c.onkeyup = e => {
+  const k = codes[e.code]; if (!k) return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.repeat) return; // the PC repeats by itself
+  send(1, k, e.type === "keydown" ? 1 : 0);
+  // While Cmd is held a Mac does not tell of other keys that are let go.
+  if (e.type === "keyup" && e.code.startsWith("Meta")) send(4);
+};
+c.onblur = () => send(4);
+function point(e, turn = 0) {
+  const r = c.getBoundingClientRect(), at = (v, from, size) => Math.max(0, Math.min(32767, Math.round((v - from) / size * 32767)));
+  const x = at(e.clientX, r.left, r.width), y = at(e.clientY, r.top, r.height);
+  send(2, x & 255, x >> 8, y & 255, y >> 8, e.buttons & 31, turn & 255); // left, right, middle: in the same order as USB
+}
+c.onpointermove = e => point(e);
+c.onpointerdown = e => { c.focus(); c.setPointerCapture(e.pointerId); point(e); e.preventDefault() };
+c.onpointerup = e => { point(e); e.preventDefault() };
+c.oncontextmenu = e => e.preventDefault();
+c.addEventListener("wheel", e => {
+  e.preventDefault();
+  wheel += e.deltaMode ? e.deltaY * 40 : e.deltaY;
+  const n = Math.trunc(wheel / 60); if (n) { wheel -= n * 60; point(e, -n) }
+}, { passive: false });
+setInterval(() => { if (!name && !document.hidden) show() }, 2000);
+route();
+</script>
+</html>

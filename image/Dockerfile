@@ -38,6 +38,16 @@ RUN groupadd --gid 10001 fridolin && useradd --uid 10001 --gid 10001 --home-dir 
  && git config --system --add safe.directory '*'
 RUN groupadd --gid 10002 fride && useradd --uid 10002 --gid 10002 --home-dir /data/fride/home --shell /bin/bash fride
 
+RUN groupadd --gid 10003 pc && useradd --uid 10003 --gid 10003 --home-dir /data/pc --shell /usr/sbin/nologin pc
+
+# ---- the firmware that PCs in machines of ours start with (docs/WINDOWS.md) ----
+FROM debian:trixie-slim AS unpacked
+RUN apt-get update -qq && cd /tmp && apt-get download -qq ovmf && dpkg -x ovmf_*.deb /ovmf && mkdir /out \
+ && cp /ovmf/usr/share/OVMF/OVMF_CODE_4M.fd /out/pc-firmware && cp /ovmf/usr/share/OVMF/OVMF_VARS_4M.fd /out/pc-settings \
+ && cp /ovmf/usr/share/doc/ovmf/copyright /out/pc-firmware.copyright
+FROM scratch AS firmware
+COPY --from=unpacked /out/ /
+
 # ---- the checks: a real MCP server and Python's tests ----
 FROM programs AS tests
 # One real MCP server, for the recording and the interactive check.

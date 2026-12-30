@@ -118,8 +118,10 @@ func (f *function) withMSI() {
 
 // withMSIX: the same with many of them, in a table at a place of a bar.
 func (f *function) withMSIX(n, bar int, from uint64) {
-	bits := from + 16*uint64(n)
-	bits = (bits + 0xfff) &^ 0xfff
+	bits := from + 0x800 // in the same page: up to 128 of them
+	if n > 128 || bits+16 > f.bars[bar].size {
+		panic("the interrupts have no place")
+	}
 	b := binary.LittleEndian.AppendUint16(nil, uint16(n-1))
 	b = binary.LittleEndian.AppendUint32(b, uint32(from)|uint32(bar))
 	b = binary.LittleEndian.AppendUint32(b, uint32(bits)|uint32(bar))

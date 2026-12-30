@@ -31,6 +31,16 @@ const APIC: u64 = 0xfee0_0000;
 const TIMER_LINE: usize = 0; // of the five local ones
 const PC_ID: [u32; 3] = [u32::from_le_bytes(*b"Micr"), u32::from_le_bytes(*b"osof"), u32::from_le_bytes(*b"t Hv")];
 
+/// This computer is not one, but QEMU's emulation of one.
+fn emulated() -> bool {
+    static KNOWN: Var<Option<bool>> = Var::new(None);
+    KNOWN.get().unwrap_or_else(|| {
+        let yes = cpuid(1, 0)[2] >> 31 != 0 && cpuid(0x4000_0000, 0)[1] == u32::from_le_bytes(*b"TCGT");
+        KNOWN.set(Some(yes));
+        yes
+    })
+}
+
 /// Of the whole machine.
 #[derive(Default)]
 pub struct Whole {
@@ -53,6 +63,7 @@ pub struct Side {
     command: Var<u64>,
     first: Var<(u32, u64)>, // what the timer began with, and when
     debug: Var<Option<[u64; 4]>>, // its debug registers, once it has used one
+    step: Var<bool>, // one instruction without an offer, see `offer`
     kept: Mutex<Vec<(u32, u64)>>, // registers that only have to be remembered
     // Microsoft's interface.
     control: Var<u64>,
@@ -103,9 +114,8 @@ fn units() -> u64 {
 
 impl Side {
     pub(super) fn new() -> Side {
-        const ZERO: Var<u64> = Var::new(0);
         let s = Side {
-            base: ZERO,
+            base: Var::new(0),
             held: Var::new([0; 4]),
             auto: Var::new([0; 4]),
             tell: Var::new(None),
@@ -114,15 +124,16 @@ impl Side {
             spurious: Var::new(0),
             logical: Var::new(0),
             format: Var::new(0),
-            command: ZERO,
+            command: Var::new(0),
             first: Var::new((0, 0)),
             debug: Var::new(None),
+            step: Var::new(false),
             kept: Mutex::new(Vec::new()),
-            control: ZERO,
-            messages: ZERO,
-            events: ZERO,
-            assist: ZERO,
-            sources: [ZERO; 16],
+            control: Var::new(0),
+            messages: Var::new(0),
+            events: Var::new(0),
+            assist: Var::new(0),
+            sources: [const { Var::new(0) }; 16],
             fresh: Var::new(false),
             clocks: Default::default(),
         };
@@ -140,6 +151,7 @@ impl Side {
         self.format.set(u32::MAX);
         self.command.set(0);
         self.first.set((0, 0));
+        self.step.set(false);
         if all {
             self.base.set(APIC | 1 << 11);
             self.auto.set([0; 4]);
@@ -148,6 +160,7 @@ impl Side {
             for v in [&self.control, &self.messages, &self.events, &self.assist] {
                 v.set(0);
             }
+            self.control.set(1); // Windows takes it for granted
             self.sources.iter().for_each(|s| s.set(1 << 16));
             for c in &self.clocks {
                 c.stop();
@@ -396,26 +409,33 @@ impl Vcpu {
     /// the machine wants it now is up to its "task priority", which it changes
     /// without telling us: the processor compares.
     pub(super) fn urgent(&self) -> Option<usize> {
+        if self.steps() {
+            return None;
+        }
         let n = highest(&self.wanted.get())?;
         (n >> 4 > highest(&self.served.get()).map_or(0, |s| s >> 4)).then_some(n)
     }
     pub(super) fn offer(&self, n: Option<usize>) -> u64 {
         const OURS: u64 = 1 << 24;
-        // QEMU's emulation lets one through that is as urgent as the priority, not
-        // only those above. One less is right there, and nowhere else.
-        static LESS: Var<Option<u64>> = Var::new(None);
-        let less = LESS.get().unwrap_or_else(|| {
-            let l = (cpuid(1, 0)[2] >> 31 != 0 && cpuid(0x4000_0000, 0)[1] == 0x5447_4354) as u64;
-            LESS.set(Some(l));
-            l
-        });
-        OURS | self.least.get() as u64 >> 4 | n.map_or(0, |n| (n as u64) << 32 | ((n as u64 >> 4) - less) << 16 | OFFER)
+        // Two mistakes in QEMU's emulation, which matter nowhere else. It lets an
+        // interrupt through that is as urgent as the priority, not only those above:
+        // so one less is right there. And it ends itself when the machine changes its
+        // priority while one is offered: then the offer is withdrawn for that one
+        // instruction (`WRITE_CR8`).
+        if emulated() {
+            self.block.set(at::INTERCEPT_CR, (n.is_some() as u32) << 24);
+        }
+        OURS | self.least.get() as u64 >> 4 | n.map_or(0, |n| (n as u64) << 32 | ((n as u64 >> 4) - emulated() as u64) << 16 | OFFER)
     }
     pub(super) fn note_priority(&self) {
         let t = self.block.get::<u64>(at::VIRTUAL_INTERRUPT) as u32 & 0xf;
         if t != self.least.get() >> 4 {
             self.least.set(t << 4);
         }
+    }
+    /// In the middle of that one instruction.
+    pub(super) fn steps(&self) -> bool {
+        self.pc.as_ref().is_some_and(|s| s.step.get())
     }
     pub(super) fn ends_itself(&self, n: usize) -> bool {
         self.pc.as_ref().is_some_and(|s| s.auto.get()[n / 64] >> (n % 64) & 1 != 0)
@@ -561,7 +581,17 @@ impl Machine {
     /// What is different from a bucket. None: nothing, `leave` knows what to do.
     pub(super) fn pc_leave(&self, v: &Arc<Vcpu>, why: u64, info: u64, more: u64) -> Option<Option<[u64; 5]>> {
         let b = &v.block;
+        const STEP: u64 = 1 << 8; // the flag: an exception after every instruction
+        let flags = b.get::<u64>(at::RFLAGS);
         match why {
+            exit::WRITE_CR8 => {
+                v.side().step.set(true);
+                b.set(at::RFLAGS, flags | STEP);
+            }
+            exit::DEBUG if v.side().step.replace(false) => {
+                b.set(at::RFLAGS, flags & !STEP);
+                b.set(at::DR6, b.get::<u64>(at::DR6) & !(1 << 14));
+            }
             // The first use of a debug register. From now on it has its own.
             0x20..=0x3f => {
                 v.side().debug.set(Some([0; 4]));
@@ -724,7 +754,7 @@ impl Machine {
                 println!("machine {}: its system gave up: {:#x} {:#x} {:#x} {:#x} {:#x}", self.space, c[0], c[1], c[2], c[3], c[4]);
                 s.tell.set(Some(Tell::GaveUp));
             }
-            0x4000_0000..=0x4000_ffff => {}
+            _ if m >> 16 == 0x4000 => {}
             _ => return None,
         }
         OK

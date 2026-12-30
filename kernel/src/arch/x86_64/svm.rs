@@ -12,6 +12,7 @@ pub const EFER_SVME: u64 = 1 << 12;
 
 /// Offsets in the control block.
 pub mod at {
+    pub const INTERCEPT_CR: usize = 0x00;
     pub const INTERCEPT_DR: usize = 0x04;
     pub const INTERCEPT_EXCEPTIONS: usize = 0x08;
     pub const INTERCEPT_1: usize = 0x0c;
@@ -56,6 +57,7 @@ pub mod at {
 }
 /// Why the machine stopped.
 pub mod exit {
+    pub const WRITE_CR8: u64 = 0x18;
     pub const DEBUG: u64 = 0x41;
     pub const ALIGNMENT: u64 = 0x51;
     pub const BROKEN: u64 = 0x52;

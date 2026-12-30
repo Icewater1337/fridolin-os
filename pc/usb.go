@@ -92,7 +92,8 @@ type usb struct {
 	table   uint64
 	read    uint64 // how far the machine has read them
 
-	// Only the one who works uses these.
+	turn sync.Mutex // who holds this works, and only they use the rest
+
 	commands usbRing
 	events   struct {
 		at, size, next uint64
@@ -119,7 +120,6 @@ type usbEnd struct {
 	out   []byte
 	reply []byte
 	asked bool // the reply is there
-	count uint32
 }
 type entry struct {
 	at      uint64
@@ -295,7 +295,7 @@ func (x *usb) set(at uint64, size int, v uint64) {
 				return
 			}
 			x.ring[n].Or(bit)
-			x.wakeUp()
+			x.now()
 		}
 		return
 	}
@@ -388,53 +388,70 @@ func (x *usb) work() {
 	for {
 		select {
 		case done := <-x.stop:
+			x.turn.Lock()
 			x.begin()
+			x.turn.Unlock()
 			close(done)
-			continue
 		case <-x.wake:
+			x.turn.Lock()
+			x.serveAll()
+			x.turn.Unlock()
 		}
-		x.mu.Lock()
-		command, orders, table, parts := x.command, x.orders, x.table, x.parts
-		x.orders &^= 0x10
-		x.table &^= 1
-		x.mu.Unlock()
-		if command&usbReset != 0 {
-			x.begin()
+	}
+}
+
+// now does what there is to do on the spot, if nobody is at it. The machine's processor
+// waits for that long; asking again and again whether it is done would take it longer.
+func (x *usb) now() {
+	if x.turn.TryLock() {
+		x.serveAll()
+		x.turn.Unlock()
+	} else {
+		x.wakeUp()
+	}
+}
+func (x *usb) serveAll() {
+	x.mu.Lock()
+	command, orders, table, parts := x.command, x.orders, x.table, x.parts
+	x.orders &^= 0x10
+	x.table &^= 1
+	x.mu.Unlock()
+	if command&usbReset != 0 {
+		x.begin()
+		return
+	}
+	if orders&0x10 != 0 {
+		x.commands = usbRing{orders &^ 0x3f, uint32(orders & 1)}
+	}
+	if table&1 != 0 && parts > 0 {
+		if b := x.m.At(table&^1, 16); b != nil {
+			at, size := take(b, 8)&^0x3f, take(b[8:], 4)&0xffff
+			if size >= 16 && x.m.At(at, 16*size) != nil {
+				x.events.at, x.events.size, x.events.next, x.events.cycle = at, size, 0, 1
+			}
+		}
+	}
+	if command&usbRuns == 0 {
+		return
+	}
+	rung := x.ring[0].Swap(0)
+	for n := range usbSockets {
+		if rung>>(n+1)&1 != 0 {
+			x.say(uint64(n+1)<<24, wentWell<<24, saidSocket<<10)
+		}
+	}
+	if rung&1 != 0 {
+		x.obey()
+	}
+	for n := 1; n <= usbSlots; n++ {
+		rung := x.ring[n].Swap(0)
+		s := &x.slots[n]
+		if rung == 0 || !s.used {
 			continue
 		}
-		if orders&0x10 != 0 {
-			x.commands = usbRing{orders &^ 0x3f, uint32(orders & 1)}
-		}
-		if table&1 != 0 && parts > 0 {
-			if b := x.m.At(table&^1, 16); b != nil {
-				at, size := take(b, 8)&^0x3f, take(b[8:], 4)&0xffff
-				if size >= 16 && x.m.At(at, 16*size) != nil {
-					x.events.at, x.events.size, x.events.next, x.events.cycle = at, size, 0, 1
-				}
-			}
-		}
-		if command&usbRuns == 0 {
-			continue
-		}
-		rung := x.ring[0].Swap(0)
-		for n := range usbSockets {
-			if rung>>(n+1)&1 != 0 {
-				x.say(uint64(n+1)<<24, wentWell<<24, saidSocket<<10)
-			}
-		}
-		if rung&1 != 0 {
-			x.obey()
-		}
-		for n := 1; n <= usbSlots; n++ {
-			rung := x.ring[n].Swap(0)
-			s := &x.slots[n]
-			if rung == 0 || !s.used {
-				continue
-			}
-			for e := 1; e < 32; e++ {
-				if rung>>e&1 != 0 || rung&1 != 0 && s.ends[e].kind == 7 {
-					x.serve(n, e)
-				}
+		for e := 1; e < 32; e++ {
+			if rung>>e&1 != 0 || rung&1 != 0 && s.ends[e].kind == 7 {
+				x.serve(n, e)
 			}
 		}
 	}
@@ -797,6 +814,7 @@ func (x *usb) order(g gadget, e *usbEnd, end int, l []entry) (n, code int) {
 func (x *usb) report(slot, end int, e *usbEnd, l []entry, n, code int) {
 	control := saidOrder<<10 | uint32(end)<<16 | uint32(slot)<<24
 	short, told := false, false
+	count := uint32(0) // since the last echo
 	for i := range l {
 		t := &l[i]
 		want := int(t.status & 0x1ffff)
@@ -807,9 +825,9 @@ func (x *usb) report(slot, end int, e *usbEnd, l []entry, n, code int) {
 				if code == wentWell && short {
 					c = wasShort
 				}
-				x.say(t.p, e.count&0xff_ffff|uint32(c)<<24, control|4)
+				x.say(t.p, count&0xff_ffff|uint32(c)<<24, control|4)
 			}
-			e.count = 0
+			count = 0
 			continue
 		}
 		done := 0
@@ -817,10 +835,10 @@ func (x *usb) report(slot, end int, e *usbEnd, l []entry, n, code int) {
 		case anOrder, aData:
 			done = min(want, n)
 			n -= done
+			count += uint32(done)
 		case aSetup:
 			done = want
 		}
-		e.count += uint32(done)
 		c := code
 		if code == wentWell && done < want {
 			short, c = true, wasShort
