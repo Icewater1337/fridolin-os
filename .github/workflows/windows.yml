@@ -88,6 +88,40 @@ jobs:
       - *pictures
       - *wait
       - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
+      - *wait
+      - *pictures
       - if: steps.cpu.outputs.amd
         run: while ! [ -e /mnt/windows/code ]; do sleep 5; done; cat /mnt/windows/said; exit $(cat /mnt/windows/code)
       - *pictures

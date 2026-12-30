@@ -280,7 +280,8 @@ def walls():
     for a in {x.split("/")[0] for x in mine} | {"127.0.0.1", "10.77.0.1", "10.0.2.2", "10.0.2.3", "192.168.1.1", "169.254.169.254"}:
         ports = "17779,8000,22,53,80,18998" if a != "127.0.0.1" else "17779"
         got = ask(f"foreach ($p in {ports}) {{ $c = New-Object Net.Sockets.TcpClient; try {{ if ($c.ConnectAsync('{a}', $p).Wait(3000)) {{ \"open $p\" }} }} catch {{}} finally {{ $c.Close() }} }}")
-        check(f"no way to {a}", got == "", got)
+        # The small router of its own answers questions about names, and that is all there is.
+        check(f"no way to {a}", got == ("open 53" if a == "10.77.0.1" else ""), got)
 
 
 def disk():
@@ -298,7 +299,7 @@ def keyboard():
     time.sleep(15)
     check("the keyboard", "notepad" in ask("(Get-Process).Name").lower())
     picture("notepad")
-    ask("Stop-Process -Name notepad*")
+    ask("Stop-Process -Name notepad* -Force") # without it asks whether it really should
 
 
 def again():
