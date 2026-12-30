@@ -31,7 +31,9 @@ make run
 The same with fridolin, from the checkout in `../fridolin`. Its dashboard is then
 at http://127.0.0.1:18765; `fridolin open --print` in the shell shows the link to
 log in. WhatsApp is always off. FrIDE is there too, from a checkout in `../fride`, at
-http://127.0.0.1:17777; its buckets need `ARCH=amd64`, which a Mac emulates slowly:
+http://127.0.0.1:17777; its buckets need `ARCH=amd64`, which a Mac emulates slowly. The
+page with [PCs for Windows](docs/WINDOWS.md) is at http://127.0.0.1:17779, with a link from
+`pc open` in the shell, and needs `ARCH=amd64` too:
 
 ```bash
 make fridolin
@@ -39,6 +41,9 @@ make fridolin
 
 Installing it from a stick, on the PC or in a virtual machine, and updating it:
 [docs/INSTALL.md](docs/INSTALL.md).
+
+Windows and other ordinary systems, each in a virtual machine of ours, seen in the browser:
+[docs/WINDOWS.md](docs/WINDOWS.md).
 
 A machine that joins your running fridolin as a node, step by step:
 [docs/NODE.md](docs/NODE.md). Your fridolin itself stays where it is.
@@ -81,11 +86,12 @@ Checks with the real fridolin. They need its checkout, so GitHub does not run th
 | `kernel/` | The kernel, in Rust, without any outside code. Everything that depends on the processor is in `kernel/src/arch/`, one folder each |
 | `loader/` | What the firmware starts, in Rust: chooses one of the two versions on the disk and starts it |
 | `parts/` | How the system lies on a disk, in Go: partitions, versions, updates and their signatures, passwords. The builder, the installer and the updater use it |
-| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys`, `bwrap` and `sbx`, the installer, and the service that keeps the buckets |
+| `init/` | The first program, in Go: network addresses, clock, data disk, services; also the commands `sys`, `bwrap`, `sbx` and `pc`, the installer, and the services that keep the buckets and the PCs |
+| `pc/` | An ordinary PC as a program, in Go: the disk, screen, keyboard and network card that Windows finds in its virtual machine |
 | `tools/` | Runs on your computer: builds the program image, starts the virtual machine, runs the checks |
 | `image/` | The list of ordinary programs and a few settings files |
 | `tests/` | The checks. They run on real Linux too, which is how we know what is right |
-| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md), the [cells](docs/CELLS.md) and the [buckets](docs/BUCKETS.md) work, how to [install and update](docs/INSTALL.md), how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
+| `docs/` | The plan, how the [file system](docs/DISK.md), the [network](docs/NETWORK.md), the [cells](docs/CELLS.md), the [buckets](docs/BUCKETS.md) and the [PCs for Windows](docs/WINDOWS.md) work, how to [install and update](docs/INSTALL.md), how to make a [node](docs/NODE.md), and the recordings of what programs ask of a kernel |
 
 ## Looking inside
 

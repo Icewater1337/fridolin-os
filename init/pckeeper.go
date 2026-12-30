@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -514,6 +515,8 @@ func (l *listener) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+var colours = regexp.MustCompile(`\x1b\[[0-9;?=]*[a-zA-Z]`)
+
 // note puts a line into the log: only what can be printed, and not without end.
 func (l *listener) note() {
 	if time.Since(l.from) > time.Minute {
@@ -524,7 +527,7 @@ func (l *listener) note() {
 			return -1
 		}
 		return r
-	}, string(l.line)))
+	}, string(colours.ReplaceAll(l.line, nil))))
 	if l.lines++; text != "" && l.lines < 300 {
 		l.k.Log("serial: " + text)
 	}

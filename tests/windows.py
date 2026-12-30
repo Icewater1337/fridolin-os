@@ -105,33 +105,33 @@ def explain():
 
 
 def wait(minutes, what):
-    end, n = time.time() + 60 * minutes, 0
-    moved = time.time()
-    while time.time() < end:
+    begin = moved = shown = told = time.time()
+    while time.time() < begin + 60 * minutes:
         try:
-            if ask("'here'", 20) == "here":
-                say(what, "after", round(time.time() - start), "s")
+            if ask("'here'", 8) == "here":
+                say(what, "after", round(time.time() - begin), "s")
                 return
         except OSError:
             pass
-        n += 1
-        if n % 4 == 0:
-            before = seen
-            picture(f"{what.split()[0]}-{int(time.time() - start):05d}", always=False)
+        now, before = time.time(), seen
+        if now - shown > 15:
+            shown = now
+            picture(f"{what.split()[0]}-{int(now - start):05d}", always=False)
             if seen != before:
-                moved = time.time()
-            elif time.time() - moved > 120:
+                moved = now
+            elif now - moved > 120:
                 say("nothing moves")
                 explain()
-                moved = time.time() + 400
-        if n % 60 == 0:
+                moved = now + 400
+        if now - told > 60:
+            told = now
             say(pc("ls").stdout.strip())
         if " on " not in pc("ls").stdout:
             print(pc("log", "win").stdout[-3000:])
             sys.exit("WINDOWS FAIL it is off")
         time.sleep(5)
     picture("late")
-    print(pc("log", "win").stdout[-3000:])
+    explain()
     sys.exit(f"WINDOWS FAIL {what}: too late")
 
 

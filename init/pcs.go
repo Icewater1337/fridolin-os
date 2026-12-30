@@ -1055,7 +1055,7 @@ func newWay(p pcPlan) *way { return &way{plan: p, name: make(chan struct{}, 32)}
 
 func (w *way) allowed(a netip.AddrPort) bool {
 	to := a.Addr().Unmap()
-	if !to.Is4() || thisComputer(to) {
+	if !to.Is4() || thisComputer(to) || to.As4()[0] == 0 || to.As4()[0] >= 224 {
 		return false
 	}
 	for _, r := range w.plan.Allow {
@@ -1063,7 +1063,21 @@ func (w *way) allowed(a netip.AddrPort) bool {
 			return true
 		}
 	}
-	return w.plan.Network == "internet" && !localNetwork(to)
+	return w.plan.Network == "internet" && !localNetwork(to) && !neighbour(to)
+}
+
+// neighbour: in a network that this computer is in, even one with public addresses.
+func neighbour(a netip.Addr) bool {
+	l, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	}
+	for _, i := range l {
+		if n, ok := i.(*net.IPNet); ok && n.Contains(a.AsSlice()) {
+			return true
+		}
+	}
+	return false
 }
 func (w *way) serve(s *stream, text []byte) {
 	defer s.Close()

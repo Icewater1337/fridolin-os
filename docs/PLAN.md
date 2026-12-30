@@ -586,7 +586,7 @@ How, decided on 30 December 2026:
 | Which devices | NVMe disk, USB with keyboard, a pointer that knows its place, and the installation file as a USB drive; Intel's 82574 network card; a plain screen | Windows has drivers for all of them. And we know NVMe, USB and Intel's cards from the other side: our own drivers |
 | Firmware | **OVMF**, the open source firmware (EDK II, BSD licence) that virtual machines use everywhere. A file of 4 MB that only runs in the machine | Windows starts through UEFI and nothing else. The kernel stays free of outside code; this lies beside it like Python or Node |
 | Speed | Windows is told that it runs in a virtual machine, by the public interface that Microsoft describes for its own | It then asks for the time by reading memory, and does not wake up a thousand times a second |
-| Network | A small network of its own for each machine: our program answers as its router and makes the connections | A machine that has no way to a place cannot be tricked into one |
+| Network | A small network of its own for each machine, in the keeper's cell: it answers as the router, and only plain streams go over its line to the service, which decides about each and makes the connection. (First the service was to be the router itself.) | A machine that has no way to a place cannot be tricked into one, and whatever packets it makes up, they stay in the empty cell |
 | Graphics | **None but the plain screen**: office, browser, administration; not games, not video work | A graphics card for one machine alone needs a second one, or parts of the PC that only it can show |
 
 **M5: the core moves in.** Only with an explicit yes from whoever runs that core.
