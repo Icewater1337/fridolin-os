@@ -267,7 +267,8 @@ def logged_on():
     for i in range(1000):
         if time.time() > end:
             break
-        if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True":
+        # The usual version has its pages in front of a desktop that is there already.
+        if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True" and notepad(10):
             say("the desktop")
             restarts()
             try:
@@ -361,18 +362,21 @@ def disk():
     check("512 MB on its disk", len(got) == 3 and got[1] == got[2], *got[:1], "MB/s")
 
 
-def keyboard():
-    there = False
-    for patience in 5, 20, 60:
-        pc("type", "win", "esc", "win+r")
-        time.sleep(patience)
-        pc("type", "win", *"notepad", "enter")
-        time.sleep(15 + patience)
-        if there := "notepad" in ask("(Get-Process).Name").lower():
-            break
-    check("the keyboard", there)
+def notepad(patience):
+    """Opens it as a person does, and says whether that worked."""
+    pc("type", "win", "esc", "win+r")
+    time.sleep(patience)
+    pc("type", "win", *"notepad", "enter")
+    time.sleep(15 + patience)
+    if "notepad" not in ask("(Get-Process).Name").lower():
+        return False
     picture("notepad")
     ask("Stop-Process -Name notepad* -Force") # without it asks whether it really should
+    return True
+
+
+def keyboard():
+    check("the keyboard", any(notepad(patience) for patience in (5, 20, 60)))
 
 
 def again():
