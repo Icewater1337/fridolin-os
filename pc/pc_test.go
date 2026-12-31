@@ -434,11 +434,11 @@ func TestCard(t *testing.T) {
 	set(0x18, 1<<27)
 	set(cardMask, 1<<7)
 	set(cardCause, 1<<2)
-	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != 1<<2 || b != a || mask != 1<<7 {
+	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != 1<<2|causeOther || b != a || mask != 1<<7 {
 		t.Fatalf("a look without an interrupt: %#x, then %#x, mask %#x", a, b, mask)
 	}
 	set(cardCause, 1<<7)
-	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != 1<<31|1<<7|1<<2 || b != 0 || mask != 0 {
+	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != causeAny|1<<7|1<<2|causeOther || b != 0 || mask != 0 {
 		t.Fatalf("a look with one: %#x, then %#x, mask %#x", a, b, mask)
 	}
 	set(0x18, 0)
@@ -453,6 +453,24 @@ func TestCard(t *testing.T) {
 	}
 	if n, b := get(0x4074), get(0x4088); n != 1 || b != 1000 || get(0x4074) != 0 {
 		t.Fatalf("counted %d packets and %d bytes", n, b)
+	}
+	// It has room for eight. When half of it is used up, and when nothing is left, the driver
+	// has to hear of it: one that has no room any more will hear nothing else.
+	for i := range 8 {
+		m.store(0, in+16*uint64(i), 8, buffer)
+	}
+	get(cardCauses)
+	for i := range 6 {
+		m.Card.Receive(content(100))
+		if x := get(cardCauses); x&causeCame == 0 || (x&causeFew != 0) != (i == 1) {
+			t.Fatalf("frame %d: %#x", i, x)
+		}
+	}
+	if m.Card.Receive(content(100)) {
+		t.Fatal("a frame came where there is no room")
+	}
+	if x := get(cardCauses); x&(causeFew|causeLost|causeOther|causeCame) != causeFew|causeLost|causeOther || get(0x4010) != 1 || get(0x40a0) != 1 {
+		t.Fatalf("no word of a lost frame: %#x", x)
 	}
 }
 

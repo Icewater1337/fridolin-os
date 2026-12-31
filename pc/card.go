@@ -28,7 +28,10 @@ const (
 
 	causeSent    = 1 << 0
 	causeLink    = 1 << 2
+	causeFew     = 1 << 4 // little room for more frames
+	causeLost    = 1 << 6
 	causeCame    = 1 << 7
+	causePhy     = 1 << 9
 	causeCameQ   = 1 << 20
 	causeSentQ   = 1 << 22
 	causeOther   = 1 << 24
@@ -203,7 +206,7 @@ func (c *Card) set(at uint64, size int, x uint64) {
 		}
 		*reg = v | 1<<28
 		if v&(1<<29) != 0 {
-			c.cause(1 << 9)
+			c.cause(causePhy)
 		}
 	case cardCauses:
 		if *reg&c.reg[cardMask/4] != 0 {
@@ -244,6 +247,9 @@ func (c *Card) taken() {
 
 // cause: something has happened. It interrupts, but not more often than it was told.
 func (c *Card) cause(v uint32) {
+	if v&(causeLink|causeLost|causePhy) != 0 {
+		v |= causeOther
+	}
 	c.reg[cardCauses/4] |= v
 	if c.reg[cardCauses/4]&c.reg[cardMask/4] == 0 || c.later {
 		return
@@ -392,17 +398,21 @@ func (c *Card) Receive(p []byte) (good bool) {
 		}
 		now := time.Now()
 		if first {
+			c.reg[0x40a0/4]++
+			c.cause(causeFew) // a driver may wait for this word before it makes room
 			until = now.Add(200 * time.Millisecond)
 			t := time.AfterFunc(210*time.Millisecond, c.room.Broadcast)
 			defer t.Stop()
 		} else if now.After(until) {
+			c.reg[0x4010/4]++
+			c.cause(causeLost)
 			return false
 		}
 		c.room.Wait()
 	}
 	from, size := c.ring(cardIn)
 	head := &c.reg[cardIn/4+4]
-	each := c.each()
+	each, room := c.each(), c.free()
 	newer := c.reg[0x5008/4]>>15&1 != 0
 	state := uint32(1)
 	if len(p) > 34 && p[12] == 8 && p[13] == 0 {
@@ -440,7 +450,11 @@ func (c *Card) Receive(p []byte) (good bool) {
 		}
 	}
 	c.count(0x4074, 0x40d0, 0x4088, 0x40c0, long)
-	c.cause(causeCame | causeCameQ)
+	came := uint32(causeCame | causeCameQ)
+	if few := size >> (1 + c.reg[cardReceive/4]>>8&3); room > few && c.free() <= few {
+		came |= causeFew
+	}
+	c.cause(came)
 	return true
 }
 
@@ -456,12 +470,14 @@ func (c *Card) each() int {
 	}
 	return n
 }
-func (c *Card) fits(n int) bool {
+
+// free is how many pieces of memory the machine has laid out for what comes.
+func (c *Card) free() uint32 {
 	_, size := c.ring(cardIn)
 	head, tail := c.reg[cardIn/4+4], c.reg[cardIn/4+6]
 	if size == 0 || head >= size || tail >= size {
-		return false
+		return 0
 	}
-	free := (tail + size - head) % size
-	return int(free)*c.each() >= n
+	return (tail + size - head) % size
 }
+func (c *Card) fits(n int) bool { return int(c.free())*c.each() >= n }
