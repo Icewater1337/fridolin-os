@@ -152,6 +152,19 @@ def inside():
         say("asked once more:", e)
 
 
+def licence():
+    """On a desktop where our helper is not, as Windows left out that step of the answers now and
+    then: does it reach Microsoft, and what does its trial say?"""
+    pc("type", "win", "win+r")
+    time.sleep(10)
+    write("cmd")
+    time.sleep(40)
+    write("curl -sm 20 http://www.msftconnecttest.com/connecttest.txt & curl -sm 20 -o nul -w %{http_code} https://activation-v2.sls.microsoft.com & cscript //nologo c:\\windows\\system32\\slmgr.vbs /dli")
+    time.sleep(60)
+    picture("licence")
+    write("exit")
+
+
 def trips():
     """how often its processors have come out so far, and why"""
     os.system("pkill -USR1 pc-machine")
@@ -206,6 +219,8 @@ def wait(minutes, what):
                 explain()
                 network()
                 write("exit")
+                if now - begin > 5000:
+                    licence()
                 moved = now + 400
         if os.environ.get("LOOK") and now - asked > 170:
             asked = now
@@ -275,7 +290,7 @@ def install(memory, cpus, minutes):
 def logged_on():
     """The desktop is there, and the first minutes with it are over. Before that comes what
     Windows does before anybody may use it; that can take longer than the installation."""
-    end, moved = time.time() + 3600, time.time()
+    end, moved, waits = time.time() + 3600, time.time(), 0
     for i in range(1000):
         if time.time() > end:
             break
@@ -297,6 +312,14 @@ def logged_on():
             say("a page that waits for somebody")
             pc("type", "win", "enter")
             moved = time.time()
+            waits += 1
+            if waits == 3:  # it does not hear the key. Does it see the mouse, at "Next"?
+                explain()
+                say(ask("Get-PnpDevice -PresentOnly | ? InstanceId -match 'USB|HID' | % { $_.Status + ' ' + $_.InstanceId } | sort"))
+                picture("deaf")
+                pc("type", "win", "point:26300,28670")
+                time.sleep(20)
+                picture("deaf-clicked")
         if i % 30 == 29:
             restarts()
         time.sleep(10)
