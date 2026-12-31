@@ -147,7 +147,7 @@ def helper():
     """On its way through the updates 26H2 leaves out our helper now and then, or forgets that it
     has to start it. So a person's hands do it once more, as an administrator."""
     say("the helper once more")
-    pc("type", "win", "esc", "win+r")
+    pc("type", "win", "win+r")  # no "esc" before: should it start just now, that opens the firmware's setup
     time.sleep(10)
     pc("type", "win", "c", "m", "d", "ctrl+shift+enter")
     time.sleep(30)
@@ -436,7 +436,7 @@ def disk():
 
 def notepad(patience):
     """Opens it as a person does, and says whether that worked."""
-    pc("type", "win", "esc", "win+r")
+    pc("type", "win", "win+r")  # no "esc" before: should it start just now, that opens the firmware's setup
     time.sleep(patience)
     pc("type", "win", *"notepad", "enter")
     time.sleep(15 + patience)
