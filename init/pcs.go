@@ -48,7 +48,11 @@ const (
 	pcAnswers   = 10 * time.Second // so long a keeper has to say yes
 	pcMostFiles = 1 << 40
 	pcTight     = 10              // gigabytes: from here on the free room is mentioned
-	pcOffWithin = 5 * time.Minute // a Windows with updates at its end takes minutes
+	pcOffWithin = 5 * time.Minute // so long somebody who asked waits for an answer
+	// A Windows with updates at its end takes minutes, and it must not lose its power then.
+	// With this whole computer: "grace" in image/system/etc/system/services/pc is a bit longer.
+	pcOffAtLast = 15 * time.Minute
+	pcAgain     = 150 * time.Second
 	pcListens   = 2 * time.Minute // one that starts does not hear the power button yet
 )
 
@@ -945,12 +949,16 @@ func (p *pcOne) end(force, all bool) error {
 		return nil
 	}
 	if !force {
-		// One press, as a person does it, as soon as a system in there listens. A second one while
-		// Windows is at its end already may disturb it. After half of the time it is worth a try.
+		// One press, as a person does it, as soon as a system in there listens. Windows breaks its
+		// shutdown off now and then and is there again, so another one follows after a while.
 		var asking, heard atomic.Bool
 		const beat = 5 * time.Second
-		for t := time.Duration(0); t < pcOffWithin && (heard.Load() || t < pcListens); t += beat {
-			if (!heard.Load() || t == pcOffWithin/2) && !asking.Swap(true) {
+		within := pcOffWithin
+		if all {
+			within = pcOffAtLast
+		}
+		for t := time.Duration(0); t < within && (heard.Load() || t < pcListens); t += beat {
+			if (!heard.Load() || t > 0 && t%pcAgain == 0) && !asking.Swap(true) {
 				go func() { // the keeper may be deaf
 					defer asking.Store(false)
 					if s, err := r.ask(pcWish{Do: "button"}); err == nil {
@@ -966,7 +974,7 @@ func (p *pcOne) end(force, all bool) error {
 			}
 		}
 		if !all {
-			return errors.New("it does not switch itself off; look at its screen, or: pc stop --force " + p.plan.Name)
+			return errors.New("it is still on. Look at its screen: if it installs updates, let it; if it is there again, press once more. What pulls the plug: pc stop --force " + p.plan.Name)
 		}
 	}
 	r.proc.Kill()

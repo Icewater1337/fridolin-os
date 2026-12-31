@@ -60,6 +60,7 @@ jobs:
           for i in $(seq 40); do sleep 6; [ -e /mnt/windows/code ] && break; done; tail -n 40 /mnt/windows/said
       - &pictures
         if: ${{ always() && steps.cpu.outputs.amd }}
+        continue-on-error: true # now and then it says that they are there already
         uses: actions/upload-artifact@v4
         with:
           name: pictures-${{ inputs.version }}-${{ matrix.try }}

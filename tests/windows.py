@@ -589,8 +589,9 @@ def idle():
 
 
 def button():
-    """Does it switch itself off at one press of the button? 26H2 stayed now and then, with its lock
-    screen: "The attempt by user ... to restart/shutdown computer ... failed", said its log. The
+    """Does it switch itself off within the time it gets when this whole computer goes off, with a
+    press every two and a half minutes? One press is not always enough for 26H2: "The attempt by user
+    ... to restart/shutdown computer ... failed", said its log. And updates take their time. The
     pictures show what it does meanwhile. ENDS: it is told to end programs without asking anybody."""
     end, n, took = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), 0, []
     ends = os.environ.get("ENDS") == "1"
@@ -606,10 +607,12 @@ def button():
             writes()  # signing out takes longer then
         began, shots = time.time(), []
         p = subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        while time.time() < began + 280 and " on " in pc("ls").stdout:
+        while time.time() < began + 890 and " on " in pc("ls").stdout:
             t = round(time.time() - began)
             shots.append((t, subprocess.run(["pc", "picture", "win"], capture_output=True).stdout))
-            time.sleep(3)
+            time.sleep(3 if t < 60 or t % 150 < 30 else 12)
+            if p.poll():  # it has said that it is still on
+                p = subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         took.append(round(time.time() - began) if " off " in pc("ls").stdout else "stays")
         say(f"off {n}: ends {ends}:", took[-1])
         if took[-1] == "stays" or took[-1] > 100:
@@ -631,7 +634,7 @@ def button():
         pc("start", "win")
         wait(60, "started")
     say(*took)
-    check("one press", "stays" not in took, *took)
+    check("the button", "stays" not in took, *took)
     stop()
 
 
