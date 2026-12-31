@@ -169,6 +169,7 @@ type Machine struct {
 	Pointer  *Pointer
 	Screen   *Screen
 	Card     *Card
+	disk     *disk
 }
 
 // Config says what the PC has.

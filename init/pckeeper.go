@@ -182,6 +182,7 @@ func (k *pcKeeper) explain() {
 		for _, w := range k.machine.USB() {
 			k.Log("%s", w)
 		}
+		k.Log("%s", k.machine.Orders())
 		k.Log("%s", k.machine.Card.State())
 		if k.net != nil {
 			k.Log("%s", k.net.State())
@@ -304,7 +305,7 @@ func (d *diskFile) Read(p [][]byte, at int64) error {
 	return d.move(syscall.SYS_PREADV, p, at)
 }
 func (d *diskFile) Write(p [][]byte, at int64) error { return d.move(syscall.SYS_PWRITEV, p, at) }
-func (d *diskFile) Flush() error                     { return syscall.Fdatasync(int(d.f.Fd())) }
+func (d *diskFile) Flush() error                     { return nil }
 
 // Forget gives the room back to the computer: whole pages; at the edges zeros are
 // written.
