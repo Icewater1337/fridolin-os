@@ -129,8 +129,24 @@ def explain():
 
 
 def write(line):
-    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7", "\\": "backslash", "|": "shift+backslash"}
-    pc("type", "win", *[keys.get(c, c) for c in line], "enter")
+    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7", "\\": "backslash", "|": "shift+backslash", "=": "equal"}
+    if p := pc("type", "win", *[keys.get(c, c) for c in line], "enter").stderr:
+        say("typing:", p)
+
+
+def helper():
+    """On its way through the updates 26H2 leaves out our helper now and then, or forgets that it
+    has to start it. So a person's hands do it once more, as an administrator."""
+    say("the helper once more")
+    pc("type", "win", "esc", "win+r")
+    time.sleep(10)
+    pc("type", "win", "c", "m", "d", "ctrl+shift+enter")
+    time.sleep(30)
+    pc("type", "win", "alt+y")
+    time.sleep(20)
+    write("c:\\windows\\setup\\scripts\\setupcomplete.cmd & exit")
+    time.sleep(60)
+    picture("helper")
 
 
 def inside():
@@ -159,7 +175,7 @@ def licence():
     time.sleep(10)
     write("cmd")
     time.sleep(40)
-    write("curl -sm 20 http://www.msftconnecttest.com/connecttest.txt & curl -sm 20 -o nul -w %{http_code} https://activation-v2.sls.microsoft.com & cscript //nologo c:\\windows\\system32\\slmgr.vbs /dli")
+    write("curl -sm 20 http://www.msftconnecttest.com/connecttest.txt & curl -sm 20 https://activation-v2.sls.microsoft.com & cscript //nologo c:\\windows\\system32\\slmgr.vbs /dli")
     time.sleep(60)
     picture("licence")
     write("exit")
@@ -191,7 +207,7 @@ def network():
 
 def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
-    stuck, why = 0, ""
+    stuck, why, help = 0, "", begin + (6000 if what == "installed" else 900)
     while time.time() < begin + 60 * minutes:
         tried = time.time()
         try:
@@ -222,6 +238,9 @@ def wait(minutes, what):
                 if now - begin > 5000:
                     licence()
                 moved = now + 400
+        if now > help:
+            help = now + 900
+            helper()
         if os.environ.get("LOOK") and now - asked > 170:
             asked = now
             explain()
