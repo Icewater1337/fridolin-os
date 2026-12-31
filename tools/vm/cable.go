@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,7 +62,7 @@ type end struct {
 	number int
 	spare  bool
 	spared int
-	recent [4][]byte // what it got last, see `crashed`
+	recent [32][]byte // what it got last, see `crashed`
 }
 
 // crashed: QEMU gave up at a check of its own. Then the packets that came last may tell why.
@@ -373,28 +374,30 @@ func look(b []byte) (p pieces, ok bool) {
 	return p, p.end <= len(b) && p.up+8 <= p.end
 }
 
-// stumbles tells whether a packet of IPv6 names more headers in between, and one of them
-// lies behind its end. QEMU 8.2 looks for it there in the cards that check packets, and
-// gives up ("iov_to_buf_full: Assertion `offset == 0' failed"): 7 of 60 runs ended that way.
+// stumbles tells whether QEMU 8.2 falls over a packet: its cards that check packets look
+// for the sum of SCTP (132) also where the packet ends before it, and then it gives up
+// ("iov_to_buf_full: Assertion `offset == 0' failed") or crashes. No system in a machine
+// ever sees such a packet, ours neither.
 func stumbles(b []byte) bool {
-	if len(b) < 54 || b[12] != 0x86 || b[13] != 0xdd {
+	if len(b) < 34 {
 		return false
 	}
-	b = append([]byte(nil), b...)
-	for len(b) < 60 { // the card makes it so long
-		b = append(b, 0)
-	}
-	at := 54
-	for next := b[20]; next == 0 || next == 43 || next == 44 || next == 50 || next == 51 || next == 60 || next == 135; {
-		if at > len(b) {
-			return true
+	size := max(len(b), 60) // the card makes it so long
+	b = append(slices.Clone(b), make([]byte, 64)...)
+	at, next := 0, byte(0)
+	switch {
+	case b[12] == 8 && b[13] == 0:
+		at, next = 14+int(b[14]&15)*4, b[23]
+	case b[12] == 0x86 && b[13] == 0xdd:
+		at, next = 54, b[20]
+		for slices.Contains([]byte{0, 43, 44, 50, 51, 60, 135}, next) {
+			if at+8 > size {
+				return false
+			}
+			next, at = b[at], at+8+int(b[at+1])*8
 		}
-		if at+8 > len(b) {
-			return false
-		}
-		next, at = b[at], at+8+int(b[at+1])*8
 	}
-	return false
+	return next == 132 && at+12 > size
 }
 
 // order finds words for the cable itself.
