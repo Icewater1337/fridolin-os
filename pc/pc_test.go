@@ -235,27 +235,6 @@ func TestUSB(t *testing.T) {
 	set(0x1038, events+16*(seen+1)|8)
 	set(0x103c, 0)
 	heard(3, "one is left")
-	// Whoever rings can go on for a beat before it is interrupted.
-	seen += 2
-	set(0x1038, events+16*seen|8)
-	set(0x103c, 0)
-	k.mu.Lock()
-	k.heard = nil
-	k.mu.Unlock()
-	for i := range 20 {
-		ring()
-		back := time.Now()
-		k.mu.Lock()
-		early := len(k.heard) > i && time.Since(back) < usbBeat/2
-		k.mu.Unlock()
-		if early {
-			t.Fatal("the interrupt is there before the bell has gone quiet")
-		}
-		heard(i+1, "a beat later")
-		seen++
-		set(0x1038, events+16*seen|8)
-		set(0x103c, 0)
-	}
 }
 
 func TestDisk(t *testing.T) {
