@@ -132,6 +132,7 @@ const (
 	noteBegin   = 100
 	noteSocket  = 101
 	noteRefused = 102
+	noteTouched = 103
 )
 
 type usbRing struct {
@@ -164,14 +165,9 @@ func (e *entry) kind() uint32 { return e.control >> 10 & 63 }
 func (m *Machine) addUSB() {
 	x := &usb{m: m, wake: make(chan struct{}, 1), stop: make(chan chan struct{})}
 	m.usb = x
-	news := func() {
-		for i := 1; i <= usbSlots; i++ {
-			x.ring[i].Or(1) // that is no end: "look at those that wait"
-		}
-		x.wakeUp()
-	}
-	m.Keyboard = &Keyboard{news: news}
-	m.Pointer = &Pointer{news: news}
+	m.Keyboard, m.Pointer = &Keyboard{}, &Pointer{}
+	m.Keyboard.news = func() { x.touched(0, &m.Keyboard.hand) }
+	m.Pointer.news = func() { x.touched(1, &m.Pointer.hand) }
 	x.in[0], x.in[1] = m.Keyboard, m.Pointer
 	if m.Installer != nil {
 		x.in[2] = newDrive(m, m.Installer)
@@ -190,6 +186,31 @@ func (m *Machine) addUSB() {
 		<-done
 	}
 	go x.work()
+}
+
+// touched: somebody has pressed a key, or moved the pointer.
+func (x *usb) touched(socket int, h *hand) {
+	x.mu.Lock()
+	// Windows lets it sleep when nobody has used it for a while. Then it says first that it
+	// has been touched, and what happened when the machine has woken it.
+	if p := &x.sockets[socket]; *p>>5&15 == asleep && h.wakes.Load() {
+		*p = *p&^(15<<5) | wakes<<5
+		x.moved(socket)
+		x.note(usbNote{what: noteTouched, slot: socket + 1})
+	}
+	x.mu.Unlock()
+	for i := 1; i <= usbSlots; i++ {
+		x.ring[i].Or(1) // that is no end: "look at those that wait"
+	}
+	x.wakeUp()
+}
+
+// moved: a socket has fallen asleep or woken up, and that is told. With x.mu held.
+func (x *usb) moved(socket int) {
+	x.sockets[socket] |= hasMoved
+	x.status |= usbSocket
+	x.ring[0].Or(1 << (socket + 1))
+	x.wakeUp()
 }
 func (x *usb) wakeUp() {
 	select {
@@ -211,8 +232,12 @@ const (
 	highSpeed  = 3 << 10
 	hasChanged = 1 << 17
 	wasReset   = 1 << 21
-	isAwake    = 1 << 22
+	hasMoved   = 1 << 22
 	anyChange  = 0x7f << 17
+
+	// How a socket stands, in 4 bits of its register.
+	asleep = 3
+	wakes  = 15
 )
 
 // begin is the state after switching on.
@@ -422,11 +447,8 @@ func (x *usb) socket(n int, w uint32) {
 	if w&(1<<16) != 0 {
 		was, is := *p>>5&15, w>>5&15
 		*p = *p&^(15<<5) | is<<5
-		if is == 0 && (was == 3 || was == 15) { // it is awake again, and that is told
-			*p |= isAwake
-			x.status |= usbSocket
-			x.ring[0].Or(1 << (n + 1))
-			x.wakeUp()
+		if is == 0 && (was == asleep || was == wakes) {
+			x.moved(n)
 		}
 	}
 	x.note(usbNote{what: noteSocket, slot: n + 1, p: uint64(w)})

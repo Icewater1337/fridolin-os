@@ -544,6 +544,7 @@ def idle():
     time.sleep(60)
     wait(60, "again")
     end, told, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 40)), 0, 0
+    woke = tries = 0
     while time.time() < end:
         n += 1
         for i in range(4):
@@ -557,12 +558,15 @@ def idle():
                 explain()
                 picture("idle")
                 return check("a pointer that sleeps", False, f"after {n} times")
-        if time.time() > told + 300:
+        if time.time() > told + 240:
             told = time.time()
-            say(n, "times")
             explain()
+            time.sleep(25)
+            woke += notepad(10)
+            tries += 1
+            say(n, "times, and", woke, "of", tries, "times it heard the keys after that")
     check("a pointer that sleeps", True, f"{n} times")
-    keyboard()
+    check("keys that wake it up", woke == tries, f"{woke} of {tries}")
     stop()
 
 

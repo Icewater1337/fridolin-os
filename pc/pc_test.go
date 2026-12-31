@@ -297,11 +297,42 @@ func TestUSB(t *testing.T) {
 		t.Fatalf("after its bell: %#x %#x, state %d", status, c, state())
 	}
 	next() // the key let go
-	// A socket that slept says when it is awake.
-	set(0x440, 1<<9|1<<16|3<<5)
+	// It sleeps, somebody touches it, it wakes up, and nothing is lost. Before the machine
+	// wants to hear of that it goes on sleeping.
+	stands := func() uint64 { return m.load(0, usbPlace+0x440, 4) >> 5 & 15 }
+	told := func(want uint64, why string) {
+		t.Helper()
+		if p, _, c := next(); c>>10&63 != saidSocket || p>>24 != 1 || stands() != want || m.load(0, usbPlace+0x440, 4)&hasMoved == 0 {
+			t.Fatalf("%s: %#x %#x, stands at %d", why, p, c, stands())
+		}
+		set(0x440, 1<<9|hasMoved)
+	}
+	order(0, stopEnd<<10|slot<<24|3<<16)
+	set(0x440, 1<<9|1<<16|asleep<<5)
+	press(6)
+	time.Sleep(20 * time.Millisecond)
+	if stands() != asleep {
+		t.Fatalf("it woke up although nobody wanted that: %d", stands())
+	}
+	m.Keyboard.control([8]byte{0, 3, 1}, nil)
+	if b, _ := m.Keyboard.control([8]byte{0x80, 0, 0, 0, 0, 0, 2}, nil); len(b) != 2 || b[0] != 3 {
+		t.Errorf("its state: %x", b)
+	}
+	press(7)
+	told(wakes, "touched")
 	set(0x440, 1<<9|1<<16)
-	if p, _, c := next(); c>>10&63 != saidSocket || p>>24 != 1 || m.load(0, usbPlace+0x440, 4)&isAwake == 0 {
-		t.Fatalf("awake: %#x %#x", p, c)
+	told(0, "awake")
+	for range 4 {
+		r.put(pressed, 8, anOrder<<10|1<<5)
+	}
+	set(usbBells+4*uint64(slot), 3)
+	for range 4 { // two keys, down and up
+		if _, status, c := next(); status>>24 != wentWell || c>>16 != slot<<8|3 {
+			t.Fatalf("what happened while it slept: %#x %#x", status, c)
+		}
+	}
+	if state() != 1 || m.load(0, pressed+2, 1) != 0 {
+		t.Errorf("after it woke up: state %d", state())
 	}
 	if l := m.USB(); len(l) < 5 {
 		t.Errorf("it says little about itself: %q", l)
