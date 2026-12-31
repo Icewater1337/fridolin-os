@@ -15,6 +15,7 @@ boot            40   echo BOOT PASS
 shell           90   /tests/shell.sh
 image           60   python3 /tests/image.py
 calls          120   python3 /tests/calls.py
+calls-slowly    45   kernel:slow=100000 python3 /tests/calls.py
 many           250   cpus=4 python3 /tests/many.py 3
 many-numbers   250   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py

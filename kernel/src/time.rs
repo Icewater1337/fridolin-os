@@ -57,6 +57,8 @@ static SEQ: Global<u64> = Global::new(0);
 /// When the first of them is due, as far as a processor has promised to come,
 /// and which one that is.
 static WATCH: Var<(u64, usize)> = Var::new(NOBODY);
+/// For tests: so many nanoseconds setting a timer takes at least.
+pub static SLOW: Var<u64> = Var::new(0);
 const NOBODY: (u64, usize) = (u64::MAX, usize::MAX);
 
 pub fn add(at: u64, what: What) -> TimerId {
@@ -144,7 +146,13 @@ pub fn arm(slice: Option<u64>) {
     }
     if next < c.armed.get() {
         c.armed.set(next);
-        arch::set_timer(next);
+        // Where we are a guest ourselves, only setting it can take longer than the time until it
+        // rings. Then the program that goes on now would not get to its next instruction, and so
+        // for ever. So it rings no sooner than after a few times what setting it has taken lately.
+        let begin = now();
+        arch::set_timer(next.max(begin + 4 * c.toll.get()));
+        while SLOW.get() != 0 && now() < begin + SLOW.get() {}
+        c.toll.set((7 * c.toll.get() + (now() - begin).min(1_000_000)) / 8);
     }
 }
 

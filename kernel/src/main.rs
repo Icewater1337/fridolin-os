@@ -60,6 +60,7 @@ pub fn start(boot: Boot) -> ! {
     if let Some(n) = option("panic").and_then(|n| n.parse::<u64>().ok()) {
         time::add(n * 1_000_000_000, time::What::Ring(alloc::sync::Arc::new(Break)));
     }
+    time::SLOW.set(option("slow").and_then(|n| n.parse().ok()).unwrap_or(0));
     smp::STAY.set(option("stay").and_then(|n| n.parse().ok()).unwrap_or(0));
     screen::AT_ONCE.set(false);
     let n = option("cpus").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);

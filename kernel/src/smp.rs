@@ -30,6 +30,7 @@ pub struct Cpu {
     pub resched: Var<bool>,
     pub slice_end: Var<u64>,
     pub armed: Var<u64>,  // when its timer rings
+    pub toll: Var<u64>,   // nanoseconds that setting it takes
     pub root: Var<usize>, // the page tables in use
     pub fpu: Var<usize>,  // the thread whose registers are loaded
     pub switches: Var<u64>,
@@ -49,6 +50,7 @@ impl Cpu {
             resched: Var::new(false),
             slice_end: Var::new(0),
             armed: Var::new(u64::MAX),
+            toll: Var::new(0),
             root: Var::new(0),
             fpu: Var::new(0),
             switches: Var::new(0),

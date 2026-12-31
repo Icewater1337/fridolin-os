@@ -717,7 +717,10 @@ def starts():
     logged_on()
     # Else it would offer to repair itself: a start that ends that early is a bad one to it.
     say(ask("bcdedit /set '{current}' recoveryenabled no; bcdedit /set '{current}' bootstatuspolicy ignoreallfailures"))
-    end, took, odd = time.time() + 60 * int(os.environ.get("START_MINUTES", 200)), [], []
+    stop()  # only then is that on the disk for sure
+    pc("start", "win")
+    say(returns("told"))
+    end, took, odd, repairs = time.time() + 60 * int(os.environ.get("START_MINUTES", 200)), [], [], 0
     word = lambda: ([l for l in pc("log", "win").stdout.splitlines() if "it is in its network" in l] or [""])[-1]
     while time.time() < end:
         time.sleep((0, 7, 25)[len(took) % 3])
@@ -725,8 +728,12 @@ def starts():
         pc("stop", "win", "--force")
         pc("start", "win")
         began = time.time()
-        while time.time() < began + 400 and word() == before:
+        while time.time() < began + 400 and word() == before and corner() != REPAIR:
             time.sleep(1)
+        if corner() == REPAIR:
+            repairs += 1  # that is no Windows, and not what we look for here
+            say("a repair instead")
+            continue
         took.append(round(time.time() - began))
         if len(took) % 10 == 0:
             say(len(took), "starts, seconds until it was in its network:", *took[-10:])
@@ -745,7 +752,7 @@ def starts():
             say("and then:", returns(f"start{len(took)}-again"))
         say(ask(f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{time.time() - began + 60:.0f})}} -ErrorAction 0 | sort TimeCreated | select -First 150 | "
                 "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Level + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }"))
-    say("all:", *sorted(took))
+    say("all:", *sorted(took), "and", repairs, "repairs")
     say(returns("the last"))
     whole()
     check("each time in its network", not odd, f"{len(took)} starts", *odd)
