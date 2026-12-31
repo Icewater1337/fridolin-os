@@ -182,6 +182,10 @@ func (k *pcKeeper) explain() {
 		for _, w := range k.machine.USB() {
 			k.Log("%s", w)
 		}
+		k.Log("%s", k.machine.Card.State())
+		if k.net != nil {
+			k.Log("%s", k.net.State())
+		}
 		for _, a := range l[:min(len(l), 16)] {
 			k.Log("%7d times %d: %#x %#x", a.n, a.what[0], a.what[1], a.what[2])
 		}

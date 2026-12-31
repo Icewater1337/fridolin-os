@@ -53,7 +53,7 @@ jobs:
           ls -l /mnt/windows; echo "$sha  /mnt/windows/trial.iso" | if [ -n "$sha" ]; then sha256sum -c -; else sha256sum /mnt/windows/trial.iso; fi
       # In the background, so that there are pictures to look at while it runs.
       - if: steps.cpu.outputs.amd
-        env: { PARTS: "${{ inputs.parts }}", LOOK: 1, CPUS: 2, ALL: 4, MEM: 6, ALONE: "${{ inputs.version == 'ltsc' && matrix.try != 1 && matrix.try != 4 || '' }}" }
+        env: { PARTS: "${{ inputs.parts }}", LOOK: 1, CPUS: 2, ALL: 4, MEM: 6, START_MINUTES: "${{ inputs.version == 'ltsc' && 200 || 110 }}", ALONE: "${{ inputs.version == 'ltsc' && matrix.try != 1 && matrix.try != 4 || '' }}" }
         run: |
           nohup sh -c 'python3 tests/windows.py /mnt/windows/trial.iso /mnt/windows/out $PARTS; echo $? > /mnt/windows/code' > /mnt/windows/said 2>&1 &
           for i in $(seq 40); do sleep 6; [ -e /mnt/windows/code ] && break; done; tail -n 40 /mnt/windows/said

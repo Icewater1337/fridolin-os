@@ -8,7 +8,7 @@ The parts, each a start of our system with the same disk: "install" from the ISO
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
 asked for "usb": its devices come and go, "idle": they fall asleep, "button": how it
-switches itself off, "pulls": its plug is pulled over and over. The ISO is Microsoft's trial;
+switches itself off, "pulls": its plug is pulled over and over, "starts": it is started so. The ISO is Microsoft's trial;
 it is never part of anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time, zlib
 
@@ -43,11 +43,11 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "pulls": 290, "plug": 170, "back": 90}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
-               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
+               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
         with open(f"{folder}/{part}.log", "w") as log:
@@ -704,6 +704,49 @@ def returns(name, minutes=50):
     return "late"
 
 
+def starts():
+    """It is started over and over, and each time it has to be in its network soon. Once, after
+    more than fifty starts, it was not: it had asked for its address and got none, it seems."""
+    pc("start", "win")
+    wait(60, "started")
+    logged_on()
+    # Else it would offer to repair itself: a start that ends that early is a bad one to it.
+    say(ask("bcdedit /set '{current}' recoveryenabled no; bcdedit /set '{current}' bootstatuspolicy ignoreallfailures"))
+    end, took, odd = time.time() + 60 * int(os.environ.get("START_MINUTES", 200)), [], []
+    word = lambda: ([l for l in pc("log", "win").stdout.splitlines() if "it is in its network" in l] or [""])[-1]
+    while time.time() < end:
+        time.sleep((0, 7, 25)[len(took) % 3])
+        before = word()
+        pc("stop", "win", "--force")
+        pc("start", "win")
+        began = time.time()
+        while time.time() < began + 400 and word() == before:
+            time.sleep(1)
+        took.append(round(time.time() - began))
+        if len(took) % 10 == 0:
+            say(len(took), "starts, seconds until it was in its network:", *took[-10:])
+        if word() != before:
+            continue
+        odd.append(len(took))
+        say("ODD start", len(took))
+        picture(f"start{len(took)}")
+        explain()
+        how = returns(f"start{len(took)}", 20)
+        say("then:", how, word() != before)
+        explain()
+        if how != "here":
+            pc("stop", "win", "--force")
+            pc("start", "win")
+            say("and then:", returns(f"start{len(took)}-again"))
+        say(ask(f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{time.time() - began + 60:.0f})}} -ErrorAction 0 | sort TimeCreated | select -First 150 | "
+                "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Level + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }"))
+    say("all:", *sorted(took))
+    say(returns("the last"))
+    whole()
+    check("each time in its network", not odd, f"{len(took)} starts", *odd)
+    stop()
+
+
 def tells():
     """What it knows about its last start and its last end, and whether updates are half done."""
     say(ask("Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime} -ErrorAction 0 | "
@@ -774,7 +817,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "pulls": pulls, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])
