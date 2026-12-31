@@ -391,7 +391,7 @@ func stumbles(b []byte) bool {
 	case b[12] == 0x86 && b[13] == 0xdd:
 		at, next = 54, b[20]
 		for slices.Contains([]byte{0, 43, 44, 50, 51, 60, 135}, next) {
-			if at+8 > size {
+			if at+2 > size {
 				return false
 			}
 			next, at = b[at], at+8+int(b[at+1])*8
