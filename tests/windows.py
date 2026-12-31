@@ -7,7 +7,7 @@
 The parts, each a start of our system with the same disk: "install" from the ISO, "use":
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
-asked for "usb": its drives come and go. The ISO is Microsoft's trial; it is never part of
+asked for "usb": its devices come and go, "idle": they fall asleep. The ISO is Microsoft's trial; it is never part of
 anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time
 
@@ -42,7 +42,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 120, "usb": 100, "plug": 130, "back": 70}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -129,8 +129,32 @@ def explain():
 
 
 def write(line):
-    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7", "\\": "backslash", "|": "shift+backslash"}
-    pc("type", "win", *[keys.get(c, c) for c in line], "enter")
+    keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7", "\\": "backslash", "|": "shift+backslash", "=": "equal"}
+    if p := pc("type", "win", *[keys.get(c, c) for c in line], "enter").stderr:
+        say("typing:", p)
+
+
+def go_on():
+    """Two pages of 26H2 wait for somebody on the way through its updates. "Something went wrong"
+    hears the key, "Why did my PC restart?" only the mouse: at "Try again", and at "Next"."""
+    pc("type", "win", "enter")
+    time.sleep(5)
+    pc("type", "win", "point:26930,27360", "point:26300,28670")
+
+
+def helper():
+    """On its way through the updates 26H2 leaves out our helper now and then, or forgets that it
+    has to start it. So a person's hands do it once more, as an administrator."""
+    say("the helper once more")
+    pc("type", "win", "esc", "win+r")
+    time.sleep(10)
+    pc("type", "win", "c", "m", "d", "ctrl+shift+enter")
+    time.sleep(30)
+    pc("type", "win", "alt+y")
+    time.sleep(20)
+    write("c:\\windows\\setup\\scripts\\setupcomplete.cmd & exit")
+    time.sleep(60)
+    picture("helper")
 
 
 def inside():
@@ -159,7 +183,7 @@ def licence():
     time.sleep(10)
     write("cmd")
     time.sleep(40)
-    write("curl -sm 20 http://www.msftconnecttest.com/connecttest.txt & curl -sm 20 -o nul -w %{http_code} https://activation-v2.sls.microsoft.com & cscript //nologo c:\\windows\\system32\\slmgr.vbs /dli")
+    write("curl -sm 20 http://www.msftconnecttest.com/connecttest.txt & curl -sm 20 https://activation-v2.sls.microsoft.com & cscript //nologo c:\\windows\\system32\\slmgr.vbs /dli")
     time.sleep(60)
     picture("licence")
     write("exit")
@@ -191,7 +215,7 @@ def network():
 
 def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
-    stuck, why = 0, ""
+    stuck, why, help = 0, "", begin + (6000 if what == "installed" else 900)
     while time.time() < begin + 60 * minutes:
         tried = time.time()
         try:
@@ -213,7 +237,7 @@ def wait(minutes, what):
                 stuck += 1
                 if now - begin > 5000 and stuck % 3:
                     # "Something went wrong" while it loads updates: "Try again" waits for this key.
-                    pc("type", "win", "enter")
+                    go_on()
                     moved = now
                     continue
                 explain()
@@ -222,6 +246,9 @@ def wait(minutes, what):
                 if now - begin > 5000:
                     licence()
                 moved = now + 400
+        if now > help:
+            help = now + 900
+            helper()
         if os.environ.get("LOOK") and now - asked > 170:
             asked = now
             explain()
@@ -290,7 +317,7 @@ def install(memory, cpus, minutes):
 def logged_on():
     """The desktop is there, and the first minutes with it are over. Before that comes what
     Windows does before anybody may use it; that can take longer than the installation."""
-    end, moved, waits = time.time() + 3600, time.time(), 0
+    end, moved = time.time() + 3600, time.time()
     for i in range(1000):
         if time.time() > end:
             break
@@ -310,16 +337,8 @@ def logged_on():
         elif time.time() - moved > 90:
             # "Why did my PC restart?", "Something went wrong": the button that goes on waits for this.
             say("a page that waits for somebody")
-            pc("type", "win", "enter")
+            go_on()
             moved = time.time()
-            waits += 1
-            if waits == 3:  # it does not hear the key. Does it see the mouse, at "Next"?
-                explain()
-                say(ask("Get-PnpDevice -PresentOnly | ? InstanceId -match 'USB|HID' | % { $_.Status + ' ' + $_.InstanceId } | sort"))
-                picture("deaf")
-                pc("type", "win", "point:26300,28670")
-                time.sleep(20)
-                picture("deaf-clicked")
         if i % 30 == 29:
             restarts()
         time.sleep(10)
@@ -462,7 +481,7 @@ def rest():
 def use():
     pc("set", "win", "--installer", "none")
     pc("start", "win")
-    wait(40, "started")
+    wait(60, "started")
     logged_on()
     for f in devices, clock, internet, walls, disk, keyboard, again, rest:
         try:
@@ -477,7 +496,7 @@ def usb():
     """Its USB devices are taken away and given back all the time, while somebody types and
     moves the pointer: what the driver takes down must not go on by itself."""
     pc("start", "win")
-    wait(40, "started")
+    wait(60, "started")
     logged_on()
     over = threading.Event()
 
@@ -505,10 +524,44 @@ def usb():
         if " 50 x" in said:  # one was in use, and now it takes none away until it starts again
             ask("Restart-Computer -Force")
             time.sleep(60)
-            wait(40, "again")
+            wait(60, "again")
     over.set()
     check("devices that come and go", done > 200, f"{done} times")
     time.sleep(20)
+    keyboard()
+    stop()
+
+
+def idle():
+    """Windows is told to let the keyboard and the pointer sleep as soon as nobody uses them, and
+    then somebody does, over and over. It stops their ends for that, and wakes them up again."""
+    pc("start", "win")
+    wait(60, "started")
+    logged_on()
+    say("told", ask("$k = Get-ChildItem HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\USB -Recurse -ErrorAction 0 | ? { $_.PSChildName -eq 'Device Parameters' -and $_.Name -match 'VID_1B36&PID_000[12]' }; "
+                    "foreach ($i in $k) { foreach ($n in 'EnhancedPowerManagementEnabled', 'SelectiveSuspendEnabled', 'AllowIdleIrpInD3', 'DeviceSelectiveSuspended') { Set-ItemProperty -LiteralPath $i.PSPath -Name $n -Value 1 -Type DWord } }; @($k).Count"))
+    ask("Restart-Computer -Force")
+    time.sleep(60)
+    wait(60, "again")
+    end, told, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 40)), 0, 0
+    while time.time() < end:
+        n += 1
+        for i in range(4):
+            pc("type", "win", "esc" if n % 2 else "shift", f"point:{15000 + n * 37 % 9000},{9000 + (n + i) * 53 % 9000}")
+        time.sleep(1 + n % 11)
+        if n % 10 == 0:
+            try:
+                once("'here'", 200)
+            except OSError as e:
+                say("no answer:", e)
+                explain()
+                picture("idle")
+                return check("a pointer that sleeps", False, f"after {n} times")
+        if time.time() > told + 300:
+            told = time.time()
+            say(n, "times")
+            explain()
+    check("a pointer that sleeps", True, f"{n} times")
     keyboard()
     stop()
 
@@ -526,13 +579,13 @@ def whole():
 def plug():
     """The plug is pulled twice in the middle of writing: that of the PC, then that of all."""
     pc("start", "win")
-    wait(40, "started")
+    wait(60, "started")
     logged_on()
     writes()
     p = pc("stop", "win", "--force")
     check("pulled", p.returncode == 0 and " off " in pc("ls").stdout, p.stderr)
     pc("start", "win")
-    wait(40, "after the plug")
+    wait(60, "after the plug")
     whole()
     writes()
     end("plug")
@@ -541,7 +594,7 @@ def plug():
 
 def back():
     """After that everything comes back by itself."""
-    wait(40, "back")
+    wait(60, "back")
     whole()
     stop()
 
@@ -556,7 +609,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])

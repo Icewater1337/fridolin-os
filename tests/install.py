@@ -27,7 +27,12 @@ disk = path("disk")
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
-web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=out))
+class Web(http.server.ThreadingHTTPServer):
+    def handle_error(self, *_):
+        """A pulled plug ends connections, that is nothing to report. A report while Python ends would make it crash."""
+
+
+web = Web(("127.0.0.1", 0), functools.partial(Quiet, directory=out))
 threading.Thread(target=web.serve_forever, daemon=True).start()
 url = f"http://10.0.2.2:{web.server_port}/"
 
