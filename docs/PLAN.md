@@ -428,8 +428,8 @@ one of GitHub's.
 
 | Check | Result |
 | --- | --- |
-| All checks, ARM | 67 of 67 in 597 s |
-| All checks, x86-64 on GitHub, AMD EPYC 9V74 | 85 of 85 in 1,158 s, Claude Code 100 of 100 in a row. The first time that all of them ran on one computer |
+| All checks, ARM | 67 of 67 in 567 s |
+| All checks, x86-64 on GitHub, three kinds of AMD EPYC: 9V74, 9V45, 7763 | 85 of 85 in 1,141, 1,112 and 1,259 s, Claude Code 100 of 100 in a row |
 | An ordinary Linux in such a PC, `make guest-check`, there | 22 s; 30 MB/s each way |
 | Windows' disk, there | writes and reads back 512 MB with 130 to 260 MB/s |
 | Windows' network, there | 2 to 12 MB/s, while it is busy with its updates |
@@ -491,6 +491,10 @@ one of GitHub's.
   for which there was nothing to fetch, and from then on never heard of a key again. And our
   clock was measured against an old timer chip even where there is none, and ran many times
   too fast. The check `pc` found both: our own system runs in such a PC there.
+
+- **The network check failed now and then on GitHub, and it was not us.** QEMU 8.2 gives up when
+  one of the made-up packets is SCTP's and ends too early. It does that before our system sees
+  anything. The test's cable keeps such packets from it now; newer versions of QEMU do not mind.
 
 ## What we take from Capybara
 
