@@ -141,11 +141,11 @@ func (c *Card) get(at uint64, size int) uint64 {
 	case cardCauses:
 		if v&c.reg[cardMask/4] != 0 {
 			v |= causeAny
-		}
-		*reg = 0
-		if c.reg[0x18/4]>>27&1 != 0 {
-			c.reg[cardMask/4] &^= c.reg[cardAuto/4]
-		}
+			c.taken()
+			*reg = 0
+		} else if c.reg[cardMask/4] == 0 {
+			*reg = 0
+		} // Else there was no interrupt, and whoever only looks changes nothing.
 	case cardCause, cardUnmask:
 		return 0
 	case 0x5b50: // who asks first has it
@@ -206,6 +206,9 @@ func (c *Card) set(at uint64, size int, x uint64) {
 			c.cause(1 << 9)
 		}
 	case cardCauses:
+		if *reg&c.reg[cardMask/4] != 0 {
+			c.taken()
+		}
 		*reg &^= v
 	case cardCause:
 		c.cause(v)
@@ -229,6 +232,13 @@ func (c *Card) set(at uint64, size int, x uint64) {
 		}
 	default:
 		*reg = v
+	}
+}
+
+// taken: somebody answers an interrupt. The card may have been told to mask itself then.
+func (c *Card) taken() {
+	if c.reg[0x18/4]>>27&1 != 0 {
+		c.reg[cardMask/4] &^= c.reg[cardAuto/4]
 	}
 }
 
@@ -271,8 +281,8 @@ func (c *Card) State() string {
 	defer c.mu.Unlock()
 	r := func(at int) uint32 { return c.reg[at/4] }
 	ring := func(at int) string { return fmt.Sprintf("%d of %d until %d", r(at+0x10), r(at+8)/16, r(at+0x18)) }
-	return fmt.Sprintf("network card: control %#x, happened %#x of %#x, later %v; receives %#x at %s, sends %#x at %s; round %d, %d frames too many",
-		r(cardControl), r(cardCauses), r(cardMask), c.later, r(cardReceive), ring(cardIn), r(cardSend), ring(cardOut), c.round, c.lost)
+	return fmt.Sprintf("network card: control %#x %#x, masks %#x itself, happened %#x of %#x, later %v; receives %#x at %s, sends %#x at %s; round %d, %d frames too many",
+		r(cardControl), r(0x18), r(cardAuto), r(cardCauses), r(cardMask), c.later, r(cardReceive), ring(cardIn), r(cardSend), ring(cardOut), c.round, c.lost)
 }
 
 func (c *Card) ring(at int) (from uint64, size uint32) {

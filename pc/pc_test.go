@@ -428,6 +428,20 @@ func TestCard(t *testing.T) {
 	if x := get(cardCauses); x&causeLink == 0 {
 		t.Fatalf("no word of the cable: %#x", x)
 	}
+	// Who looks without an interrupt neither takes something away nor masks the card. With one,
+	// it is answered. (Intel's data sheet, 10.2.4.1)
+	set(cardAuto, 1<<2|1<<7)
+	set(0x18, 1<<27)
+	set(cardMask, 1<<7)
+	set(cardCause, 1<<2)
+	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != 1<<2 || b != a || mask != 1<<7 {
+		t.Fatalf("a look without an interrupt: %#x, then %#x, mask %#x", a, b, mask)
+	}
+	set(cardCause, 1<<7)
+	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != 1<<31|1<<7|1<<2 || b != 0 || mask != 0 {
+		t.Fatalf("a look with one: %#x, then %#x, mask %#x", a, b, mask)
+	}
+	set(0x18, 0)
 	const in, buffer = 0x10000, 0x20000
 	m.store(0, in, 8, buffer)
 	set(cardIn, in)
