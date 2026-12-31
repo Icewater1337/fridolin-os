@@ -42,7 +42,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 120, "usb": 100, "plug": 130, "back": 70}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -132,6 +132,14 @@ def write(line):
     keys = {" ": "space", ".": "period", "-": "minus", "/": "slash", ":": "shift+semicolon", "&": "shift+7", "\\": "backslash", "|": "shift+backslash", "=": "equal"}
     if p := pc("type", "win", *[keys.get(c, c) for c in line], "enter").stderr:
         say("typing:", p)
+
+
+def go_on():
+    """Two pages of 26H2 wait for somebody on the way through its updates. "Something went wrong"
+    hears the key, "Why did my PC restart?" only the mouse: at "Try again", and at "Next"."""
+    pc("type", "win", "enter")
+    time.sleep(5)
+    pc("type", "win", "point:26930,27360", "point:26300,28670")
 
 
 def helper():
@@ -229,7 +237,7 @@ def wait(minutes, what):
                 stuck += 1
                 if now - begin > 5000 and stuck % 3:
                     # "Something went wrong" while it loads updates: "Try again" waits for this key.
-                    pc("type", "win", "enter")
+                    go_on()
                     moved = now
                     continue
                 explain()
@@ -309,7 +317,7 @@ def install(memory, cpus, minutes):
 def logged_on():
     """The desktop is there, and the first minutes with it are over. Before that comes what
     Windows does before anybody may use it; that can take longer than the installation."""
-    end, moved, waits = time.time() + 3600, time.time(), 0
+    end, moved = time.time() + 3600, time.time()
     for i in range(1000):
         if time.time() > end:
             break
@@ -329,16 +337,8 @@ def logged_on():
         elif time.time() - moved > 90:
             # "Why did my PC restart?", "Something went wrong": the button that goes on waits for this.
             say("a page that waits for somebody")
-            pc("type", "win", "enter")
+            go_on()
             moved = time.time()
-            waits += 1
-            if waits == 3:  # it does not hear the key. Does it see the mouse, at "Next"?
-                explain()
-                say(ask("Get-PnpDevice -PresentOnly | ? InstanceId -match 'USB|HID' | % { $_.Status + ' ' + $_.InstanceId } | sort"))
-                picture("deaf")
-                pc("type", "win", "point:26300,28670")
-                time.sleep(20)
-                picture("deaf-clicked")
         if i % 30 == 29:
             restarts()
         time.sleep(10)
@@ -481,7 +481,7 @@ def rest():
 def use():
     pc("set", "win", "--installer", "none")
     pc("start", "win")
-    wait(40, "started")
+    wait(60, "started")
     logged_on()
     for f in devices, clock, internet, walls, disk, keyboard, again, rest:
         try:
@@ -496,7 +496,7 @@ def usb():
     """Its USB devices are taken away and given back all the time, while somebody types and
     moves the pointer: what the driver takes down must not go on by itself."""
     pc("start", "win")
-    wait(40, "started")
+    wait(60, "started")
     logged_on()
     over = threading.Event()
 
@@ -524,7 +524,7 @@ def usb():
         if " 50 x" in said:  # one was in use, and now it takes none away until it starts again
             ask("Restart-Computer -Force")
             time.sleep(60)
-            wait(40, "again")
+            wait(60, "again")
     over.set()
     check("devices that come and go", done > 200, f"{done} times")
     time.sleep(20)
@@ -545,13 +545,13 @@ def whole():
 def plug():
     """The plug is pulled twice in the middle of writing: that of the PC, then that of all."""
     pc("start", "win")
-    wait(40, "started")
+    wait(60, "started")
     logged_on()
     writes()
     p = pc("stop", "win", "--force")
     check("pulled", p.returncode == 0 and " off " in pc("ls").stdout, p.stderr)
     pc("start", "win")
-    wait(40, "after the plug")
+    wait(60, "after the plug")
     whole()
     writes()
     end("plug")
@@ -560,7 +560,7 @@ def plug():
 
 def back():
     """After that everything comes back by itself."""
-    wait(40, "back")
+    wait(60, "back")
     whole()
     stop()
 
