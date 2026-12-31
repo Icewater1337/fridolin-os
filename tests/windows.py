@@ -474,27 +474,42 @@ def use():
 
 
 def usb():
-    """Its two drives are taken away and given back all the time, while somebody asks them
-    whether they are there. A driver that is asked and stopped at once stood still for ever."""
+    """Its USB devices are taken away and given back all the time, while somebody types and
+    moves the pointer: what the driver takes down must not go on by itself."""
     pc("start", "win")
     wait(40, "started")
     logged_on()
-    ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', 'while (1) { [IO.DriveInfo]::GetDrives() | % IsReady }'")
+    over = threading.Event()
+
+    def hand():
+        n = 0
+        while not over.is_set():
+            n += 1
+            pc("type", "win", "esc", f"point:{15000 + n * 37 % 9000},{9000 + n * 53 % 9000}")
+    threading.Thread(target=hand, daemon=True).start()
     done, end = 0, time.time() + 60 * int(os.environ.get("USB_MINUTES", 40))
     while time.time() < end:
         try:
-            said = once("$d = (Get-PnpDevice | ? Service -eq 'USBSTOR').InstanceId; $t = Get-Date; $n = 0; $said = @{}; "
-                        "while (((Get-Date) - $t).TotalSeconds -lt 60) { foreach ($i in $d) { pnputil /restart-device $i | Out-Null; $said[$LASTEXITCODE] += 1; $n += 1 } }; "
-                        "[string]$n + ' times, drives: ' + @($d).Count + ', answers: ' + (($said.GetEnumerator() | % { [string]$_.Name + ' x' + $_.Value }) -join ', ')", 900)
+            said = once("$d = (Get-PnpDevice -PresentOnly | ? InstanceId -like 'USB\\VID*').InstanceId; $t = Get-Date; $said = @{}; "
+                        "while (((Get-Date) - $t).TotalSeconds -lt 60) { foreach ($i in $d) { pnputil /restart-device $i | Out-Null; $said[$LASTEXITCODE] += 1 } }; "
+                        "[string][int]$said[0] + ' times, devices: ' + @($d).Count + ', answers: ' + (($said.GetEnumerator() | % { [string]$_.Name + ' x' + $_.Value }) -join ', ')", 900)
         except OSError as e:
             say("no answer:", e)
             explain()
             picture("usb")
-            check("drives that come and go", False, f"after {done} times")
+            over.set()
+            check("devices that come and go", False, f"after {done} times")
             return
         say("     ", said)
         done += int((said.split() or ["0"])[0])
-    check("drives that come and go", done > 50, f"{done} times")
+        if " 50 x" in said:  # one was in use, and now it takes none away until it starts again
+            ask("Restart-Computer -Force")
+            time.sleep(60)
+            wait(40, "again")
+    over.set()
+    check("devices that come and go", done > 200, f"{done} times")
+    time.sleep(20)
+    keyboard()
     stop()
 
 
