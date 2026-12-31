@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // The disk, as the NVMe standard (1.4) describes one: the machine puts orders into
@@ -40,7 +41,38 @@ type disk struct {
 	free    chan struct{} // places for orders under way
 
 	reads, writes, readBytes, wroteBytes atomic.Uint64
+
+	kinds [5]orders // as in kindNames
+	under atomic.Int64
 }
+
+// orders is how long those of one kind have taken since somebody last asked.
+type orders struct{ n, bytes, ns, longest atomic.Int64 }
+
+var kindNames = [5]string{"reads", "writes", "writes to be safe at once", "to make all safe", "to forget"}
+
+func (d *disk) took(kind int, bytes uint64, begin time.Time) {
+	o, ns := &d.kinds[kind], int64(time.Since(begin))
+	o.n.Add(1)
+	o.bytes.Add(int64(bytes))
+	o.ns.Add(ns)
+	if ns > o.longest.Load() {
+		o.longest.Store(ns)
+	}
+}
+
+// Orders tells what its disk had to do since the last time.
+func (m *Machine) Orders() string {
+	s := fmt.Sprintf("disk: %d orders under way", m.disk.under.Load())
+	for i := range m.disk.kinds {
+		o := &m.disk.kinds[i]
+		if n := o.n.Swap(0); n > 0 {
+			s += fmt.Sprintf("; %d %s, %d KB, %.1f ms each, %.0f at most", n, kindNames[i], o.bytes.Swap(0)>>10, float64(o.ns.Swap(0))/1e6/float64(n), float64(o.longest.Swap(0))/1e6)
+		}
+	}
+	return s
+}
+
 type askQueue struct {
 	at     uint64
 	size   uint32
@@ -82,6 +114,7 @@ const (
 
 func (m *Machine) addDisk(s Storage) {
 	d := &disk{m: m, s: s, size: uint64(s.Size()) / diskBlock, cache: true, free: make(chan struct{}, diskAtOnce)}
+	m.disk = d
 	d.f = m.addFunction(2<<3, 0x1b36, 0x0010, 0x010802, 0x1af4, 0x1100)
 	d.f.space[8] = 2
 	d.f.withBar(0, bar{size: 0x4000, get: d.get, set: d.set})
@@ -212,7 +245,9 @@ func (d *disk) ring(n int, v uint32) {
 		}
 		d.free <- struct{}{}
 		go func() {
+			d.under.Add(1)
 			status := d.do(&o)
+			d.under.Add(-1)
 			<-d.free
 			d.answer(round, q, int(ask.answer), head, &o, 0, status)
 		}()
@@ -319,10 +354,12 @@ func (d *disk) memory(o *order, size uint64) ([][]byte, uint16) {
 // do is one order of an ordinary queue.
 func (d *disk) do(o *order) uint16 {
 	const flush, write, read, zeros, manage = 0, 1, 2, 8, 9
+	begin := time.Now()
 	if o[0] == flush {
 		if d.s.Flush() != nil {
 			return writeLost
 		}
+		d.took(3, 0, begin)
 		return 0
 	}
 	if o.u32(1) != 1 {
@@ -346,15 +383,20 @@ func (d *disk) do(o *order) uint16 {
 			}
 			d.reads.Add(1)
 			d.readBytes.Add(blocks * diskBlock)
+			d.took(0, blocks*diskBlock, begin)
 			return 0
 		}
 		if err := d.s.Write(l, int64(from*diskBlock)); err != nil {
 			d.m.Log("disk: writing %d at %d: %v", blocks, from, err)
 			return writeLost
 		}
-		if o.u32(12)>>30&1 != 0 && d.s.Flush() != nil {
-			return writeLost
+		kind := 1
+		if o.u32(12)>>30&1 != 0 {
+			if kind = 2; d.s.Flush() != nil {
+				return writeLost
+			}
 		}
+		d.took(kind, blocks*diskBlock, begin)
 		d.writes.Add(1)
 		d.wroteBytes.Add(blocks * diskBlock)
 	case zeros:
@@ -364,6 +406,7 @@ func (d *disk) do(o *order) uint16 {
 		if d.s.Forget(int64(from*diskBlock), int64(blocks*diskBlock)) != nil {
 			return writeLost
 		}
+		d.took(4, blocks*diskBlock, begin)
 	case manage:
 		if o.u32(11)&4 == 0 {
 			return 0 // only hints
@@ -385,6 +428,7 @@ func (d *disk) do(o *order) uint16 {
 			if long > 0 && d.s.Forget(int64(at*diskBlock), int64(long*diskBlock)) != nil {
 				return writeLost
 			}
+			d.took(4, long*diskBlock, begin)
 		}
 	default:
 		return badOrder

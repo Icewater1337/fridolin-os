@@ -182,6 +182,7 @@ func (k *pcKeeper) explain() {
 		for _, w := range k.machine.USB() {
 			k.Log("%s", w)
 		}
+		k.Log("%s", k.machine.Orders())
 		k.Log("%s", k.machine.Card.State())
 		if k.net != nil {
 			k.Log("%s", k.net.State())
