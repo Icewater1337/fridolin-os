@@ -59,6 +59,8 @@ type end struct {
 	late   queue
 	wake   chan struct{}
 	number int
+	spare  bool
+	spared int
 	recent [4][]byte // what it got last, see `crashed`
 }
 
@@ -135,7 +137,9 @@ func (h *habits) set(words string) error {
 }
 
 // startCable returns for each end what QEMU has to be told.
-func startCable(words string) ([2]string, func() error, error) {
+//
+// spare: the cards at its ends are Intel's as older versions of QEMU play them.
+func startCable(words string, spare bool) ([2]string, func() error, error) {
 	var out [2]string
 	c := &cable{h: perfect}
 	seed := uint64(1)
@@ -160,7 +164,7 @@ func startCable(words string) ([2]string, func() error, error) {
 			return out, nil, err
 		}
 		out[i] = "stream,server=off,addr.type=unix,addr.path=" + path
-		c.ends[i] = &end{wake: make(chan struct{}, 1)}
+		c.ends[i] = &end{wake: make(chan struct{}, 1), spare: spare}
 		ready.Add(1)
 		go func() {
 			x, err := l.Accept()
@@ -178,7 +182,7 @@ func startCable(words string) ([2]string, func() error, error) {
 	stop := func() error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		fmt.Printf("cable: %d packets passed, %d lost, %d damaged, %d made up\n", c.passed, c.lost, c.damaged, c.noisy)
+		fmt.Printf("cable: %d packets passed, %d lost, %d damaged, %d made up, %d too much for QEMU\n", c.passed, c.lost, c.damaged, c.noisy, c.ends[0].spared+c.ends[1].spared)
 		for i, e := range c.ends {
 			for _, b := range e.recent {
 				if crashed {
@@ -289,6 +293,10 @@ func (c *cable) treat(from int, b []byte) {
 
 // put hands a packet to the machine at this end, at the given time.
 func (e *end) put(b []byte, at time.Time) {
+	if e.spare && stumbles(b) {
+		e.spared++
+		return
+	}
 	if len(e.late) == 0 && time.Until(at) <= 0 {
 		e.send(b)
 		return
@@ -363,6 +371,30 @@ func look(b []byte) (p pieces, ok bool) {
 		return
 	}
 	return p, p.end <= len(b) && p.up+8 <= p.end
+}
+
+// stumbles tells whether a packet of IPv6 names more headers in between, and one of them
+// lies behind its end. QEMU 8.2 looks for it there in the cards that check packets, and
+// gives up ("iov_to_buf_full: Assertion `offset == 0' failed"): 7 of 60 runs ended that way.
+func stumbles(b []byte) bool {
+	if len(b) < 54 || b[12] != 0x86 || b[13] != 0xdd {
+		return false
+	}
+	b = append([]byte(nil), b...)
+	for len(b) < 60 { // the card makes it so long
+		b = append(b, 0)
+	}
+	at := 54
+	for next := b[20]; next == 0 || next == 43 || next == 44 || next == 50 || next == 51 || next == 60 || next == 135; {
+		if at > len(b) {
+			return true
+		}
+		if at+8 > len(b) {
+			return false
+		}
+		next, at = b[at], at+8+int(b[at+1])*8
+	}
+	return false
 }
 
 // order finds words for the cable itself.

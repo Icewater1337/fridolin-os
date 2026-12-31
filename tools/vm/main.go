@@ -151,7 +151,7 @@ func main() {
 	}
 	var second []string
 	if *line2 != "" || *peer != "" {
-		ends, f, err := startCable(*line2)
+		ends, f, err := startCable(*line2, strings.HasPrefix(*chip, "igb") || strings.HasPrefix(*chip, "e1000"))
 		if err != nil {
 			fail(err)
 		}
