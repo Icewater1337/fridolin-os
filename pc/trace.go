@@ -3,6 +3,7 @@ package pc
 import (
 	"bytes"
 	"fmt"
+	"strings"
 )
 
 // For whoever looks for a mistake: where a processor of a machine is, by the names that
@@ -62,11 +63,20 @@ func (m *Machine) programAt(r *Registers, at uint64) *program {
 			}
 			return string(b[:n])
 		}
+		// Every file also says how the file with its symbols is called: a driver has no
+		// functions for others, and its list may be out of memory.
+		if d := m.see(r, page+take(h[e+24+160:], 4), 28); d != nil && take(d[12:], 4) == 2 {
+			if n := text(take(d[20:], 4) + 24); n != "?" {
+				p.name = n[strings.LastIndexByte(n, '\\')+1:]
+			}
+		}
 		d := m.see(r, page+take(h[e+24+112:], 4), 40)
 		if d == nil || take(h[e+24+112:], 4) == 0 {
 			return p
 		}
-		p.name = text(take(d[12:], 4))
+		if n := text(take(d[12:], 4)); n != "?" {
+			p.name = n
+		}
 		n, funcs, names, numbers := take(d[24:], 4), page+take(d[28:], 4), page+take(d[32:], 4), page+take(d[36:], 4)
 		for i := range min(n, 20000) {
 			a, o := m.see(r, names+4*i, 4), m.see(r, numbers+2*i, 2)

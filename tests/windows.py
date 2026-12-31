@@ -106,8 +106,9 @@ def once(code, limit):
 
 
 def ask(code, limit=300):
-    """The same, but Windows may have more important things to do for some minutes."""
-    end = time.time() + 600
+    """The same, but Windows may have more important things to do: on its first day it
+    updates itself, and that has kept both processors busy for a quarter of an hour."""
+    end = time.time() + 1800
     while True:
         try:
             return once(code, limit)

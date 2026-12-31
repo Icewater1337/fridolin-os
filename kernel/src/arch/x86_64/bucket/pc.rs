@@ -78,6 +78,7 @@ pub struct Side {
     fresh: Var<bool>, // a message to leave, or a place for one
     clocks: [Clock; 4],
     calm: Var<u32>, // so many beats in a row found it asleep, and nothing else woke it
+    beat: Var<u64>, // when the last one was
 }
 /// Something the program has to know.
 #[derive(Clone, Copy)]
@@ -106,7 +107,8 @@ impl Alarm for Bell {
 /// A clock that rings again and again is a beat. A processor that sleeps, and that only its
 /// beat wakes, gets 64 of them in a second, as in any PC. Windows asks for 575, and leaves
 /// it at that while it has nothing to do. It looks at the time itself, so it misses nothing.
-/// Whatever else happens brings the full pace back.
+/// Whatever else happens brings the full pace back. Windows' newer kernels ask for each
+/// beat by itself, 500 times a second: that is a beat all the same.
 const CALM: u32 = 8;
 const SLOW: u64 = 15_625_000;
 
@@ -150,6 +152,7 @@ impl Side {
             fresh: Var::new(false),
             clocks: Default::default(),
             calm: Var::new(0),
+            beat: Var::new(0),
         };
         s.clean(true);
         s
@@ -609,8 +612,13 @@ impl Vcpu {
         if units() < c.next.get() {
             return self.clock_wait(i, 0);
         }
-        let calm = &self.side().calm;
-        calm.set(if self.life.get() == Life::Halted { calm.get().saturating_add(1) } else { 0 });
+        let Side { calm, beat, .. } = self.side();
+        let (sleeps, now) = (self.life.get() == Life::Halted, time::now());
+        if sleeps && calm.get() > CALM && c.set.get() & EVERY == 0 && now < beat.get() + SLOW {
+            return self.clock_wait(i, beat.get() + SLOW - now);
+        }
+        beat.set(now);
+        calm.set(if sleeps { calm.get().saturating_add(1) } else { 0 });
         if c.set.get() & DIRECT != 0 {
             self.takes(c.set.get() as usize >> 4 & 0xff, false);
         } else {

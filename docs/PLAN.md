@@ -462,7 +462,8 @@ one of GitHub's.
 - **A clock may not ring as often as it likes.** It rests for a hundred trips at least. And
   Windows asks for 575 beats a second and leaves it at that while it has nothing to do. A
   processor that sleeps, and that nothing but its beat wakes, gets 64 now, as in any PC. The
-  check `ticks` counts them.
+  newer Windows (26H2) asks for each beat by itself, 500 times a second; for a sleeping
+  processor that comes to the same 64. The check `ticks` counts both.
 - **Windows had no driver for the graphics card** until ours called itself an ordinary VGA
   card. The picture was there before, but Windows listed a device that it did not know.
 - **The clock with the battery forgot what it was set to** when the PC was switched off. Windows
