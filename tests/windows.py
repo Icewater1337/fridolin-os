@@ -6,8 +6,9 @@
 
 The parts, each a start of our system with the same disk: "install" from the ISO, "use":
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
-are switched off in the middle of work, "back": they come back by themselves. The ISO is Microsoft's trial; it
-is never part of anything that is given away. FOLDER gets pictures of the screen."""
+are switched off in the middle of work, "back": they come back by themselves; and only when
+asked for "usb": its drives come and go. The ISO is Microsoft's trial; it is never part of
+anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,7 +42,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 170, "use": 120, "plug": 130, "back": 70}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 120, "usb": 100, "plug": 130, "back": 70}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -438,6 +439,31 @@ def use():
     stop()
 
 
+def usb():
+    """Its two drives are taken away and given back all the time, while somebody asks them
+    whether they are there. A driver that is asked and stopped at once stood still for ever."""
+    pc("start", "win")
+    wait(40, "started")
+    logged_on()
+    ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', 'while (1) { [IO.DriveInfo]::GetDrives() | % IsReady }'")
+    done, end = 0, time.time() + 60 * int(os.environ.get("USB_MINUTES", 40))
+    while time.time() < end:
+        try:
+            said = once("$d = (Get-PnpDevice | ? Service -eq 'USBSTOR').InstanceId; $t = Get-Date; $n = 0; $said = @{}; "
+                        "while (((Get-Date) - $t).TotalSeconds -lt 60) { foreach ($i in $d) { pnputil /restart-device $i | Out-Null; $said[$LASTEXITCODE] += 1; $n += 1 } }; "
+                        "[string]$n + ' times, drives: ' + @($d).Count + ', answers: ' + (($said.GetEnumerator() | % { [string]$_.Name + ' x' + $_.Value }) -join ', ')", 900)
+        except OSError as e:
+            say("no answer:", e)
+            explain()
+            picture("usb")
+            check("drives that come and go", False, f"after {done} times")
+            return
+        say("     ", said)
+        done += int((said.split() or ["0"])[0])
+    check("drives that come and go", done > 50, f"{done} times")
+    stop()
+
+
 def writes():
     ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', '1..100000 | % { [IO.File]::WriteAllBytes(''C:\\file'' + ($_ % 300), (New-Object byte[] 300000)) }'")
     time.sleep(8)
@@ -481,7 +507,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])
