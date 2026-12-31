@@ -125,7 +125,7 @@ def explain():
     for _ in range(2):
         os.system("pkill -USR1 pc-machine")
         time.sleep(5.5)
-    print(pc("log", "win").stdout[-20000:], flush=True)
+    print(pc("log", "win").stdout[-40000:], flush=True)
 
 
 def write(line):

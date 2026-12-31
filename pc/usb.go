@@ -2,6 +2,7 @@ package pc
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -113,7 +114,26 @@ type usb struct {
 	slots [usbSlots + 1]usbSlot
 	in    [usbSockets]gadget
 	stop  chan chan struct{}
+
+	past struct { // what was rare, for somebody who looks for a mistake
+		mu sync.Mutex
+		l  [64]usbNote
+		n  int
+	}
 }
+type usbNote struct {
+	when            time.Time
+	what            byte // a command, or one of these
+	slot, end, code int
+	p               uint64
+}
+
+const (
+	noteBegin   = 100
+	noteSocket  = 101
+	noteRefused = 102
+)
+
 type usbRing struct {
 	at    uint64
 	cycle uint32
@@ -143,6 +163,7 @@ func (e *entry) kind() uint32 { return e.control >> 10 & 63 }
 
 func (m *Machine) addUSB() {
 	x := &usb{m: m, wake: make(chan struct{}, 1), stop: make(chan chan struct{})}
+	m.usb = x
 	news := func() {
 		for i := 1; i <= usbSlots; i++ {
 			x.ring[i].Or(1) // that is no end: "look at those that wait"
@@ -190,6 +211,7 @@ const (
 	highSpeed  = 3 << 10
 	hasChanged = 1 << 17
 	wasReset   = 1 << 21
+	isAwake    = 1 << 22
 	anyChange  = 0x7f << 17
 )
 
@@ -205,6 +227,7 @@ func (x *usb) begin() {
 		}
 	}
 	x.mu.Unlock()
+	x.note(usbNote{what: noteBegin})
 	x.commands = usbRing{}
 	x.slots = [usbSlots + 1]usbSlot{}
 	for i := range x.ring {
@@ -397,8 +420,16 @@ func (x *usb) socket(n int, w uint32) {
 		x.wakeUp()
 	}
 	if w&(1<<16) != 0 {
-		*p = *p&^(15<<5) | w&(15<<5)
+		was, is := *p>>5&15, w>>5&15
+		*p = *p&^(15<<5) | is<<5
+		if is == 0 && (was == 3 || was == 15) { // it is awake again, and that is told
+			*p |= isAwake
+			x.status |= usbSocket
+			x.ring[0].Or(1 << (n + 1))
+			x.wakeUp()
+		}
 	}
+	x.note(usbNote{what: noteSocket, slot: n + 1, p: uint64(w)})
 }
 
 // ---- the one who works ----
@@ -469,7 +500,8 @@ func (x *usb) serveAll() {
 			continue
 		}
 		for e := 1; e < 32; e++ {
-			if rung>>e&1 != 0 || rung&1 != 0 && s.ends[e].kind == 7 {
+			// What was stopped goes on when its bell rings, not when a key is pressed.
+			if rung>>e&1 != 0 || rung&1 != 0 && s.ends[e].kind == 7 && s.ends[e].state == 1 {
 				x.serve(n, e)
 			}
 		}
@@ -603,6 +635,7 @@ func (x *usb) obey() {
 			return
 		}
 		slot, code := x.one(&e)
+		x.note(usbNote{what: byte(e.kind()), slot: slot, end: int(e.control >> 16 & 31), code: code, p: e.p})
 		x.say(e.at, uint32(code)<<24, saidCommand<<10|uint32(slot)<<24)
 	}
 	x.ring[0].Or(1)
@@ -762,6 +795,7 @@ func (x *usb) serve(slot, end int) {
 		e.ring = r
 		x.report(slot, end, e, l, n, code)
 		if code != wentWell {
+			x.note(usbNote{what: noteRefused, slot: slot, end: end, code: code, p: l[0].at})
 			e.state = 2
 			x.show(slot, end)
 			return
@@ -887,4 +921,51 @@ func (x *usb) report(slot, end int, e *usbEnd, l []entry, n, code int) {
 		told = short || code != wentWell
 		x.say(t.at, uint32(want-done)|uint32(c)<<24, control)
 	}
+}
+
+func (x *usb) note(n usbNote) {
+	n.when = time.Now()
+	x.past.mu.Lock()
+	x.past.l[x.past.n%len(x.past.l)] = n
+	x.past.n++
+	x.past.mu.Unlock()
+}
+
+// USB says how the controller stands and what was asked of it lately. When Windows stands
+// still at one of its devices, this tells who waits for whom.
+func (m *Machine) USB() (said []string) {
+	x := m.usb
+	say := func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+	free := false
+	for i := 0; i < 50 && !free; i++ {
+		if free = x.turn.TryLock(); !free {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	x.mu.Lock()
+	say("USB: command %#x, status %#x, events %#x, read %#x until %#x, %d ring, later %v, sockets %x",
+		x.command, x.status, x.manage, x.read, x.until, x.ringing, x.later, x.sockets[:4])
+	x.mu.Unlock()
+	if !free {
+		say("USB: it is at work, for longer than 50 ms")
+	} else {
+		for n := range x.slots {
+			s := &x.slots[n]
+			for e := range s.ends {
+				if q := &s.ends[e]; q.state != 0 {
+					look := q.ring
+					t, waits := x.next(&look)
+					say("USB: device %d in socket %d, end %d of kind %d, state %d, at %#x, waits %v %#x", n, s.socket, e, q.kind, q.state, q.ring.at, waits, t.control)
+				}
+			}
+		}
+		x.turn.Unlock()
+	}
+	x.past.mu.Lock()
+	defer x.past.mu.Unlock()
+	for i := max(0, x.past.n-len(x.past.l)); i < x.past.n; i++ {
+		n := &x.past.l[i%len(x.past.l)]
+		say("USB: %.3f s ago: %d, device %d, end %d, answer %d, %#x", time.Since(n.when).Seconds(), n.what, n.slot, n.end, n.code, n.p)
+	}
+	return said
 }

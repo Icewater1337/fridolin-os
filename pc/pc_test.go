@@ -256,6 +256,56 @@ func TestUSB(t *testing.T) {
 		set(0x1038, events+16*seen|8)
 		set(0x103c, 0)
 	}
+	// An end that was stopped stays so until its bell rings, whatever happens at the device.
+	// Ours went on by itself with each key, while the driver took down what it had stopped.
+	const keys, pressed = 0x18000, 0x19000
+	m.store(0, in+4, 4, 1<<3|1)
+	m.store(0, in+0x80+4, 4, 8<<16|7<<3)
+	m.store(0, in+0x80+8, 8, keys|1)
+	order(in, configure<<10|slot<<24)
+	r := *a
+	r.at, r.n = keys, 0
+	state := func() uint64 { return m.load(0, own+3*32, 4) & 7 }
+	press := func(code byte) { m.Keyboard.Key(code, true); m.Keyboard.Key(code, false) }
+	r.put(pressed, 8, anOrder<<10|1<<5)
+	set(usbBells+4*uint64(slot), 3)
+	press(4)
+	if _, status, c := next(); status>>24 != wentWell || c>>16 != slot<<8|3 {
+		t.Fatalf("a key: %#x %#x", status, c)
+	}
+	for range 3 { // down was fetched; up, and what else there is
+		r.put(pressed, 8, anOrder<<10|1<<5)
+	}
+	set(usbBells+4*uint64(slot), 3)
+	next()
+	o.put(0, 0, stopEnd<<10|slot<<24|3<<16)
+	set(usbBells, 0)
+	if _, status, _ := next(); status>>24 != wasStop {
+		t.Fatalf("what waits when it is stopped: %#x", status)
+	}
+	if _, status, c := next(); status>>24 != wentWell || c>>10&63 != saidCommand || state() != 3 {
+		t.Fatalf("stopped: %#x %#x, state %d", status, c, state())
+	}
+	before := seen
+	press(5)
+	time.Sleep(30 * time.Millisecond)
+	if state() != 3 || m.load(0, events+16*before+12, 4)&1 == 1 {
+		t.Fatalf("a stopped end went on by itself, state %d", state())
+	}
+	set(usbBells+4*uint64(slot), 3)
+	if _, status, c := next(); status>>24 != wentWell || c>>16 != slot<<8|3 || state() != 1 {
+		t.Fatalf("after its bell: %#x %#x, state %d", status, c, state())
+	}
+	next() // the key let go
+	// A socket that slept says when it is awake.
+	set(0x440, 1<<9|1<<16|3<<5)
+	set(0x440, 1<<9|1<<16)
+	if p, _, c := next(); c>>10&63 != saidSocket || p>>24 != 1 || m.load(0, usbPlace+0x440, 4)&isAwake == 0 {
+		t.Fatalf("awake: %#x %#x", p, c)
+	}
+	if l := m.USB(); len(l) < 5 {
+		t.Errorf("it says little about itself: %q", l)
+	}
 }
 
 func TestDisk(t *testing.T) {
@@ -526,6 +576,7 @@ func TestHostile(t *testing.T) {
 		m.Card.Receive(content(r.Intn(3000)))
 		m.Keyboard.Key(4, true)
 		m.Pointer.Move(5, 5, 1, 0)
+		m.USB()
 	}
 }
 

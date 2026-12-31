@@ -110,7 +110,7 @@ func (h *hand) in(end int, p [][]byte) (int, bool) {
 func (h *hand) out(int, [][]byte) bool { return false }
 
 func handConfig(kind, protocol byte, report []byte, size byte) []byte {
-	return []byte{9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+	return []byte{9, 2, 34, 0, 1, 1, 0, 0x80, 50, // it cannot wake a computer that sleeps
 		9, 4, 0, 0, 1, 3, kind, protocol, 0,
 		9, 0x21, 0x11, 1, 0, 1, 0x22, byte(len(report)), byte(len(report) >> 8),
 		7, 5, 0x81, 3, size, 0, 7}
