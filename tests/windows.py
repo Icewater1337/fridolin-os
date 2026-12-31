@@ -322,9 +322,19 @@ def logged_on():
     for i in range(1000):
         if time.time() > end:
             break
+        # Behind them may be a restart of its own. Who switches it off before that comes back to them.
+        on = ask("$s = Get-ItemProperty HKLM:\\SYSTEM\\Setup; '' + $s.OOBEInProgress + $s.SystemSetupInProgress + ' ' + "
+                 "(Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State).ImageState")
+        if "1" in on and time.time() < end - 1800:
+            say("its setup goes on:", on)
+            picture(f"setup-{i:03d}", always=False)
+            time.sleep(60)
+            if i % 3 == 2:
+                go_on()
+            continue
         # The usual version has its pages in front of a desktop that is there already.
         if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True" and notepad(10):
-            say("the desktop")
+            say("the desktop", on)
             restarts()
             try:
                 why()
