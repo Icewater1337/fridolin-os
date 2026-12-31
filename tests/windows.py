@@ -47,7 +47,7 @@ def host(iso, folder, parts):
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
-               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
+               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} ENDS={os.environ.get('ENDS', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
         with open(f"{folder}/{part}.log", "w") as log:
@@ -589,44 +589,49 @@ def idle():
 
 
 def button():
-    """Does it switch itself off at one press of the button? And if somebody presses again while
-    it does? 26H2 stayed after that a few times: it had only signed out."""
-    end, n, count = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), 0, {}
+    """Does it switch itself off at one press of the button? 26H2 stayed now and then, with its lock
+    screen: "The attempt by user ... to restart/shutdown computer ... failed", said its log. The
+    pictures show what it does meanwhile. ENDS: it is told to end programs without asking anybody."""
+    end, n, took = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), 0, []
+    ends = os.environ.get("ENDS") == "1"
     pc("start", "win")
     wait(60, "started")
     while time.time() < end:
-        for gap in 0, 1, 4, 0, 9, 19:
-            n += 1
-            logged_on()
-            if n % 2:
-                writes()  # signing out takes longer then
-            began = time.time()
-            p = [subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
-            while time.time() < began + 280 and " on " in pc("ls").stdout:
-                if gap and time.time() > began + gap * len(p) and len(p) < 60 // gap:
-                    p.append(subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-                time.sleep(0.2)
-            took = time.time() - began
-            good = " off " in pc("ls").stdout
-            say(f"off {n}: pressed {len(p)} times, every {gap} s:", f"off after {took:.0f} s" if good else "IT STAYS")
-            count.setdefault(gap, []).append(round(took) if good else "stays")
-            if not good:
-                picture(f"stays-{n}")
-                explain()
-                try:
-                    say("what it says:", once("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 40 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }", 200))
-                except OSError as e:
-                    say("what it says:", e)
-                began = time.time()
-                say("once more:", pc("stop", "win").stderr, f"{time.time() - began:.0f} s", pc("ls").stdout)
-            for x in p:
-                x.wait()
-            if " on " in pc("ls").stdout:
-                pc("stop", "win", "--force")
-            pc("start", "win")
-            wait(60, "started")
-    say(count)
-    check("one press", "stays" not in count[0], *count[0])
+        n += 1
+        logged_on()
+        if ends and n == 1:
+            say("ends by itself:", ask("Get-ChildItem Registry::HKEY_USERS | ? { $_.Name -match 'S-1-5-21-[0-9-]+$' } | "
+                                       "% { Set-ItemProperty ($_.PSPath + '\\Control Panel\\Desktop') AutoEndTasks '1'; $_.Name }"))
+        if n % 2:
+            writes()  # signing out takes longer then
+        began, shots = time.time(), []
+        p = subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while time.time() < began + 280 and " on " in pc("ls").stdout:
+            t = round(time.time() - began)
+            shots.append((t, subprocess.run(["pc", "picture", "win"], capture_output=True).stdout))
+            time.sleep(3)
+        took.append(round(time.time() - began) if " off " in pc("ls").stdout else "stays")
+        say(f"off {n}: ends {ends}:", took[-1])
+        if took[-1] == "stays" or took[-1] > 100:
+            last = b""
+            for t, b in shots:
+                if b and b != last:
+                    print(f"\nPICTURE closing-{n}-{t:03d} {base64.b64encode(b).decode()}", flush=True)
+                last = b
+        if took[-1] == "stays":
+            picture(f"stays-{n}")
+            explain()
+            try:
+                say("what it says:", once("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 30 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }", 200))
+            except OSError as e:
+                say("what it says:", e)
+        p.wait()
+        if " on " in pc("ls").stdout:
+            pc("stop", "win", "--force")
+        pc("start", "win")
+        wait(60, "started")
+    say(*took)
+    check("one press", "stays" not in took, *took)
     stop()
 
 
