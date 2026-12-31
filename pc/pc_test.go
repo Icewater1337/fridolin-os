@@ -612,6 +612,30 @@ func TestHostile(t *testing.T) {
 }
 
 // The clock with the battery: what Windows sets counts on, also after the next start.
+func TestPowerButton(t *testing.T) {
+	m, _, _ := newPC(t)
+	b := &m.board
+	is := func(what string, rings bool, status uint64) {
+		t.Helper()
+		if l, s := b.lines.level[powerLine], b.powerGet(0, 2); l != rings || s != status {
+			t.Errorf("%s: it rings: %v, %#x", what, l, s)
+		}
+	}
+	if m.PressPower() {
+		t.Error("nobody listens yet")
+	}
+	is("before", false, 1<<8)
+	b.powerSet(0, 2, 1<<8) // a system that starts forgets what was, and then listens
+	b.powerSet(2, 2, 1<<8)
+	is("listens", false, 0)
+	if !m.PressPower() {
+		t.Error("now somebody does")
+	}
+	is("pressed", true, 1<<8)
+	b.powerSet(0, 2, 1<<8)
+	is("heard", false, 0)
+}
+
 func TestClock(t *testing.T) {
 	m, _, _ := newPC(t)
 	at := time.Date(2027, 1, 31, 12, 0, 0, 0, time.UTC)

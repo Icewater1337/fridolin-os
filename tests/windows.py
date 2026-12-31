@@ -7,9 +7,9 @@
 The parts, each a start of our system with the same disk: "install" from the ISO, "use":
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
-asked for "usb": its devices come and go, "idle": they fall asleep, "pulls": its plug is pulled
-over and over. The ISO is Microsoft's trial; it is never part of anything that is given away.
-FOLDER gets pictures of the screen."""
+asked for "usb": its devices come and go, "idle": they fall asleep, "button": how it
+switches itself off, "pulls": its plug is pulled over and over. The ISO is Microsoft's trial;
+it is never part of anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,7 +43,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "pulls": 290, "plug": 170, "back": 90}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "pulls": 290, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -578,6 +578,48 @@ def idle():
     stop()
 
 
+def button():
+    """Does it switch itself off at one press of the button? And if somebody presses again while
+    it does? 26H2 stayed after that a few times: it had only signed out."""
+    end, n, count = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), 0, {}
+    pc("start", "win")
+    wait(60, "started")
+    while time.time() < end:
+        for gap in 0, 1, 4, 0, 9, 19:
+            n += 1
+            logged_on()
+            if n % 2:
+                writes()  # signing out takes longer then
+            began = time.time()
+            p = [subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+            while time.time() < began + 280 and " on " in pc("ls").stdout:
+                if gap and time.time() > began + gap * len(p) and len(p) < 60 // gap:
+                    p.append(subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                time.sleep(0.2)
+            took = time.time() - began
+            good = " off " in pc("ls").stdout
+            say(f"off {n}: pressed {len(p)} times, every {gap} s:", f"off after {took:.0f} s" if good else "IT STAYS")
+            count.setdefault(gap, []).append(round(took) if good else "stays")
+            if not good:
+                picture(f"stays-{n}")
+                explain()
+                try:
+                    say("what it says:", once("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 40 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }", 200))
+                except OSError as e:
+                    say("what it says:", e)
+                began = time.time()
+                say("once more:", pc("stop", "win").stderr, f"{time.time() - began:.0f} s", pc("ls").stdout)
+            for x in p:
+                x.wait()
+            if " on " in pc("ls").stdout:
+                pc("stop", "win", "--force")
+            pc("start", "win")
+            wait(60, "started")
+    say(count)
+    check("one press", "stays" not in count[0], *count[0])
+    stop()
+
+
 def writes():
     ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', '1..100000 | % { [IO.File]::WriteAllBytes(''C:\\file'' + ($_ % 300), (New-Object byte[] 300000)) }'")
     time.sleep(8)
@@ -717,7 +759,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "pulls": pulls, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "pulls": pulls, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])

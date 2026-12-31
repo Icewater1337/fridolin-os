@@ -4,5 +4,5 @@ run    /usr/lib/fridolin-os/pcs
 user   pc
 folder /data/pc
 needs  data
-grace  150
+grace  310
 call   /data/pc/socket
