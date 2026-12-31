@@ -2,6 +2,7 @@ package pc
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -44,6 +45,7 @@ type Card struct {
 	phy    [32]uint16
 	pick   uint32 // the way over ports
 	round  int
+	lost   int
 	quiet  time.Time // no interrupt before
 	later  bool
 	room   *sync.Cond
@@ -263,6 +265,16 @@ func (c *Card) count(good, all, goodBytes, allBytes, n int) {
 	}
 }
 
+// State is for a look at a machine that seems to have no network.
+func (c *Card) State() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := func(at int) uint32 { return c.reg[at/4] }
+	ring := func(at int) string { return fmt.Sprintf("%d of %d until %d", r(at+0x10), r(at+8)/16, r(at+0x18)) }
+	return fmt.Sprintf("network card: control %#x, happened %#x of %#x, later %v; receives %#x at %s, sends %#x at %s; round %d, %d frames too many",
+		r(cardControl), r(cardCauses), r(cardMask), c.later, r(cardReceive), ring(cardIn), r(cardSend), ring(cardOut), c.round, c.lost)
+}
+
 func (c *Card) ring(at int) (from uint64, size uint32) {
 	return uint64(c.reg[at/4]) | uint64(c.reg[at/4+1])<<32, c.reg[at/4+2] / 16
 }
@@ -347,9 +359,14 @@ func (c *Card) sendOne(q int) bool {
 
 // Receive hands a frame to the machine. It waits a little for room; then the frame is
 // lost, as on any network.
-func (c *Card) Receive(p []byte) bool {
+func (c *Card) Receive(p []byte) (good bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer func() {
+		if !good {
+			c.lost++
+		}
+	}()
 	if len(p) < 60 {
 		p = append(append(make([]byte, 0, 60), p...), make([]byte, 60-len(p))...)
 	}

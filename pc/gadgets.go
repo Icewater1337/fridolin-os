@@ -3,6 +3,7 @@ package pc
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 )
@@ -81,6 +82,7 @@ type hand struct {
 	about about
 	queue [][]byte
 	last  []byte
+	wakes atomic.Bool // the machine wants to be told when it sleeps and is touched
 }
 
 func (h *hand) control(q [8]byte, out []byte) ([]byte, bool) {
@@ -94,6 +96,12 @@ func (h *hand) control(q [8]byte, out []byte) ([]byte, bool) {
 	}
 	if q[0] == 0x21 && (q[1] == 9 || q[1] == 10 || q[1] == 11) {
 		return nil, true // the lights on it, how often it repeats, its language
+	}
+	if q[0] == 0 && (q[1] == 1 || q[1] == 3) && q[2] == 1 {
+		h.wakes.Store(q[1] == 3)
+	}
+	if q[0] == 0x80 && q[1] == 0 && h.wakes.Load() {
+		return []byte{3, 0}, true
 	}
 	return h.about.answer(q)
 }
@@ -110,7 +118,7 @@ func (h *hand) in(end int, p [][]byte) (int, bool) {
 func (h *hand) out(int, [][]byte) bool { return false }
 
 func handConfig(kind, protocol byte, report []byte, size byte) []byte {
-	return []byte{9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+	return []byte{9, 2, 34, 0, 1, 1, 0, 0xa0, 50, // it can wake up by itself
 		9, 4, 0, 0, 1, 3, kind, protocol, 0,
 		9, 0x21, 0x11, 1, 0, 1, 0x22, byte(len(report)), byte(len(report) >> 8),
 		7, 5, 0x81, 3, size, 0, 7}
@@ -134,6 +142,7 @@ func (k *Keyboard) unplug() {
 	k.mu.Lock()
 	k.about = about{"Keyboard", 1, handConfig(1, 1, keyboardReport, 8), keyboardReport}
 	k.queue, k.down, k.last = nil, [8]byte{}, make([]byte, 8)
+	k.wakes.Store(false)
 	k.mu.Unlock()
 }
 
@@ -209,6 +218,7 @@ func (p *Pointer) unplug() {
 	p.mu.Lock()
 	p.about = about{"Pointer", 2, handConfig(0, 0, pointerReport, 8), pointerReport}
 	p.queue, p.last, p.buttons = nil, make([]byte, 6), 0
+	p.wakes.Store(false)
 	p.mu.Unlock()
 }
 

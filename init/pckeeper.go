@@ -179,6 +179,13 @@ func (k *pcKeeper) explain() {
 		r := k.last
 		k.asking.Unlock()
 		slices.SortFunc(l, func(a, b ask) int { return b.n - a.n })
+		for _, w := range k.machine.USB() {
+			k.Log("%s", w)
+		}
+		k.Log("%s", k.machine.Card.State())
+		if k.net != nil {
+			k.Log("%s", k.net.State())
+		}
 		for _, a := range l[:min(len(l), 16)] {
 			k.Log("%7d times %d: %#x %#x", a.n, a.what[0], a.what[1], a.what[2])
 		}

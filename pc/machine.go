@@ -164,6 +164,7 @@ type Machine struct {
 	bus           bus
 	board         board
 
+	usb      *usb
 	Keyboard *Keyboard
 	Pointer  *Pointer
 	Screen   *Screen

@@ -62,8 +62,9 @@ func (k *pcKeeper) listen(line io.ReadWriteCloser) *mux {
 			s.Write([]byte{0})
 			k.watch(s)
 		case "button":
-			k.machine.PressPower()
-			s.Write([]byte{0})
+			if k.machine.PressPower() {
+				s.Write([]byte{0})
+			}
 		case "connect":
 			if k.net.Connect(uint16(w.Port), s, func() { s.Write([]byte{0}) }) != nil {
 				s.Close()

@@ -3,6 +3,7 @@ package pc
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/netip"
@@ -28,6 +29,17 @@ type Net struct {
 	next  uint16 // our own ports, towards the machine
 	id    uint16
 	queue chan []byte
+
+	came, went, asked atomic.Int64 // frames, and questions for its address
+	here              atomic.Bool  // it uses the address
+}
+
+// State is for a look at a machine that seems to have no network.
+func (n *Net) State() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return fmt.Sprintf("network: %d frames from it, %d to it, %d wait; it asked %d times for its address, uses it: %v; %d connections, %d other ways",
+		n.came.Load(), n.went.Load(), len(n.queue), n.asked.Load(), n.here.Load(), len(n.conns), len(n.dgram))
 }
 
 // Outside is where the connections go.
@@ -68,6 +80,7 @@ func NewNet(give func([]byte) bool, out Outside, log func(string, ...any)) *Net 
 	n := &Net{Give: give, Outside: out, Log: log, conns: map[flow]*conn{}, dgram: map[flow]*datagrams{}, next: 40000, queue: make(chan []byte, 512)}
 	go func() {
 		for f := range n.queue {
+			n.went.Add(1)
 			n.Give(f)
 		}
 	}()
@@ -82,6 +95,7 @@ func (n *Net) Take(f []byte, checked bool) {
 	if len(f) < 14 {
 		return
 	}
+	n.came.Add(1)
 	n.mu.Lock()
 	copy(n.card[:], f[6:12])
 	n.mu.Unlock()
@@ -108,6 +122,9 @@ func (n *Net) Take(f []byte, checked bool) {
 		}
 		to := [4]byte(p[16:20])
 		body := p[head:size]
+		if [4]byte(p[12:16]) == machineAt && !n.here.Swap(true) {
+			n.Log("it is in its network")
+		}
 		switch p[9] {
 		case 1:
 			if to == routerAt && len(body) >= 8 && body[0] == 8 {
@@ -368,6 +385,10 @@ func (n *Net) address(b []byte) {
 			kind = o[2]
 		}
 		o = o[2+int(o[1]):]
+	}
+	n.asked.Add(1)
+	if kind == 1 || kind == 3 && be.Uint32(b[12:]) == 0 {
+		n.here.Store(false) // it has none so far
 	}
 	answer := map[byte]byte{1: 2, 3: 5, 8: 5}[kind]
 	if answer == 0 {

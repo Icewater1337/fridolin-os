@@ -284,14 +284,17 @@ func (b *board) powerSet(at uint64, size int, v uint64) {
 	}
 }
 
-// PressPower is what a short press on the button does: the system in there decides.
-func (m *Machine) PressPower() {
+// PressPower is what a short press on the button does: the system in there decides. It says
+// whether that is listening already.
+func (m *Machine) PressPower() bool {
 	b := &m.board
 	b.mu.Lock()
 	b.status |= 1 << 8
 	level := b.status&b.enable != 0
+	heard := b.enable>>8&1 != 0
 	b.mu.Unlock()
 	b.lines.pull(powerLine, level)
+	return heard
 }
 
 // ---- a serial port that only talks ----

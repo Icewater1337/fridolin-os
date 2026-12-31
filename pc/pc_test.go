@@ -235,6 +235,108 @@ func TestUSB(t *testing.T) {
 	set(0x1038, events+16*(seen+1)|8)
 	set(0x103c, 0)
 	heard(3, "one is left")
+	// Whoever rings can go on for a beat before it is interrupted.
+	seen += 2
+	set(0x1038, events+16*seen|8)
+	set(0x103c, 0)
+	k.mu.Lock()
+	k.heard = nil
+	k.mu.Unlock()
+	for i := range 20 {
+		ring()
+		back := time.Now()
+		k.mu.Lock()
+		early := len(k.heard) > i && time.Since(back) < usbBeat/2
+		k.mu.Unlock()
+		if early {
+			t.Fatal("the interrupt is there before the bell has gone quiet")
+		}
+		heard(i+1, "a beat later")
+		seen++
+		set(0x1038, events+16*seen|8)
+		set(0x103c, 0)
+	}
+	// An end that was stopped stays so until its bell rings, whatever happens at the device.
+	// Ours went on by itself with each key, while the driver took down what it had stopped.
+	const keys, pressed = 0x18000, 0x19000
+	m.store(0, in+4, 4, 1<<3|1)
+	m.store(0, in+0x80+4, 4, 8<<16|7<<3)
+	m.store(0, in+0x80+8, 8, keys|1)
+	order(in, configure<<10|slot<<24)
+	r := *a
+	r.at, r.n = keys, 0
+	state := func() uint64 { return m.load(0, own+3*32, 4) & 7 }
+	press := func(code byte) { m.Keyboard.Key(code, true); m.Keyboard.Key(code, false) }
+	r.put(pressed, 8, anOrder<<10|1<<5)
+	set(usbBells+4*uint64(slot), 3)
+	press(4)
+	if _, status, c := next(); status>>24 != wentWell || c>>16 != slot<<8|3 {
+		t.Fatalf("a key: %#x %#x", status, c)
+	}
+	for range 3 { // down was fetched; up, and what else there is
+		r.put(pressed, 8, anOrder<<10|1<<5)
+	}
+	set(usbBells+4*uint64(slot), 3)
+	next()
+	o.put(0, 0, stopEnd<<10|slot<<24|3<<16)
+	set(usbBells, 0)
+	if _, status, _ := next(); status>>24 != wasStop {
+		t.Fatalf("what waits when it is stopped: %#x", status)
+	}
+	if _, status, c := next(); status>>24 != wentWell || c>>10&63 != saidCommand || state() != 3 {
+		t.Fatalf("stopped: %#x %#x, state %d", status, c, state())
+	}
+	before := seen
+	press(5)
+	time.Sleep(30 * time.Millisecond)
+	if state() != 3 || m.load(0, events+16*before+12, 4)&1 == 1 {
+		t.Fatalf("a stopped end went on by itself, state %d", state())
+	}
+	set(usbBells+4*uint64(slot), 3)
+	if _, status, c := next(); status>>24 != wentWell || c>>16 != slot<<8|3 || state() != 1 {
+		t.Fatalf("after its bell: %#x %#x, state %d", status, c, state())
+	}
+	next() // the key let go
+	// It sleeps, somebody touches it, it wakes up, and nothing is lost. Before the machine
+	// wants to hear of that it goes on sleeping.
+	stands := func() uint64 { return m.load(0, usbPlace+0x440, 4) >> 5 & 15 }
+	told := func(want uint64, why string) {
+		t.Helper()
+		if p, _, c := next(); c>>10&63 != saidSocket || p>>24 != 1 || stands() != want || m.load(0, usbPlace+0x440, 4)&hasMoved == 0 {
+			t.Fatalf("%s: %#x %#x, stands at %d", why, p, c, stands())
+		}
+		set(0x440, 1<<9|hasMoved)
+	}
+	order(0, stopEnd<<10|slot<<24|3<<16)
+	set(0x440, 1<<9|1<<16|asleep<<5)
+	press(6)
+	time.Sleep(20 * time.Millisecond)
+	if stands() != asleep {
+		t.Fatalf("it woke up although nobody wanted that: %d", stands())
+	}
+	m.Keyboard.control([8]byte{0, 3, 1}, nil)
+	if b, _ := m.Keyboard.control([8]byte{0x80, 0, 0, 0, 0, 0, 2}, nil); len(b) != 2 || b[0] != 3 {
+		t.Errorf("its state: %x", b)
+	}
+	press(7)
+	told(wakes, "touched")
+	set(0x440, 1<<9|1<<16)
+	told(0, "awake")
+	for range 4 {
+		r.put(pressed, 8, anOrder<<10|1<<5)
+	}
+	set(usbBells+4*uint64(slot), 3)
+	for range 4 { // two keys, down and up
+		if _, status, c := next(); status>>24 != wentWell || c>>16 != slot<<8|3 {
+			t.Fatalf("what happened while it slept: %#x %#x", status, c)
+		}
+	}
+	if state() != 1 || m.load(0, pressed+2, 1) != 0 {
+		t.Errorf("after it woke up: state %d", state())
+	}
+	if l := m.USB(); len(l) < 5 {
+		t.Errorf("it says little about itself: %q", l)
+	}
 }
 
 func TestDisk(t *testing.T) {
@@ -326,6 +428,20 @@ func TestCard(t *testing.T) {
 	if x := get(cardCauses); x&causeLink == 0 {
 		t.Fatalf("no word of the cable: %#x", x)
 	}
+	// Who looks without an interrupt neither takes something away nor masks the card. With one,
+	// it is answered. (Intel's data sheet, 10.2.4.1)
+	set(cardAuto, 1<<2|1<<7)
+	set(0x18, 1<<27)
+	set(cardMask, 1<<7)
+	set(cardCause, 1<<2)
+	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != 1<<2|causeOther || b != a || mask != 1<<7 {
+		t.Fatalf("a look without an interrupt: %#x, then %#x, mask %#x", a, b, mask)
+	}
+	set(cardCause, 1<<7)
+	if a, b, mask := get(cardCauses), get(cardCauses), get(cardMask); a != causeAny|1<<7|1<<2|causeOther || b != 0 || mask != 0 {
+		t.Fatalf("a look with one: %#x, then %#x, mask %#x", a, b, mask)
+	}
+	set(0x18, 0)
 	const in, buffer = 0x10000, 0x20000
 	m.store(0, in, 8, buffer)
 	set(cardIn, in)
@@ -337,6 +453,24 @@ func TestCard(t *testing.T) {
 	}
 	if n, b := get(0x4074), get(0x4088); n != 1 || b != 1000 || get(0x4074) != 0 {
 		t.Fatalf("counted %d packets and %d bytes", n, b)
+	}
+	// It has room for eight. When half of it is used up, and when nothing is left, the driver
+	// has to hear of it: one that has no room any more will hear nothing else.
+	for i := range 8 {
+		m.store(0, in+16*uint64(i), 8, buffer)
+	}
+	get(cardCauses)
+	for i := range 6 {
+		m.Card.Receive(content(100))
+		if x := get(cardCauses); x&causeCame == 0 || (x&causeFew != 0) != (i == 1) {
+			t.Fatalf("frame %d: %#x", i, x)
+		}
+	}
+	if m.Card.Receive(content(100)) {
+		t.Fatal("a frame came where there is no room")
+	}
+	if x := get(cardCauses); x&(causeFew|causeLost|causeOther|causeCame) != causeFew|causeLost|causeOther || get(0x4010) != 1 || get(0x40a0) != 1 {
+		t.Fatalf("no word of a lost frame: %#x", x)
 	}
 }
 
@@ -505,10 +639,35 @@ func TestHostile(t *testing.T) {
 		m.Card.Receive(content(r.Intn(3000)))
 		m.Keyboard.Key(4, true)
 		m.Pointer.Move(5, 5, 1, 0)
+		m.USB()
 	}
 }
 
 // The clock with the battery: what Windows sets counts on, also after the next start.
+func TestPowerButton(t *testing.T) {
+	m, _, _ := newPC(t)
+	b := &m.board
+	is := func(what string, rings bool, status uint64) {
+		t.Helper()
+		if l, s := b.lines.level[powerLine], b.powerGet(0, 2); l != rings || s != status {
+			t.Errorf("%s: it rings: %v, %#x", what, l, s)
+		}
+	}
+	if m.PressPower() {
+		t.Error("nobody listens yet")
+	}
+	is("before", false, 1<<8)
+	b.powerSet(0, 2, 1<<8) // a system that starts forgets what was, and then listens
+	b.powerSet(2, 2, 1<<8)
+	is("listens", false, 0)
+	if !m.PressPower() {
+		t.Error("now somebody does")
+	}
+	is("pressed", true, 1<<8)
+	b.powerSet(0, 2, 1<<8)
+	is("heard", false, 0)
+}
+
 func TestClock(t *testing.T) {
 	m, _, _ := newPC(t)
 	at := time.Date(2027, 1, 31, 12, 0, 0, 0, time.UTC)

@@ -15,6 +15,7 @@ boot            40   echo BOOT PASS
 shell           90   /tests/shell.sh
 image           60   python3 /tests/image.py
 calls          120   python3 /tests/calls.py
+calls-slowly    45   kernel:slow=100000 python3 /tests/calls.py
 many           250   cpus=4 python3 /tests/many.py 3
 many-numbers   250   cpus=4 kernel:numbers=66 python3 /tests/many.py 3
 chance          90   python3 /tests/chance.py
@@ -24,6 +25,7 @@ cuts           @CUTTIME@ cutdisk kernel:trim=0 python3 /tests/cuts.py @CUTS@
 ends            60   cpus=4 disk python3 /tests/ends.py
 volumes        150   cutdisk kernel:trim=0 python3 /tests/volumes.py 30
 pieces         150   disk kernel:trim=0 python3 /tests/pieces.py 30
+killed         150   cpus=4 disk python3 /tests/killed.py 30
 damage         150   cutdisk python3 /tests/damage.py 60
 sealed         120   cpus=4 disk python3 /tests/sealed.py
 big            200   disk mem=1G /tests/big.sh

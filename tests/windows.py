@@ -7,9 +7,10 @@
 The parts, each a start of our system with the same disk: "install" from the ISO, "use":
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
-asked for "usb": its devices come and go, "idle": they fall asleep. The ISO is Microsoft's trial; it is never part of
-anything that is given away. FOLDER gets pictures of the screen."""
-import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time
+asked for "usb": its devices come and go, "idle": they fall asleep, "button": how it
+switches itself off, "pulls": its plug is pulled over and over, "starts": it is started so. The ISO is Microsoft's trial;
+it is never part of anything that is given away. FOLDER gets pictures of the screen."""
+import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOM = 48 << 30
@@ -42,11 +43,11 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "plug": 170, "back": 90}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
-               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
+               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} ENDS={os.environ.get('ENDS', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good = False
         with open(f"{folder}/{part}.log", "w") as log:
@@ -146,7 +147,7 @@ def helper():
     """On its way through the updates 26H2 leaves out our helper now and then, or forgets that it
     has to start it. So a person's hands do it once more, as an administrator."""
     say("the helper once more")
-    pc("type", "win", "esc", "win+r")
+    pc("type", "win", "win+r")  # no "esc" before: should it start just now, that opens the firmware's setup
     time.sleep(10)
     pc("type", "win", "c", "m", "d", "ctrl+shift+enter")
     time.sleep(30)
@@ -321,9 +322,19 @@ def logged_on():
     for i in range(1000):
         if time.time() > end:
             break
+        # Behind them may be a restart of its own. Who switches it off before that comes back to them.
+        on = ask("$s = Get-ItemProperty HKLM:\\SYSTEM\\Setup; '' + $s.OOBEInProgress + $s.SystemSetupInProgress + ' ' + "
+                 "(Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State).ImageState")
+        if "1" in on and time.time() < end - 1800:
+            say("its setup goes on:", on)
+            picture(f"setup-{i:03d}", always=False)
+            time.sleep(60)
+            if i % 3 == 2:
+                go_on()
+            continue
         # The usual version has its pages in front of a desktop that is there already.
         if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True" and notepad(10):
-            say("the desktop")
+            say("the desktop", on)
             restarts()
             try:
                 why()
@@ -372,6 +383,13 @@ def stop():
         if i == 0:
             say("it is not off yet:", p.stdout + p.stderr)
         picture(f"off-{i:02d}", always=i == 0)
+        if i == 24:  # once it had left its desktop and stayed at the clock with the picture
+            explain()
+            try:
+                say("what it says:", once("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 40 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }", 200))
+            except OSError as e:
+                say("what it says:", e)
+            say("the button once more:", pc("stop", "win").stderr)
         time.sleep(15)
     check("the power button", " off " in pc("ls").stdout, f"{time.time() - began:.0f} s", p.stdout + p.stderr)
 
@@ -418,7 +436,7 @@ def disk():
 
 def notepad(patience):
     """Opens it as a person does, and says whether that worked."""
-    pc("type", "win", "esc", "win+r")
+    pc("type", "win", "win+r")  # no "esc" before: should it start just now, that opens the firmware's setup
     time.sleep(patience)
     pc("type", "win", *"notepad", "enter")
     time.sleep(15 + patience)
@@ -544,6 +562,7 @@ def idle():
     time.sleep(60)
     wait(60, "again")
     end, told, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 40)), 0, 0
+    woke = tries = 0
     while time.time() < end:
         n += 1
         for i in range(4):
@@ -557,12 +576,62 @@ def idle():
                 explain()
                 picture("idle")
                 return check("a pointer that sleeps", False, f"after {n} times")
-        if time.time() > told + 300:
+        if time.time() > told + 240:
             told = time.time()
-            say(n, "times")
             explain()
+            time.sleep(25)
+            woke += notepad(10)
+            tries += 1
+            say(n, "times, and", woke, "of", tries, "times it heard the keys after that")
     check("a pointer that sleeps", True, f"{n} times")
-    keyboard()
+    check("keys that wake it up", woke == tries, f"{woke} of {tries}")
+    stop()
+
+
+def button():
+    """Does it switch itself off at one press of the button? 26H2 stayed now and then, with its lock
+    screen: "The attempt by user ... to restart/shutdown computer ... failed", said its log. The
+    pictures show what it does meanwhile. ENDS: it is told to end programs without asking anybody."""
+    end, n, took = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), 0, []
+    ends = os.environ.get("ENDS") == "1"
+    pc("start", "win")
+    wait(60, "started")
+    while time.time() < end:
+        n += 1
+        logged_on()
+        if ends and n == 1:
+            say("ends by itself:", ask("Get-ChildItem Registry::HKEY_USERS | ? { $_.Name -match 'S-1-5-21-[0-9-]+$' } | "
+                                       "% { Set-ItemProperty ($_.PSPath + '\\Control Panel\\Desktop') AutoEndTasks '1'; $_.Name }"))
+        if n % 2:
+            writes()  # signing out takes longer then
+        began, shots = time.time(), []
+        p = subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while time.time() < began + 280 and " on " in pc("ls").stdout:
+            t = round(time.time() - began)
+            shots.append((t, subprocess.run(["pc", "picture", "win"], capture_output=True).stdout))
+            time.sleep(3)
+        took.append(round(time.time() - began) if " off " in pc("ls").stdout else "stays")
+        say(f"off {n}: ends {ends}:", took[-1])
+        if took[-1] == "stays" or took[-1] > 100:
+            last = b""
+            for t, b in shots:
+                if b and b != last:
+                    print(f"\nPICTURE closing-{n}-{t:03d} {base64.b64encode(b).decode()}", flush=True)
+                last = b
+        if took[-1] == "stays":
+            picture(f"stays-{n}")
+            explain()
+            try:
+                say("what it says:", once("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 30 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }", 200))
+            except OSError as e:
+                say("what it says:", e)
+        p.wait()
+        if " on " in pc("ls").stdout:
+            pc("stop", "win", "--force")
+        pc("start", "win")
+        wait(60, "started")
+    say(*took)
+    check("one press", "stays" not in took, *took)
     stop()
 
 
@@ -572,7 +641,12 @@ def writes():
 
 
 def whole():
-    said = ask("chkdsk C: /scan", 900)
+    for _ in range(4):  # it wants a copy of the moment for that, and soon after a start there is none
+        said = ask("chkdsk C: /scan", 900)
+        if "snapshot" not in said:
+            break
+        say("no copy to look at yet")
+        time.sleep(90)
     check("its disk", "found no problems" in said, "" if "found no problems" in said else said[-800:])
 
 
@@ -592,6 +666,152 @@ def plug():
     os.system("sleep 1; echo b > /proc/sysrq-trigger")  # nothing is told, nobody is waited for
 
 
+REPAIR = [32, 103, 178]  # the blue of "Automatic Repair couldn't repair your PC"
+
+
+def corner():
+    """The colour of the screen's first point. No filter of a PNG changes that one."""
+    b = subprocess.run(["pc", "picture", "win"], capture_output=True).stdout
+    data, i = b"", 8
+    while i + 8 <= len(b):
+        n = int.from_bytes(b[i:i + 4], "big")
+        if b[i + 4:i + 8] == b"IDAT":
+            data += b[i + 8:i + 8 + n]
+        i += 12 + n
+    return list(zlib.decompressobj().decompress(data, 4)[1:]) if data else None
+
+
+def returns(name, minutes=50):
+    """Is it there again? "here", "repair": it offers that instead, "off", or "late"."""
+    begin = shown = time.time()
+    help = begin + 900
+    while time.time() < begin + 60 * minutes:
+        try:
+            if once("'here'", 30) == "here":
+                say(name, "here after", round(time.time() - begin), "s")
+                return "here"
+        except OSError:
+            pass
+        if " on " not in pc("ls").stdout:
+            return "off"
+        if corner() == REPAIR:
+            time.sleep(5)
+            picture(name + "-repair")
+            return "repair"
+        if time.time() > shown + 15:
+            shown = time.time()
+            picture(f"{name}-{int(shown - begin):04d}", always=False)
+        if time.time() > help:
+            help = time.time() + 900
+            helper()
+        time.sleep(5)
+    picture(name + "-late")
+    return "late"
+
+
+def starts():
+    """It is started over and over, and each time it has to be in its network soon. Once, after
+    more than fifty starts, it was not: it had asked for its address and got none, it seems."""
+    pc("start", "win")
+    wait(60, "started")
+    logged_on()
+    # Else it would offer to repair itself: a start that ends that early is a bad one to it.
+    say(ask("bcdedit /set '{current}' recoveryenabled no; bcdedit /set '{current}' bootstatuspolicy ignoreallfailures"))
+    stop()  # only then is that on the disk for sure
+    pc("start", "win")
+    say(returns("told"))
+    end, took, odd, repairs = time.time() + 60 * int(os.environ.get("START_MINUTES", 200)), [], [], 0
+    word = lambda: ([l for l in pc("log", "win").stdout.splitlines() if "it is in its network" in l] or [""])[-1]
+    while time.time() < end:
+        time.sleep((0, 7, 25)[len(took) % 3])
+        before = word()
+        pc("stop", "win", "--force")
+        pc("start", "win")
+        began = time.time()
+        while time.time() < began + 400 and word() == before and corner() != REPAIR:
+            time.sleep(1)
+        if corner() == REPAIR:
+            repairs += 1  # that is no Windows, and not what we look for here
+            say("a repair instead")
+            continue
+        took.append(round(time.time() - began))
+        if len(took) % 10 == 0:
+            say(len(took), "starts, seconds until it was in its network:", *took[-10:])
+        if word() != before:
+            continue
+        odd.append(len(took))
+        say("ODD start", len(took))
+        picture(f"start{len(took)}")
+        explain()
+        how = returns(f"start{len(took)}", 20)
+        say("then:", how, word() != before)
+        explain()
+        if how != "here":
+            pc("stop", "win", "--force")
+            pc("start", "win")
+            say("and then:", returns(f"start{len(took)}-again"))
+        say(ask(f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{time.time() - began + 60:.0f})}} -ErrorAction 0 | sort TimeCreated | select -First 150 | "
+                "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Level + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }"))
+    say("all:", *sorted(took), "and", repairs, "repairs")
+    say(returns("the last"))
+    whole()
+    check("each time in its network", not odd, f"{len(took)} starts", *odd)
+    stop()
+
+
+def tells():
+    """What it knows about its last start and its last end, and whether updates are half done."""
+    say(ask("Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime} -ErrorAction 0 | "
+            "? { $_.ProviderName -match 'Kernel-Boot|Ntfs|EventLog|disk|stornvme|Kernel-Power|BugCheck' -and $_.Level -le 4 } | sort TimeCreated | select -First 25 | "
+            "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }; "
+            "'half done: ' + (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending') + ' ' + (Test-Path C:\\Windows\\WinSxS\\pending.xml) + ' ' + "
+            "(Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired'); "
+            "Get-Content C:\\Windows\\System32\\LogFiles\\Srt\\SrtTrail.txt -ErrorAction 0"))
+
+
+def pulls():
+    """The PC's plug is pulled over and over, each time at another moment, and it has to be there
+    again. Once it offered to repair itself instead. Whoever goes on from there as a person would,
+    sees whether that was needed; then it tells what it had found."""
+    pc("start", "win")
+    wait(60, "started")
+    end, n, odd = time.time() + 60 * int(os.environ.get("PULL_MINUTES", 140)), 0, []
+    while time.time() < end:
+        n += 1
+        tells()
+        # Two starts in a row that end early are a reason for a repair by Windows' own rules.
+        time.sleep(150)
+        if n % 3:
+            writes()
+        time.sleep((0, 3, 20, 55, 90)[n % 5])
+        say("pulled", n, pc("stop", "win", "--force").stderr)
+        pc("start", "win")
+        how = returns(f"pull{n}")
+        for i in range(3):
+            if how == "here":
+                break
+            odd.append(f"{n}: {how}")
+            say("ODD", odd[-1])
+            if how == "repair" and i == 0:
+                # "Advanced options", and there the first thing is "Continue".
+                pc("type", "win", "tab", "enter")
+                time.sleep(10)
+                picture(f"pull{n}-options")
+                pc("type", "win", "enter")
+            else:
+                explain()
+                pc("stop", "win", "--force")
+                pc("start", "win")
+            how = returns(f"pull{n}-{i}")
+        if how != "here":
+            check("it is there again", False, f"after {n} times:", *odd)
+            return
+        whole()
+    tells()
+    check("each time by itself", not odd, f"{n} times", *odd)
+    stop()
+
+
 def back():
     """After that everything comes back by itself."""
     wait(60, "back")
@@ -609,7 +829,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])

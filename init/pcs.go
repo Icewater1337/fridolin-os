@@ -47,8 +47,9 @@ const (
 	pcRoom      = 64 << 10         // of each, in each direction: 64 MB for all of them
 	pcAnswers   = 10 * time.Second // so long a keeper has to say yes
 	pcMostFiles = 1 << 40
-	pcTight     = 10 // gigabytes: from here on the free room is mentioned
-	pcOffWithin = 2 * time.Minute
+	pcTight     = 10              // gigabytes: from here on the free room is mentioned
+	pcOffWithin = 5 * time.Minute // a Windows with updates at its end takes minutes
+	pcListens   = 2 * time.Minute // one that starts does not hear the power button yet
 )
 
 // pcPlan is what stays of a PC.
@@ -944,16 +945,24 @@ func (p *pcOne) end(force, all bool) error {
 		return nil
 	}
 	if !force {
-		for wait := pcOffWithin; wait > 0; wait -= 20 * time.Second {
-			go func() { // the keeper may be deaf
-				if s, err := r.ask(pcWish{Do: "button"}); err == nil {
-					s.Close()
-				}
-			}()
+		// One press, as a person does it, as soon as a system in there listens. A second one while
+		// Windows is at its end already may disturb it. After half of the time it is worth a try.
+		var asking, heard atomic.Bool
+		const beat = 5 * time.Second
+		for t := time.Duration(0); t < pcOffWithin && (heard.Load() || t < pcListens); t += beat {
+			if (!heard.Load() || t == pcOffWithin/2) && !asking.Swap(true) {
+				go func() { // the keeper may be deaf
+					defer asking.Store(false)
+					if s, err := r.ask(pcWish{Do: "button"}); err == nil {
+						heard.Store(true)
+						s.Close()
+					}
+				}()
+			}
 			select {
 			case <-r.ended:
 				return nil
-			case <-time.After(20 * time.Second):
+			case <-time.After(beat):
 			}
 		}
 		if !all {
