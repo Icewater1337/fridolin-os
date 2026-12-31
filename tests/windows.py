@@ -7,7 +7,7 @@
 The parts, each a start of our system with the same disk: "install" from the ISO, "use":
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
-asked for "usb": its drives come and go. The ISO is Microsoft's trial; it is never part of
+asked for "usb": its devices come and go, "idle": they fall asleep. The ISO is Microsoft's trial; it is never part of
 anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time
 
@@ -42,7 +42,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "plug": 170, "back": 90}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -532,6 +532,40 @@ def usb():
     stop()
 
 
+def idle():
+    """Windows is told to let the keyboard and the pointer sleep as soon as nobody uses them, and
+    then somebody does, over and over. It stops their ends for that, and wakes them up again."""
+    pc("start", "win")
+    wait(60, "started")
+    logged_on()
+    say("told", ask("$k = Get-ChildItem HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\USB -Recurse -ErrorAction 0 | ? { $_.PSChildName -eq 'Device Parameters' -and $_.Name -match 'VID_1B36&PID_000[12]' }; "
+                    "foreach ($i in $k) { foreach ($n in 'EnhancedPowerManagementEnabled', 'SelectiveSuspendEnabled', 'AllowIdleIrpInD3', 'DeviceSelectiveSuspended') { Set-ItemProperty -LiteralPath $i.PSPath -Name $n -Value 1 -Type DWord } }; @($k).Count"))
+    ask("Restart-Computer -Force")
+    time.sleep(60)
+    wait(60, "again")
+    end, told, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 40)), 0, 0
+    while time.time() < end:
+        n += 1
+        for i in range(4):
+            pc("type", "win", "esc" if n % 2 else "shift", f"point:{15000 + n * 37 % 9000},{9000 + (n + i) * 53 % 9000}")
+        time.sleep(1 + n % 11)
+        if n % 10 == 0:
+            try:
+                once("'here'", 200)
+            except OSError as e:
+                say("no answer:", e)
+                explain()
+                picture("idle")
+                return check("a pointer that sleeps", False, f"after {n} times")
+        if time.time() > told + 300:
+            told = time.time()
+            say(n, "times")
+            explain()
+    check("a pointer that sleeps", True, f"{n} times")
+    keyboard()
+    stop()
+
+
 def writes():
     ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', '1..100000 | % { [IO.File]::WriteAllBytes(''C:\\file'' + ($_ % 300), (New-Object byte[] 300000)) }'")
     time.sleep(8)
@@ -575,7 +609,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])
