@@ -636,7 +636,12 @@ def writes():
 
 
 def whole():
-    said = ask("chkdsk C: /scan", 900)
+    for _ in range(4):  # it wants a copy of the moment for that, and soon after a start there is none
+        said = ask("chkdsk C: /scan", 900)
+        if "snapshot" not in said:
+            break
+        say("no copy to look at yet")
+        time.sleep(90)
     check("its disk", "found no problems" in said, "" if "found no problems" in said else said[-800:])
 
 
