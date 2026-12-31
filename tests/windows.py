@@ -142,6 +142,14 @@ def inside():
     write("dir c:\\agent.ps1 c:\\windows\\setup\\scripts & schtasks /query /tn agent & netstat -an | findstr 8000 & ipconfig & ping -n 2 10.77.0.1")
     time.sleep(40)
     picture("inside")
+    # Does its firewall keep us out, which was off once?
+    write("cls & netsh advfirewall show allprofiles state & netsh advfirewall firewall show rule name=agent & tasklist | findstr powershell & curl -m 5 http://127.0.0.1:8000")
+    time.sleep(30)
+    picture("firewall")
+    try:
+        say("asked once more:", once("'here'", 60))
+    except OSError as e:
+        say("asked once more:", e)
 
 
 def trips():
@@ -170,14 +178,17 @@ def network():
 
 def wait(minutes, what):
     begin = moved = shown = told = asked = time.time()
-    stuck = 0
+    stuck, why = 0, ""
     while time.time() < begin + 60 * minutes:
+        tried = time.time()
         try:
             if once("'here'", 30) == "here":
                 say(what, "after", round(time.time() - begin), "s")
+                # We switch it off, and later nobody could get in now and then.
+                say("its firewall:", ask("(Get-NetFirewallProfile | % { $_.Name + ' ' + $_.Enabled }) -join ', '"))
                 return
-        except OSError:
-            pass
+        except OSError as e:
+            why = f"{e}, after {time.time() - tried:.0f} s"
         now, before = time.time(), seen
         if now - shown > 15:
             shown = now
@@ -201,7 +212,7 @@ def wait(minutes, what):
             explain()
         if now - told > 60:
             told = now
-            say(pc("ls").stdout.strip())
+            say(pc("ls").stdout.strip(), "|", why)
         if " on " not in pc("ls").stdout:
             print(pc("log", "win").stdout[-3000:])
             sys.exit("WINDOWS FAIL it is off")
