@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // USB, as the xHCI standard (1.0) describes its controller: eight sockets, of which
@@ -19,6 +20,12 @@ const (
 	usbBells   = 0x2000
 	usbTable   = 0x3000
 	usbLongest = 4096 // pieces of one order
+
+	// On a real cable nothing takes less than one of its beats. Here all is done before the
+	// processor that rang goes on, and an interrupt at once would find it in the middle of
+	// what it does after ringing. Windows 11 26H2 then stood still now and then: its driver
+	// stopped a device in the interrupt, and waited there for the work it had interrupted.
+	usbBeat = 125 * time.Microsecond
 )
 
 // Kinds of entries in a ring.
@@ -92,6 +99,9 @@ type usb struct {
 	table   uint64
 	read    uint64 // how far the machine has read them
 	until   uint64 // and where the next one goes
+	ringing int    // processors that ring at this moment
+	quiet   time.Time
+	later   bool // it will interrupt after that
 
 	turn sync.Mutex // who holds this works, and only they use the rest
 
@@ -296,7 +306,15 @@ func (x *usb) set(at uint64, size int, v uint64) {
 				return
 			}
 			x.ring[n].Or(bit)
+			x.mu.Lock()
+			x.ringing++
+			x.mu.Unlock()
 			x.now()
+			x.mu.Lock()
+			x.ringing--
+			x.quiet = time.Now().Add(usbBeat)
+			x.mu.Unlock()
+			x.tell()
 		}
 		return
 	}
@@ -493,6 +511,18 @@ func (x *usb) tell() {
 		x.manage &^= 1 // it has fetched all of them by itself
 	}
 	on := x.manage&3 == 3 && x.command&usbTells != 0 && x.read&8 == 0
+	if wait := time.Until(x.quiet); on && (x.ringing > 0 || wait > 0) {
+		on = false // whoever rings comes here again
+		if x.ringing == 0 && !x.later {
+			x.later = true
+			time.AfterFunc(wait, func() {
+				x.mu.Lock()
+				x.later = false
+				x.mu.Unlock()
+				x.tell()
+			})
+		}
+	}
 	if on {
 		x.manage &^= 1
 		x.read |= 8
