@@ -121,23 +121,7 @@ func enterCell(args []string) error {
 		l.Cur = min(1024, l.Max)
 		syscall.Setrlimit(syscall.RLIMIT_NOFILE, &l)
 	}
-	text := []byte(strings.Join(spec, "\x00") + "\x00")
-	path, err := syscall.BytePtrFromString(args[0])
-	if err != nil {
-		return err
-	}
-	argv, err := syscall.SlicePtrFromStrings(args)
-	if err != nil {
-		return err
-	}
-	envp, err := syscall.SlicePtrFromStrings(env)
-	if err != nil {
-		return err
-	}
-	wrong := ^uint32(0)
-	runtime.LockOSThread()
-	_, _, e := syscall.RawSyscall6(cellCall, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), uintptr(unsafe.Pointer(path)),
-		uintptr(unsafe.Pointer(&argv[0])), uintptr(unsafe.Pointer(&envp[0])), uintptr(unsafe.Pointer(&wrong)))
+	wrong, e := callCell(spec, args[0], args, env)
 	switch {
 	case e == syscall.EPERM:
 		return fmt.Errorf("this is a cell already, and there are none within cells")
@@ -145,6 +129,29 @@ func enterCell(args []string) error {
 		return fmt.Errorf("%s: %v", said[wrong], e)
 	}
 	return fmt.Errorf("%s: %v", args[0], e)
+}
+
+// The call itself. It only comes back if it did not work, and then says which word
+// was the wrong one.
+func callCell(spec []string, program string, args, env []string) (uint32, error) {
+	wrong := ^uint32(0)
+	text := []byte(strings.Join(spec, "\x00") + "\x00")
+	path, err := syscall.BytePtrFromString(program)
+	if err != nil {
+		return wrong, err
+	}
+	argv, err := syscall.SlicePtrFromStrings(args)
+	if err != nil {
+		return wrong, err
+	}
+	envp, err := syscall.SlicePtrFromStrings(env)
+	if err != nil {
+		return wrong, err
+	}
+	runtime.LockOSThread()
+	_, _, e := syscall.RawSyscall6(cellCall, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), uintptr(unsafe.Pointer(path)),
+		uintptr(unsafe.Pointer(&argv[0])), uintptr(unsafe.Pointer(&envp[0])), uintptr(unsafe.Pointer(&wrong)))
+	return wrong, e
 }
 
 func cellMain(args []string) int {

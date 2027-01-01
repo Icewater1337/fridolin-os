@@ -43,6 +43,8 @@ func main() {
 		os.Exit(sbxMain(os.Args[1:]))
 	case "sudo":
 		os.Exit(sudoMain(os.Args[1:]))
+	case "images":
+		os.Exit(imagesMain(os.Args[1:]))
 	case "install":
 		os.Exit(installMain())
 	}

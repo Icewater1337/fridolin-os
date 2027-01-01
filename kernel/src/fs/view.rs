@@ -67,7 +67,7 @@ impl View {
     /// in it can be made.
     fn is_own(&self, d: &Spot) -> bool {
         let s = d.inode.stat();
-        self.own.iter().any(|o| o.inode.stat().dev == s.dev) || self.people.is_some_and(|first| s.uid.wrapping_sub(first) < crate::proc::PEOPLE)
+        self.own.iter().any(|o| o.inode.stat().dev == s.dev) || !d.mnt.ro.get() && self.people.is_some_and(|first| s.uid.wrapping_sub(first) < crate::proc::PEOPLE)
     }
     fn make(&self, f: &Found, what: New) -> Res<Spot> {
         if !self.is_own(&f.parent) {
