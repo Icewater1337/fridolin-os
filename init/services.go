@@ -421,7 +421,12 @@ func stopServices() {
 	for _, s := range services.all {
 		s.want(false)
 		wait.Add(1)
-		go func() { s.quiet(); wait.Done() }()
+		go func() {
+			defer wait.Done()
+			if s.quiet(); s.door != nil {
+				s.door.Close() // it is on the disk, which is to be closed next
+			}
+		}()
 	}
 	wait.Wait()
 }

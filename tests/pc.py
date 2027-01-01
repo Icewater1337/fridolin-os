@@ -4,10 +4,13 @@ starts from its disk with firmware, as on a real PC, and uses its disk, screen a
 keyboard. Then the page with its screen, and what its keeper can reach.
 
     pc.py ARCH      from outside: makes the guest's disk and starts the system
-    pc.py inside    in there"""
+    pc.py inside    in there
+    pc.py ARCH off  the whole system is switched off while the PC runs, and started again:
+                    "off" and "after" in there. Here the system's own service keeps the PC"""
 import base64, http.client, json, os, re, socket, struct, subprocess, sys, threading, time, zlib
 
 began = time.time()
+heard = "/tmp/pcs.log"  # what the service says
 
 
 def ok(what, good=True, *more):
@@ -15,7 +18,7 @@ def ok(what, good=True, *more):
     if not good:
         b = subprocess.run(["pc", "picture", "own"], capture_output=True).stdout
         print("PICTURE", base64.b64encode(b).decode())
-        print(pc("log", "own").stdout[-3000:], open("/tmp/pcs.log").read()[-2000:])
+        print(pc("log", "own").stdout[-3000:], open(heard).read()[-2000:])
         sys.exit("PC FAIL " + what)
 
 
@@ -50,13 +53,60 @@ def ask(method, path, body=None, **head):
     return r.status, r.read()
 
 
+def new():
+    good("new", "own", "--memory", "1G", "--cpus", "2", "--disk", "4G", "--screen", "1024x768")
+    subprocess.run("dd if=/dev/vdb of=/data/pc/machines/own/disk bs=1M conv=notrunc,sparse status=none", shell=True, check=True)
+    good("start", "own")
+
+
+def whole(text):
+    """The service as the whole system has it, kept by the first program."""
+    global mark, heard
+    mark, heard = 0, "/data/system/log/pc.log"
+    if "\npc:" not in open("/etc/passwd").read():
+        open("/etc/passwd", "a").write("pc:x:10003:10003::/data/pc:/bin/false\n")
+    os.makedirs("/data/system/services", exist_ok=True)
+    open("/data/system/services/pc", "wb").write(base64.b64decode(text))
+    subprocess.run(["sys", "load"], check=True)
+    for _ in range(300):
+        if pc("ls").returncode == 0:
+            return
+        time.sleep(0.2)
+    sys.exit("PC FAIL no service")
+
+
+def off():
+    """Ends while the PC runs. The system goes off then."""
+    whole(sys.argv[2])
+    new()
+    until("the data is not encrypted")
+    until("fridolin")
+    time.sleep(2)
+    print("PC PASS")
+
+
+def after():
+    global mark
+    whole(sys.argv[2])
+    end = time.time() + 20
+    while " on " not in pc("ls").stdout and time.time() < end:
+        time.sleep(0.2)
+    ok("it is on again by itself", " on " in pc("ls").stdout)
+    said = open(heard).read()
+    ok("it had switched itself off", "own is off (well)" in said and "plug" not in said, said[-600:])
+    until("the power button was pressed", 1)
+    mark = pc("log", "own").stdout.rindex("BdsDxe: starting")
+    until("fridolin")
+    print("PC PASS")
+
+
 def inside():
     global mark
     mark = 0
     os.makedirs("/data/pc/files", mode=0o700, exist_ok=True)
     subprocess.run("chown -R 10003:10003 /data/pc", shell=True, check=True)  # the user "pc" of the whole system
     before = memory()
-    service = subprocess.Popen(["/usr/lib/fridolin-os/pcs"], user=10003, group=10003, extra_groups=[], stdout=open("/tmp/pcs.log", "w"), stderr=subprocess.STDOUT)
+    service = subprocess.Popen(["/usr/lib/fridolin-os/pcs"], user=10003, group=10003, extra_groups=[], stdout=open(heard, "w"), stderr=subprocess.STDOUT)
     while pc("ls").returncode:
         time.sleep(0.1)
     ok("the service")
@@ -65,9 +115,7 @@ def inside():
               ["new", "a", "--screen", "1x1"], ["start", "nobody"], ["picture", "nobody"], ["rm"], ["what"]):
         p = pc(*a)
         ok("no: pc " + " ".join(a), p.returncode == 1 and len(p.stderr) > 8 and "panic" not in p.stderr)
-    good("new", "own", "--memory", "1G", "--cpus", "2", "--disk", "4G", "--screen", "1024x768")
-    subprocess.run("dd if=/dev/vdb of=/data/pc/machines/own/disk bs=1M conv=notrunc,sparse status=none", shell=True, check=True)
-    good("start", "own")
+    new()
     until("BdsDxe: starting")
     until("the data is not encrypted")
     until("fridolin")
@@ -151,29 +199,36 @@ def memory():
     return int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) >> 10
 
 
-def outside(arch):
-    out = f"out/check-{arch}/pc"
+def outside(arch, *parts):
+    out = f"out/check-{arch}/pc" + "-off" * (len(parts) > 1)
     os.makedirs(out, exist_ok=True)
     run = lambda *a: subprocess.run(a, check=True)
     run("out/mkimage", "-system", f"out/kernel-{arch}", "-version", "v1", "-made", "1", "-options", "init=/sbin/init well=3 again=1", "-o", f"{out}/v1", f"out/small-{arch}.img")
     run("out/mkimage", "-disk", f"out/loader-{arch}.efi", "-size", "3", "-o", f"{out}/guest", f"{out}/v1")
     with open(f"{out}/data", "wb") as f:
         f.truncate(6 << 30)
-    p = subprocess.Popen(["out/vm", "-arch", arch, "-machines", "-mem", "3G", "-cpus", "2", "-net", "user", "-time", "400",
-                        "-disk", f"{out}/data", "-disk", f"{out}/guest", "-job", "python3 /tests/pc.py inside"], stdout=subprocess.PIPE, text=True, errors="replace")
-    said = ""
-    for l in p.stdout:
-        if l.startswith("PICTURE "):
-            open(f"{out}/screen.png", "wb").write(base64.b64decode(l[8:]))
-            continue
-        print(l, end="", flush=True)
-        said += l
-    code = p.wait()
-    sys.exit(0 if "PC PASS" in said and code == 0 else code or 1)
+    service = base64.b64encode(open("image/system/etc/system/services/pc", "rb").read()).decode()
+    for part in parts:
+        p = subprocess.Popen(["out/vm", "-arch", arch, "-machines", "-mem", "3G", "-cpus", "2", "-net", "user", "-time", "400", *["-up"] * (part != "inside"),
+                            "-disk", f"{out}/data", "-disk", f"{out}/guest", "-job", f"python3 /tests/pc.py {part} {service}"], stdout=subprocess.PIPE, text=True, errors="replace")
+        said, passed = "", 0
+        for l in p.stdout:
+            if l.startswith("PICTURE "):
+                open(f"{out}/screen.png", "wb").write(base64.b64decode(l[8:]))
+                continue
+            print(l, end="", flush=True)
+            said += l
+            passed = passed or "PC PASS" in l and time.time()
+        code = p.wait()
+        if not passed or code:
+            sys.exit(code or 1)
+        if "not closed" in said:
+            sys.exit("PC FAIL the disk is not closed")
+        print(f"after that the system needed {time.time() - passed:.0f} s to go off", flush=True)
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "inside":
-        inside()
+    if sys.argv[1] in ("inside", "off", "after"):
+        {"inside": inside, "off": off, "after": after}[sys.argv[1]]()
     else:
-        outside(sys.argv[1])
+        outside(sys.argv[1], *(("off", "after") if sys.argv[2:] == ["off"] else ("inside",)))

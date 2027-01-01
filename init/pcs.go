@@ -916,7 +916,10 @@ func (p *pcOne) start() error {
 		r.result = string(plain([]byte(last.text())))
 		p.runs = nil
 		p.mu.Unlock()
-		note("%s is off (%v)", plan.Name, cmp.Or(fmt.Sprint(err), "well"))
+		if err == nil {
+			err = errors.New("well")
+		}
+		note("%s is off (%v)", plan.Name, err)
 		close(r.ended)
 	}()
 	// Whatever is wrong shows at once.

@@ -48,8 +48,9 @@ def host(iso, folder, parts):
         minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "locked": 200, "off": 90, "after": 90, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
+        kept = "SERVICE=" + base64.b64encode(open("image/system/etc/system/services/pc", "rb").read()).decode() if part in ("off", "after") else ""
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
-               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} ENDS={os.environ.get('ENDS', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
+               "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} ENDS={os.environ.get('ENDS', '')} {kept} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
         good, passed = False, 0
         with open(f"{folder}/{part}.log", "w") as log:
@@ -302,6 +303,22 @@ def service():
             return
         time.sleep(0.1)
     sys.exit("WINDOWS FAIL no service: " + open("/tmp/pcs.log").read())
+
+
+def whole():
+    """The service as the whole system has it, kept by the first program. Only that waits for it
+    when the system goes off."""
+    if "\npc:" not in open("/etc/passwd").read():
+        open("/etc/passwd", "a").write("pc:x:10003:10003::/data/pc:/bin/false\n")
+    subprocess.run("chown -R 10003:10003 /data/pc", shell=True, check=True)
+    os.makedirs("/data/system/services", exist_ok=True)
+    open("/data/system/services/pc", "wb").write(base64.b64decode(os.environ["SERVICE"]))
+    subprocess.run(["sys", "load"], check=True)
+    for _ in range(600):
+        if pc("ls").returncode == 0:
+            return
+        time.sleep(0.2)
+    sys.exit("WINDOWS FAIL no service")
 
 
 def install(memory, cpus, minutes):
@@ -659,6 +676,7 @@ def ended():
 def off():
     """Somebody has locked it, and then this whole system is switched off: the end of this is that.
     ENDS: it has been locked for half an hour, so that its screen may be dark."""
+    pc("set", "win", "--installer", "none")  # as one does; and this service may not read that
     pc("start", "win")
     wait(60, "started")
     logged_on()
@@ -671,12 +689,13 @@ def off():
 def after():
     """It is there again by itself. Did it end in order?"""
     wait(60, "after")
+    say("the service:", open("/data/system/log/pc.log").read()[-1500:])
     said = ended()
     say("how it ended:", said)
     check("its battery ran out", " 524 " in said)
     check("it ended in order", " 6006 " in said and " 41 " not in said and " 6008 " not in said)
     check("the battery is gone", (left := ask("(Get-CimInstance Win32_Battery).EstimatedChargeRemaining")) == "", left)
-    whole()
+    healthy()
     stop()
 
 
@@ -745,7 +764,7 @@ def writes():
     time.sleep(8)
 
 
-def whole():
+def healthy():
     for _ in range(4):  # it wants a copy of the moment for that, and soon after a start there is none
         said = ask("chkdsk C: /scan", 900)
         if "snapshot" not in said:
@@ -765,7 +784,7 @@ def plug():
     check("pulled", p.returncode == 0 and " off " in pc("ls").stdout, p.stderr)
     pc("start", "win")
     wait(60, "after the plug")
-    whole()
+    healthy()
     writes()
     end("plug")
     os.system("sleep 1; echo b > /proc/sysrq-trigger")  # nothing is told, nobody is waited for
@@ -859,7 +878,7 @@ def starts():
                 "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Level + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }"))
     say("all:", *sorted(took), "and", repairs, "repairs")
     say(returns("the last"))
-    whole()
+    healthy()
     check("each time in its network", not odd, f"{len(took)} starts", *odd)
     stop()
 
@@ -911,7 +930,7 @@ def pulls():
         if how != "here":
             check("it is there again", False, f"after {n} times:", *odd)
             return
-        whole()
+        healthy()
     tells()
     check("each time by itself", not odd, f"{n} times", *odd)
     stop()
@@ -920,7 +939,7 @@ def pulls():
 def back():
     """After that everything comes back by itself."""
     wait(60, "back")
-    whole()
+    healthy()
     stop()
 
 
@@ -933,7 +952,7 @@ def end(part):
 
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
-    service()
+    whole() if part in ("off", "after") else service()
     {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "locked": locked, "off": off, "after": after, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
     end(part)
 else:
