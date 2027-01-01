@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"math/rand"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -237,14 +239,15 @@ func TestSlowReader(t *testing.T) {
 	mine.CloseWrite()
 	time.Sleep(300 * time.Millisecond)
 	b.mu.Lock()
-	for _, c := range b.conns {
+	conns := slices.Collect(maps.Values(b.conns))
+	b.mu.Unlock() // a connection's lock comes before this one
+	for _, c := range conns {
 		c.mu.Lock()
 		if c.inside > netRoom {
 			t.Errorf("%d bytes wait", c.inside)
 		}
 		c.mu.Unlock()
 	}
-	b.mu.Unlock()
 	within(t, 20*time.Second, "to read all", func() {
 		if got, _ := io.ReadAll(other); !bytes.Equal(got, want) {
 			t.Errorf("%d bytes arrived instead of %d, or others", len(got), len(want))
