@@ -1092,6 +1092,14 @@ func (p *pcOne) press(keys []string) error {
 		}
 	}()
 	for _, k := range keys {
+		if k == "power" {
+			b, err := r.ask(pcWish{Do: "button"})
+			if err != nil {
+				return errors.New("it does not listen to the power button")
+			}
+			b.Close()
+			continue
+		}
 		if at, ok := strings.CutPrefix(k, "point:"); ok {
 			var x, y int
 			if _, err := fmt.Sscanf(at, "%d,%d", &x, &y); err != nil {

@@ -8,8 +8,9 @@ The parts, each a start of our system with the same disk: "install" from the ISO
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
 asked for "usb": its devices come and go, "idle": they fall asleep, "button": how it
-switches itself off, "pulls": its plug is pulled over and over, "starts": it is started so. The ISO is Microsoft's trial;
-it is never part of anything that is given away. FOLDER gets pictures of the screen."""
+switches itself off, "locked": and when nobody is there, "pulls": its plug is pulled over
+and over, "starts": it is started so. The ISO is Microsoft's trial; it is never part of
+anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,7 +44,7 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "locked": 200, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
@@ -638,6 +639,48 @@ def button():
     stop()
 
 
+def locked():
+    """What makes a Windows switch itself off that somebody has locked, or that has locked itself?
+    Others say that it does not listen to one press of the button then. So: what helps?"""
+    ways = {"once": ["power"], "twice at once": ["power", "power"], "twice": ["power", 3, "power"],
+            "shift": ["shift", 3, "power"], "space": ["space", 3, "power"], "ctrl+alt+del": ["ctrl+alt+del", 3, "power"]}
+    end, took, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), {}, 0
+    pc("start", "win")
+    wait(60, "started")
+    logged_on()
+    while time.time() < end:
+        for rest in (20, 420):
+            for way, steps in ways.items():
+                n += 1
+                if " off " in pc("ls").stdout:
+                    pc("start", "win")
+                    wait(60, "started")
+                    for _ in range(30):
+                        time.sleep(10)
+                        if ask("(Get-Process explorer, LogonUI -ErrorAction 0).Name") == "explorer":
+                            break
+                    time.sleep(20)
+                if ask("[bool](Get-Process LogonUI -ErrorAction 0)") != "True":
+                    pc("type", "win", "win+l")
+                time.sleep(rest)
+                is_locked = ask("[bool](Get-Process LogonUI -ErrorAction 0)")
+                picture(f"locked-{n}", always=n < 12)
+                began = time.time()
+                for s in steps:
+                    time.sleep(s) if isinstance(s, int) else pc("type", "win", s)
+                while time.time() < began + 150 and " on " in pc("ls").stdout:
+                    time.sleep(1)
+                off = " off " in pc("ls").stdout
+                took.setdefault((rest, way), []).append(round(time.time() - began) if off else "stays")
+                say(f"locked {is_locked} for {rest} s, {way}:", took[rest, way][-1])
+                if not off:
+                    picture(f"locked-{n}-stays", always=n < 30)
+    for (rest, way), t in took.items():
+        say(f"all: {rest} s, {way}:", *t)
+    check("locked", True)
+    stop()
+
+
 def writes():
     ask("Start-Process powershell -WindowStyle Hidden -ArgumentList '-Command', '1..100000 | % { [IO.File]::WriteAllBytes(''C:\\file'' + ($_ % 300), (New-Object byte[] 300000)) }'")
     time.sleep(8)
@@ -832,7 +875,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "locked": locked, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])
