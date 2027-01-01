@@ -309,7 +309,7 @@ pub fn input(p: &Packet) -> Option<()> {
         return Some(());
     }
     let first = h.is(SYN) && !h.is(ACK) && !h.is(RST);
-    match first.then(|| inet::listener(&here, 0)).flatten() {
+    match first.then(|| inet::listener(&here, 0)).flatten().and_then(|l| l.led()) {
         Some(l) => {
             if l.has_room() {
                 Tcb::answer(here, there, &h, &l);
@@ -488,8 +488,8 @@ impl Tcb {
     fn make(here: Addr, there: Addr, phase: Phase, options: Arc<Options>, parent: Weak<inet::Tcp>) -> Arc<Tcb> {
         let clock = (time::now() / 4000) as u32; // as RFC 6528 wants it
         let iss = secret(&here, &there, 0).wrapping_add(clock);
-        // Who is called is outside of all cells.
-        let cell = if phase == SynSent { crate::cell::here() } else { 0 };
+        // Who is called is outside of all cells, or a port leads to it.
+        let cell = if phase == SynSent { crate::cell::here() } else { parent.upgrade().map_or(0, |l| l.cell()) };
         let s = State::new(phase, iss, secret(&here, &there, 1), cell);
         Arc::new_cyclic(|me| Tcb { here, there, s: Mutex::new(s), can_read: WaitQueue::new(), can_write: WaitQueue::new(), options, timer: Var::new(None), parent, called: phase == SynReceived, me: me.clone() })
     }

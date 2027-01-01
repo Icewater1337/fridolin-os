@@ -99,7 +99,7 @@ const ROOT: &[(&str, Fixed)] = &[
             ("arch", Fixed::Str(if cfg!(target_arch = "x86_64") { "x86_64\n" } else { "aarch64\n" })),
             ("cap_last_cap", Fixed::Str("40\n")),
             ("core_pattern", Fixed::Str("core\n")),
-            ("hostname", Fixed::Gen(|| crate::syscall::HOSTNAME.lock().clone() + "\n")),
+            ("hostname", Fixed::Gen(|| crate::syscall::hostname() + "\n")),
             ("ngroups_max", Fixed::Str("65536\n")),
             ("osrelease", Fixed::Gen(|| format!("{}\n", crate::syscall::RELEASE))),
             ("ostype", Fixed::Str("Linux\n")),
@@ -410,7 +410,7 @@ fn status(p: &Arc<Process>, t: &Arc<Thread>) -> String {
         'T' => "stopped",
         _ => "zombie",
     };
-    let groups: Vec<String> = c.groups.iter().map(|g| format!("{} ", g)).collect();
+    let groups: Vec<String> = c.groups.iter().map(|g| format!("{} ", cell::gid(*g))).collect();
     format!(
         "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, p.pid, t.tid.get(), p.parent_pid(),

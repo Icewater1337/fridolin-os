@@ -28,7 +28,9 @@ impl Addr {
     }
     /// The low ports belong to the system.
     fn allowed(&self) -> Res<()> {
-        if self.port != 0 && self.port < 1024 && !crate::proc::cred().has(crate::proc::cap::NET_BIND_SERVICE) {
+        let c = crate::proc::cred();
+        // A cell with people has all its ports to itself.
+        if self.port != 0 && self.port < 1024 && c.people.is_none() && !c.has(crate::proc::cap::NET_BIND_SERVICE) {
             return Err(EACCES);
         }
         Ok(())
@@ -39,9 +41,16 @@ impl Addr {
     fn any(&self) -> bool {
         self.ip == ANY || self.is_v4() && self.ip[12..] == [0; 4]
     }
-    /// Does this address belong to this machine?
+    fn loopback(&self) -> bool {
+        self.is_v4() && self.ip[12] == 127 || self.ip == Self::one6()
+    }
+    /// Is this an address of the caller, which it can have a socket at?
+    fn own(&self) -> bool {
+        self.any() || self.loopback() || cell::addresses().map_or_else(|| wire::ours(&self.ip), |l| l.contains(&self.ip))
+    }
+    /// Is whoever has this address on this machine?
     fn local(&self) -> bool {
-        self.any() || self.is_v4() && self.ip[12] == 127 || self.ip == Self::one6() || wire::ours(&self.ip)
+        self.any() || self.loopback() || wire::ours(&self.ip) || cell::at(&self.ip).is_some()
     }
     fn one6() -> [u8; 16] {
         let mut a = [0; 16];
@@ -151,6 +160,9 @@ pub struct Tcp {
     me: Weak<Tcp>,
     cell: u16,
     chosen: Var<bool>, // the program named the port itself
+    /// Where callers of this listener are led to: to the cell of that user with
+    /// this address.
+    leads: Var<Option<(Addr, u32)>>,
     listener: Var<i32>, // the process that listens
 }
 /// A socket that came across the wall of a cell is good for what it is connected
@@ -163,15 +175,18 @@ fn way_out(to: &Ip, from: Option<Ip>, card: Option<&str>) -> Res<wire::Route> {
     if cell::mine().is_some_and(|c| !c.net) {
         return Err(ENETUNREACH);
     }
+    if cell::taken(to) {
+        return Err(EHOSTUNREACH);
+    }
     wire::route(to, from, card)
 }
 static TCP: Mutex<Vec<Weak<Tcp>>> = Mutex::new(Vec::new());
 
 impl Tcp {
     pub fn new(family: u16) -> Arc<Tcp> {
-        Self::with(family, Role::Fresh, Addr::unset(family), None, Arc::new(Options::new()))
+        Self::with(cell::here(), family, Role::Fresh, Addr::unset(family), None, Arc::new(Options::new()))
     }
-    fn with(family: u16, role: Role, here: Addr, there: Option<Addr>, options: Arc<Options>) -> Arc<Tcp> {
+    fn with(cell: u16, family: u16, role: Role, here: Addr, there: Option<Addr>, options: Arc<Options>) -> Arc<Tcp> {
         Arc::new_cyclic(|w| Tcp {
             family,
             role: Mutex::new(role),
@@ -183,8 +198,9 @@ impl Tcp {
             changed: WaitQueue::new(),
             options,
             me: w.clone(),
-            cell: cell::here(),
+            cell,
             chosen: Var::new(false),
+            leads: Var::new(None),
             listener: Var::new(0),
         })
     }
@@ -210,13 +226,30 @@ impl Tcp {
     pub fn has_room(&self) -> bool {
         matches!(&*self.role.lock(), Role::Listening { backlog, waiting } if waiting.len() <= *backlog)
     }
+    /// The listener that the callers of this one are for.
+    pub fn led(self: Arc<Self>) -> Option<Arc<Tcp>> {
+        match self.leads.get() {
+            None => Some(self),
+            Some((to, owner)) => cell::of(owner, &to.ip).and_then(|c| listener(&to, c)),
+        }
+    }
+    pub fn cell(&self) -> u16 {
+        self.cell
+    }
+    /// How a socket of this listener says where it is.
+    fn shown(&self, at: Addr) -> Addr {
+        match cell::address_of(self.cell) {
+            Some(ip) => Addr { ip, port: self.here.get().port },
+            None => at,
+        }
+    }
     /// Somebody from outside connected to this listener. False if it cannot
     /// have them any more.
     pub fn arrived(&self, t: Arc<Tcb>) -> bool {
         if !self.has_room() {
             return false;
         }
-        let new = Tcp::with(self.family, Role::Wire(t.clone()), t.here, Some(t.there), t.options.clone());
+        let new = Tcp::with(self.cell, self.family, Role::Wire(t.clone()), self.shown(t.here), Some(t.there), t.options.clone());
         if let Role::Listening { waiting, .. } = &mut *self.role.lock() {
             waiting.push_back(new);
         }
@@ -227,7 +260,8 @@ impl Tcp {
     fn call(&self, to: Addr) -> Res<()> {
         let from = self.here.get();
         let card = self.options.get(1, 25).map(name_of);
-        let r = way_out(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        let own = cell::addresses();
+        let r = way_out(&to.ip, (own.is_none() && !from.any()).then_some(from.ip), card.as_deref())?;
         // A port that was chosen in a cell is one of the cell's own. Outside
         // somebody else may have it, so the call leaves by another.
         let port = self.chosen.get().then(|| self.here.get().port);
@@ -237,6 +271,7 @@ impl Tcp {
         let mut a = Addr { ip: r.src, port: self.here.get().port };
         let t = Tcb::open(a, to, self.options.clone());
         a.port = port.unwrap_or(a.port);
+        a.ip = own.map_or(a.ip, |l| l[0]);
         self.here.set(a);
         let t = t?;
         self.there.set(Some(to));
@@ -280,21 +315,33 @@ impl Tcp {
         }
         Ok(())
     }
-    /// Connects to a listener on this machine: one in the same cell, or one of
-    /// the program that keeps the cell. That is how it offers something to it.
+    /// Connects to a listener on this machine: one in the same cell or the cell
+    /// with that address, or one of the program that keeps the cell. That is how
+    /// it offers something to it. A cell with an address also reaches what leads
+    /// into one, as every other machine does.
     fn reach(&self, f: &File, to: Addr) -> Res {
-        let kept = |t: &Tcp| t.cell == 0 && cell::mine().is_some_and(|c| c.is_kept_by(t.listener.get()));
-        let Some(t) = listener(&to, self.cell).or_else(|| listener(&to, 0).filter(|t| kept(t))) else {
-            return Err(ECONNREFUSED);
+        let (there, mut from) = cell::at(&to.ip).unwrap_or((self.cell, to.ip));
+        let offered = |t: &Tcp| match t.leads.get() {
+            Some((_, owner)) => wire::ours(&to.ip) && cell::calls_for(owner),
+            None => cell::mine().is_some_and(|c| c.is_kept_by(t.listener.get())),
         };
+        let t = listener(&to, there).or_else(|| listener(&to, 0).filter(|t| offered(t))).ok_or(ECONNREFUSED)?;
+        let led = t.leads.get().is_some();
+        let t = t.led().ok_or(ECONNREFUSED)?;
         if !self.bound.get() {
-            self.take_port(Addr { ip: to.ip, port: 0 })?;
+            self.take_port(Addr { ip: from, port: 0 })?;
         }
         if self.here.get().any() {
-            self.here.set(Addr { ip: to.ip, port: self.here.get().port });
+            self.here.set(Addr { ip: from, port: self.here.get().port });
+        }
+        if led {
+            // It is no neighbour that calls, and should not look like one.
+            from = cell::address_of(t.cell).map_or(from, |a| cell::door(&a));
         }
         let (a, b) = stream::pair(true, me(), Peer::default());
-        let other = Tcp::with(t.family, Role::Here(b), to, Some(self.here.get()), Arc::new(t.options.copy()));
+        let here = self.here.get();
+        let seen = Addr { ip: if t.cell == self.cell { here.ip } else { from }, port: here.port };
+        let other = Tcp::with(t.cell, t.family, Role::Here(b), if led { t.shown(to) } else { to }, Some(seen), Arc::new(t.options.copy()));
         wait::retry(f.nonblock(), |a| a(&t.changed), || match &mut *t.role.lock() {
             Role::Listening { backlog, waiting } => {
                 if waiting.len() > *backlog {
@@ -322,11 +369,20 @@ impl Socket for Tcp {
         if self.bound.get() {
             return Err(EINVAL);
         }
-        if !a.local() {
+        if !a.own() {
             return Err(EADDRNOTAVAIL);
         }
         self.take_port(a)?;
         Ok(0)
+    }
+    /// Leads whoever calls to somewhere else from now on.
+    fn lead(&self, addr: &[u8]) -> Res<()> {
+        let to = Addr::parse(addr, AF_INET)?;
+        if cell::here() != 0 || self.cell != 0 {
+            return Err(EPERM);
+        }
+        self.leads.set(Some((to, crate::proc::cred().euid)));
+        Ok(())
     }
     fn listen(&self, backlog: usize) -> Res {
         own(self.cell)?;
@@ -610,7 +666,7 @@ impl Udp {
     fn send_out(&self, to: Addr, data: &[u8]) -> Res<()> {
         let card = self.options.get(1, 25).map(name_of);
         let from = self.here.get();
-        let r = way_out(&to.ip, (!from.any()).then_some(from.ip), card.as_deref())?;
+        let r = way_out(&to.ip, (cell::addresses().is_none() && !from.any()).then_some(from.ip), card.as_deref())?;
         if self.cell != 0 {
             if self.outside.get() == 0 {
                 let live: Vec<Arc<Udp>> = UDP.lock().iter().filter_map(|w| w.upgrade()).collect();
@@ -675,7 +731,7 @@ impl Socket for Udp {
         if self.bound.get() {
             return Err(EINVAL);
         }
-        if !a.local() {
+        if !a.own() {
             return Err(EADDRNOTAVAIL);
         }
         self.take_port(a)?;
@@ -689,7 +745,15 @@ impl Socket for Udp {
         own(self.cell)?;
         let to = Addr::parse(addr, self.family)?.target();
         let here = self.here.get();
-        let ip = if to.local() { to.ip } else { way_out(&to.ip, (!here.any()).then_some(here.ip), None)?.src };
+        let own = cell::addresses();
+        let ip = match cell::at(&to.ip) {
+            Some((_, from)) => from,
+            None if to.local() => to.ip,
+            None => {
+                let r = way_out(&to.ip, (own.is_none() && !here.any()).then_some(here.ip), None)?;
+                own.map_or(r.src, |l| l[0])
+            }
+        };
         if !self.bound.get() {
             self.take_port(Addr { ip, port: 0 })?;
         } else if here.any() || self.there.get().is_some() {
@@ -728,8 +792,11 @@ impl Socket for Udp {
             self.send_out(to, &data)?;
             return Ok(n);
         }
-        let from = Addr { port: self.here.get().port, ip: if self.here.get().any() { to.ip } else { self.here.get().ip } };
-        match Udp::find(&from, &to, self.cell) {
+        let here = self.here.get();
+        // Nobody outside of a network could be answered.
+        let (there, me) = cell::at(&to.ip).filter(|_| self.cell != 0).unwrap_or((self.cell, to.ip));
+        let from = Addr { port: here.port, ip: if here.any() || there != self.cell { me } else { here.ip } };
+        match Udp::find(&from, &to, there) {
             Some(t) => t.give(Datagram { from, data }),
             None => {
                 if self.there.get().is_some() {
@@ -813,6 +880,10 @@ impl Card {
 }
 pub fn cards() -> Vec<Card> {
     let lo = Card { index: 1, name: "lo".into(), loopback: true, mac: [0; 6], mtu: 65536, own: vec![(wire::v4([127, 0, 0, 1]), 8), (Addr::one6(), 128)] };
+    if let Some(l) = cell::addresses() {
+        let card = |(i, ip): (usize, Ip)| Card { index: i as u32 + 2, name: format!("eth{i}"), loopback: false, mac: [2, 0x42, ip[12], ip[13], ip[14], ip[15]], mtu: 1500, own: vec![(ip, 16)] };
+        return core::iter::once(lo).chain(l.into_iter().enumerate().map(card)).collect();
+    }
     let out = cell::mine().is_none_or(|c| c.net);
     let more = wire::all().into_iter().filter(|_| out).map(|i| Card {
         index: i.index,

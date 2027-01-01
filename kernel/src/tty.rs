@@ -9,7 +9,7 @@ use crate::mm::user::{self, Buf};
 use crate::proc;
 use crate::sched;
 use crate::signal::{self, Info};
-use crate::sync::Mutex;
+use crate::sync::{Mutex, Var};
 use crate::time;
 use crate::wait::{self, WaitQueue};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -97,6 +97,7 @@ struct State {
 pub struct Tty {
     number: i32, // of the PTY, -1 for the console
     cell: u16,   // that opened it
+    shown: Var<u16>, // the cell with people that it is the terminal of
     s: Mutex<State>,
     can_read: WaitQueue,
     can_write: WaitQueue,
@@ -109,7 +110,7 @@ static PTYS: Mutex<BTreeMap<i32, Arc<Tty>>> = Mutex::new(BTreeMap::new());
 impl Tty {
     fn is_seen(&self) -> bool {
         let here = cell::here();
-        here == 0 || self.cell == here
+        here == 0 || self.cell == here || self.shown.get() == here
     }
     fn new(number: i32) -> Arc<Tty> {
         let now = time::real();
@@ -122,6 +123,7 @@ impl Tty {
         Arc::new(Tty {
             number,
             cell: cell::here(),
+            shown: Var::new(0),
             s: Mutex::new(State {
                 t: DEFAULT,
                 size,
@@ -227,8 +229,11 @@ impl Tty {
         true
     }
     /// The session's leader is in a cell from now on.
-    pub fn moves_to(&self, cell: u16) {
+    pub fn moves_to(&self, cell: u16, people: bool) {
         self.s.lock().side = cell;
+        if people {
+            self.shown.set(cell);
+        }
     }
     /// A key press arrives, from the outside or (`by`) from a program in a cell.
     fn input(&self, bytes: &[u8], by: u16) {

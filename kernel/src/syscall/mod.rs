@@ -21,7 +21,15 @@ use alloc::sync::Arc;
 
 /// The version programs see. High enough for current programs.
 pub const RELEASE: &str = "6.12.0-fridolin";
-pub static HOSTNAME: Mutex<String> = Mutex::new(String::new());
+static HOSTNAME: Mutex<String> = Mutex::new(String::new());
+/// The name of this machine, or the one that a cell was given.
+pub fn hostname() -> String {
+    if let Some(h) = crate::cell::mine().and_then(|c| c.host.clone()) {
+        return h;
+    }
+    let h = HOSTNAME.lock().clone();
+    if h.is_empty() { String::from("fridolin") } else { h }
+}
 /// 1: print failed calls, 2: print all calls.
 pub static TRACE: Var<u32> = Var::new(0);
 

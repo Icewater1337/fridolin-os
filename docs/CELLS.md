@@ -13,7 +13,7 @@ virtual machines instead.
 | --- | --- |
 | **Files** | sees only what it was given, each part readable or writable as said. The rest is not forbidden but not there. What it writes elsewhere stays in memory of its own and is gone with it |
 | **Processes** | sees and reaches only those of its cell, also with a number it guessed. It has no process number 1 |
-| **Users** | knows one user, itself. Everybody else is called 65534. The caller's rights stay outside, and nothing brings them back: no program that runs as root for others, no cell in a cell |
+| **Users** | knows one user, itself. Everybody else is called 65534. The caller's rights stay outside, and nothing brings them back: no program that runs as root for others, no cell in a cell. A container's cell is different, see below |
 | **On this machine** | reaches services of its own cell and of its keeper (the process that made it, for a brain fridolin's core), nobody else's. Nobody outside takes something in the cell for a service of the machine |
 | **Other machines** | may be called, or nobody with `--unshare-net` |
 | **Terminals** | cannot type for others, and signals of a terminal stay in the cell |
@@ -43,6 +43,38 @@ fridolin does not know that call. It starts `bwrap`, as on Linux, and our `bwrap
 one call. **So fridolin needed no change.** An option it does not know is an error, never
 ignored. Two are our own: `--tasks N` and `--memory BYTES`.
 
+## Cells with people
+
+Programs that are made for containers want to be root, make files for other users and
+then become one of them. Such a cell begins with the word `users` and has 65,536 users of
+its own, 0 to 65,535.
+
+| | |
+| --- | --- |
+| **Who they are outside** | User *U*'s people have the numbers from *U* × 65,536 on. There is no table and nobody to ask: every user from 1 to 65,533 has people, and always the same. Root has none |
+| **What their root may do** | Chown, chmod, read, write and signal what is theirs; become one of them; use every port of the cell; change its root folder. The kernel asks for each of these whether it concerns one of them. Everything else that root may on a system is refused, **also where the kernel's question was forgotten**: the usual question always gets a no in a cell |
+| **Files of others** | Look like 65534's, and their mode counts as for a stranger. A program that runs as its owner does so only if the owner is one of them |
+| **From outside** | *U* may do with the files and programs of its people what root may do with everybody's, and nobody else may (but root) |
+| **Number 1** | Means the first process of the cell, as such programs say it. That process itself sees its real number |
+
+Words that only such a cell has:
+
+| Word | |
+| --- | --- |
+| `uid N`, `gid N`, `group N`, `rights BITS` | As whom the program starts, and which of root's rights there are at all |
+| `host NAME` | What the machine is called inside |
+| `network NAME ADDRESS` | An address like 10.88.0.5, also several. Cells of one user in the same network reach each other by it. Their user reaches them from outside, nobody else does |
+| `join NUMBER` (first and instead of `users`) | Into one of the caller's cells that runs already. It gets no other walls than the cell has |
+
+**Ports from outside.** Whoever listens outside on a port can say, with an option of our
+own on that socket (level 20307, option 1, the value an address), that callers are for
+that address. The kernel then hands each one directly to who listens in the cell. No
+program stands between them, the cell sees who really calls, and a caller is refused if
+nobody listens.
+
+**Volumes.** A user may make volumes whose names begin with its number and a dot, and
+mount them on folders of its own (`/dev/store`).
+
 ## How it is built
 
 - **Numbers are the same inside and outside.** What is hidden is not renamed, it is not
@@ -60,8 +92,9 @@ ignored. Two are our own: `--tasks N` and `--memory BYTES`.
 | | |
 | --- | --- |
 | `cells` | Every promise above, by a program that tries to break it: as root and as an ordinary user, with and without a terminal and a network |
+| `people` | The same for cells with people: their root against everything outside, addresses and ports between cells, users and two machines, going into a cell while it ends, volumes of a user |
 | `greedy…` | Eight ways to take everything, alone and several at once, while a program outside measures how long it waits; thousands of cells one after the other; 1,023 at once |
-| `walls` | Random calls, in three cells, beside a program of the same user that must not notice. Longer: `python3 /tests/walls.py SECONDS` |
+| `walls` | Random calls, in five cells, two of them as root among people, beside a program of the same user that must not notice. Longer: `python3 /tests/walls.py SECONDS` |
 | `fuzz` | Random calls, among them the one that makes cells |
 | `make fridolin-inside` | fridolin's own tests, about 2,660, compiled for Linux and run here, with its sandbox tests; then a real core with two brains, one of them hostile |
 
@@ -72,6 +105,8 @@ cases while cells did their worst, once 231 ms.
 
 | Gap | Matters when |
 | --- | --- |
+| The first process of a cell with people has not number 1 in its own eyes | An image begins with a program that insists on it, as those with s6-overlay do |
+| Networks are for IPv4, and a port that leads into a cell for TCP | Something inside wants to be called by UDP |
 | Half of the free disk is per cell and counts from zero for a new one. A brain that fills its folder, run after run, comes closer and closer to the last sixteenth, but never into it | fridolin does not look at the size of a brain's folder. A limit per brain would be a volume of its own |
 | Numbers of processes are the machine's: from its own a cell can tell how many started meanwhile | Not known to help anybody |
 | How long a call takes depends a little on what others do | Only against somebody who measures patiently. Also so on Linux |

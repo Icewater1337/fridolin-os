@@ -613,7 +613,7 @@ impl Store {
     }
 
     // ---- volumes ----
-    pub fn create(&self, name: &str) -> Res<()> {
+    pub fn create(&self, name: &str, (uid, gid): (u32, u32)) -> Res<()> {
         self.room(4, true)?;
         self.change(|c| {
             if c.named(name).is_some() {
@@ -626,7 +626,7 @@ impl Store {
             r.tree.id = id;
             r.tree.dead = id + 1;
             c.trees.plant(&mut r.tree)?;
-            let m = Meta { mode: S_IFDIR | 0o755, nlink: 2, atime: now, mtime: now, ctime: now, btime: now, ..Default::default() };
+            let m = Meta { mode: S_IFDIR | 0o755, uid, gid, nlink: 2, atime: now, mtime: now, ctime: now, btime: now, ..Default::default() };
             c.trees.put(&mut r.tree, (ROOT, 0), m.write())?;
             c.vols.insert(id, r);
             c.fresh.insert(id);

@@ -100,6 +100,10 @@ pub trait Socket: Send + Sync {
     fn options(&self) -> &Options;
     /// An option was set.
     fn option_set(&self) {}
+    /// An option of ours: whoever calls here gets to that address in a cell.
+    fn lead(&self, _addr: &[u8]) -> Res<()> {
+        Err(EOPNOTSUPP)
+    }
     fn error(&self) -> i32 {
         0
     }

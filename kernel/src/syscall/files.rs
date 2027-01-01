@@ -478,7 +478,7 @@ pub fn fchdir(fd: usize) -> Res {
     enter(file(fd)?.spot.clone())
 }
 pub fn chroot(path: usize) -> Res {
-    proc::right(cap::SYS_CHROOT)?;
+    proc::right_here(cap::SYS_CHROOT)?; // it leads down only
     let d = path_only(path)?;
     if !d.is_dir() {
         return Err(ENOTDIR);
@@ -565,7 +565,7 @@ fn set_mode(d: &Spot, mode: u32) -> Res {
     let (c, s) = (proc::cred(), d.inode.stat());
     c.owns(&s)?;
     // Nobody makes programs that run as a group they are not in.
-    let foreign = s.gid != c.fsgid && !c.groups.contains(&s.gid) && !c.has(cap::FSETID);
+    let foreign = s.gid != c.fsgid && !c.groups.contains(&s.gid) && !c.has_over(cap::FSETID, s.uid, s.gid);
     let mode = if foreign && s.mode & S_IFMT == S_IFREG { mode & !0o2000 } else { mode };
     set_attr(d, Attr { mode: Some(mode), ..Default::default() })
 }
@@ -579,7 +579,7 @@ fn set_owner(d: &Spot, uid: u32, gid: u32) -> Res {
     let (uid, gid) = (cell::real_uid(uid)?, cell::real_gid(gid)?);
     let c = proc::cred();
     let s = d.inode.stat();
-    if !c.has(cap::CHOWN) && (uid != u32::MAX && uid != s.uid || c.fsuid != s.uid || gid != u32::MAX && gid != c.fsgid && !c.groups.contains(&gid)) {
+    if !c.may_give(&s, uid, gid) {
         return Err(EPERM);
     }
     let some = |v: u32| (v != u32::MAX).then_some(v);

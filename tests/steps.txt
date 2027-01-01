@@ -42,6 +42,7 @@ rights          60   python3 /tests/rights.py
 odd             60   python3 /tests/odd.py
 single          40   amd64 python3 /tests/single.py
 cells          120   python3 /tests/cells.py
+people          60   cpus=4 far disk python3 /tests/people.py
 deep           120   python3 /tests/deep.py
 deep-disk      150   disk /tests/on-disk.sh python3 /tests/deep.py
 full           150   cutdisk /tests/on-disk.sh python3 /tests/full.py

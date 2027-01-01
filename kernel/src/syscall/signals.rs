@@ -89,12 +89,13 @@ fn valid(s: i32) -> Res<()> {
 }
 fn may(p: &proc::Process) -> bool {
     let c = proc::cred();
-    if c.has(proc::cap::KILL) {
+    // Nobody finds a process outside of its cell.
+    if c.has_here(proc::cap::KILL) {
         return true;
     }
     let Some(l) = p.leader() else { return false };
     let o = l.cred.lock().clone();
-    [c.uid, c.euid].iter().any(|u| *u == o.uid || *u == o.suid)
+    c.leads(o.uid) || [c.uid, c.euid].iter().any(|u| *u == o.uid || *u == o.suid)
 }
 pub fn kill(pid: i32, s: i32) -> Res {
     valid(s)?;
@@ -115,7 +116,7 @@ pub fn kill(pid: i32, s: i32) -> Res {
     let mut n = 0;
     let mut denied = false;
     for p in proc::all() {
-        let hit = if pid == -1 { p.pid != 1 && p.pid != me.pid } else { p.pgid.get() == group };
+        let hit = if pid == -1 { p.pid != 1 && p.pid != crate::cell::meant(1) && p.pid != me.pid } else { p.pgid.get() == group };
         if hit && p.status.get().is_none() {
             if may(&p) {
                 proc::signal_member(&p, i);

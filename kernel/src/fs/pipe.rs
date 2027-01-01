@@ -3,6 +3,7 @@
 use super::file::*;
 use super::*;
 use crate::signal::{self, Info, SIGPIPE};
+use crate::sync::Var;
 use crate::wait::{self, WaitQueue};
 
 /// Bytes waiting to be read. Grows up to what it is asked to hold.
@@ -122,6 +123,7 @@ pub struct Pipe {
     can_write: WaitQueue,
     ino: u64,
     time: i64,
+    who: Var<(u32, u32)>,
 }
 pub struct End {
     pipe: Arc<Pipe>,
@@ -130,12 +132,14 @@ pub struct End {
 }
 impl Pipe {
     fn new() -> Arc<Pipe> {
+        let c = crate::proc::cred();
         Arc::new(Pipe {
             s: Mutex::new(State { ring: Ring::new(), cap: 65536, readers: 0, writers: 0, opened: (0, 0) }),
             can_read: WaitQueue::new(),
             can_write: WaitQueue::new(),
             ino: new_ino(),
             time: crate::time::real(),
+            who: Var::new((c.fsuid, c.fsgid)),
         })
     }
     fn end(self: &Arc<Self>, read: bool, write: bool) -> Arc<End> {
@@ -182,8 +186,13 @@ pub fn open_fifo(like: Arc<dyn Ops>, flags: u32) -> Res<Arc<dyn Ops>> {
 struct PipeInode(Arc<Pipe>);
 impl Inode for PipeInode {
     fn stat(&self) -> Stat {
-        let t = self.0.time;
-        Stat { dev: 13, ino: self.0.ino, mode: S_IFIFO | 0o600, nlink: 1, atime: t, mtime: t, ctime: t, ..Default::default() }
+        let (t, (uid, gid)) = (self.0.time, self.0.who.get());
+        Stat { dev: 13, ino: self.0.ino, mode: S_IFIFO | 0o600, nlink: 1, uid, gid, atime: t, mtime: t, ctime: t, ..Default::default() }
+    }
+    fn set_attr(&self, a: Attr) -> Res<()> {
+        let (uid, gid) = self.0.who.get();
+        self.0.who.set((a.uid.unwrap_or(uid), a.gid.unwrap_or(gid)));
+        Ok(())
     }
     fn open(&self, flags: u32) -> Res<Option<Arc<dyn Ops>>> {
         let m = flags & O_ACCMODE;

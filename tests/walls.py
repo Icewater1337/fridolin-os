@@ -1,7 +1,8 @@
 #!/usr/bin/python3
-# Random calls (fuzz.py) from inside three cells at once, two of them of the same
-# ordinary user and one started by root, while a program of that same user and
-# its things stand outside. Nothing outside may change or notice. Runs as root.
+# Random calls (fuzz.py) from inside five cells at once, two of them of the same
+# ordinary user, one started by root, and two with people (people.py) whose root
+# makes the calls, while a program of that same user and its things stand outside.
+# Nothing outside may change or notice. Runs as root.
 # usage: walls.py SECONDS [SEED]
 import ctypes, hashlib, os, resource, signal, socket, subprocess, sys, termios, threading, time
 seconds, seed = float(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else int(time.time()); D = "/tmp/walls"; U = 1000
@@ -48,6 +49,12 @@ before = machine(); start = free(); print("seed", seed, flush=True)
 base = "--unshare-user --disable-userns --unshare-pid --unshare-ipc --die-with-parent --new-session --cap-drop ALL --ro-bind /usr /usr --ro-bind-try /bin /bin --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /etc /etc --ro-bind /tests /tests --proc /proc --dev /dev --tmpfs /tmp".split() + ["--memory", str(700 << 20), "--ro-bind", D + "/ro", D + "/ro", "--bind", D + "/rw", D + "/rw"]
 def user(): os.setgroups([]); os.setgid(U); os.setuid(U)
 cells = [subprocess.Popen(["bwrap", *base, "--uid", str(uid), "--gid", str(uid), "--", "python3", "/tests/fuzz.py", str(seconds), str(seed + i * 1000003)], preexec_fn=who, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True) for i, (uid, who) in enumerate(((20001, user), (20001, user), (0, None)))]
+from people import enter
+words = ["users", "memory", 700 << 20, "with-parent", "ro-bind", "/usr", "/usr", "ro-bind-try", "/bin", "/bin", "ro-bind-try", "/lib", "/lib", "ro-bind-try", "/lib64", "/lib64", "ro-bind", "/etc", "/etc", "ro-bind", "/tests", "/tests", "proc", "/proc", "dev", "/dev", "tmpfs", "/tmp", "ro-bind", D + "/ro", D + "/ro", "bind", D + "/rw", D + "/rw"]
+def people(i):
+    def go(): user(); enter([*words, "network", "walls", f"10.99.1.{i}"], ["python3", "/tests/fuzz.py", str(seconds), str(seed + i * 1000003)])
+    return subprocess.Popen(["/bin/false"], preexec_fn=go, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
+cells += [people(i) for i in (3, 4)]
 slowest = 0; t = time.time()
 while any(c.poll() is None for c in cells):
     a = time.monotonic(); time.sleep(.01); slowest = max(slowest, time.monotonic() - a)

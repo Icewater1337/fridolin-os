@@ -347,7 +347,7 @@ pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
     for i in 0..count {
         v[i] = real(a[i] as u32)?;
     }
-    let root = c.has(if user { cap::SETUID } else { cap::SETGID });
+    let root = c.has_here(if user { cap::SETUID } else { cap::SETGID });
     let mut ids = if user { [c.uid, c.euid, c.suid, c.fsuid] } else { [c.gid, c.egid, c.sgid, c.fsgid] };
     let had = ids;
     let ok = |x: u32| root || x == u32::MAX || had[..3].contains(&x);
@@ -422,18 +422,19 @@ pub fn getgroups(n: usize, at: usize) -> Res {
             return Err(EINVAL);
         }
         for (i, g) in c.groups.iter().enumerate() {
-            user::put(at.wrapping_add(i * 4), *g)?;
+            user::put(at.wrapping_add(i * 4), cell::gid(*g))?;
         }
     }
     Ok(c.groups.len())
 }
 pub fn setgroups(n: usize, at: usize) -> Res {
     let mut c = (*proc::cred()).clone();
-    proc::right(cap::SETGID)?;
+    proc::right_here(cap::SETGID)?;
     if n > 65536 {
         return Err(EINVAL);
     }
-    c.groups = (0..n).map(|i| user::get(at.wrapping_add(i * 4))).collect::<Res<Vec<u32>>>()?;
+    let known = |g| cell::real_gid(g).ok().filter(|g| *g != u32::MAX).ok_or(EINVAL);
+    c.groups = (0..n).map(|i| user::get(at.wrapping_add(i * 4)).and_then(known)).collect::<Res<Vec<u32>>>()?;
     *sched::current().cred.lock() = Arc::new(c);
     Ok(0)
 }
@@ -467,7 +468,7 @@ pub fn capset(head: usize, data: usize) -> Res {
     let v = user::get::<[u32; 6]>(data)?;
     let [e, p, i] = [0, 1, 2].map(|k| (v[k] as u64 | (v[k + 3] as u64) << 32) & ALL_CAPS);
     let mut c = (*proc::cred()).clone();
-    let inherit = c.inheritable | if c.has(cap::SETPCAP) { c.bounding } else { c.permitted & c.bounding };
+    let inherit = c.inheritable | if c.has_here(cap::SETPCAP) { c.bounding } else { c.permitted & c.bounding };
     if p & !c.permitted != 0 || e & !p != 0 || i & !inherit != 0 {
         return Err(EPERM);
     }
@@ -557,7 +558,7 @@ pub fn prctl(a: [usize; 6]) -> Res {
             if a[1] > 40 {
                 return Err(EINVAL);
             }
-            proc::right(cap::SETPCAP)?;
+            proc::right_here(cap::SETPCAP)?;
             c.bounding &= !(1 << a[1]);
             *t.cred.lock() = Arc::new(c);
         }
@@ -569,7 +570,7 @@ pub fn prctl(a: [usize; 6]) -> Res {
             if a[1] > 0xff || locks & !new != 0 || (c.bits ^ new) & (locks >> 1) != 0 {
                 return Err(EPERM);
             }
-            proc::right(cap::SETPCAP)?;
+            proc::right_here(cap::SETPCAP)?;
             c.bits = new;
             *t.cred.lock() = Arc::new(c);
         }
@@ -663,13 +664,7 @@ pub fn sleep(clock: i32, flags: u32, req: usize, rem: usize) -> Res {
 }
 pub fn uname(out: usize) -> Res {
     let mut b = [0u8; 390];
-    let host = {
-        let mut h = HOSTNAME.lock();
-        if h.is_empty() {
-            *h = String::from("fridolin");
-        }
-        h.clone()
-    };
+    let host = super::hostname();
     let machine = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
     for (i, s) in ["Linux", &host, RELEASE, "#1 fridolin-os", machine, "(none)"].iter().enumerate() {
         let n = s.len().min(64);

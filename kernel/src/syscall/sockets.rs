@@ -182,6 +182,8 @@ pub fn shutdown(fd: usize, how: u32) -> Res {
     }
     sock(&*file(fd)?)?.shutdown(how)
 }
+/// The level of options that only we have.
+const OURS: i32 = crate::cell::CALL as i32;
 pub fn setsockopt(fd: usize, level: i32, name: i32, at: usize, len: usize) -> Res {
     let f = file(fd)?;
     let s = sock(&f)?;
@@ -192,6 +194,7 @@ pub fn setsockopt(fd: usize, level: i32, name: i32, at: usize, len: usize) -> Re
     user::read(at, &mut v)?;
     let (family, _, _) = s.kind();
     match (level, name) {
+        (OURS, 1) => return s.lead(&v).map(|_| 0),
         (1, 3 | 4 | 28..=30 | 38..=39) => return Err(ENOPROTOOPT),
         (1, _) => {}
         (0 | 6 | 17 | 41, _) if family == net::AF_INET || family == net::AF_INET6 => {}

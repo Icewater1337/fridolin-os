@@ -77,31 +77,39 @@ impl Netlink {
             }
             26 => {
                 // RTM_GETROUTE: the ways out, and the networks right here
-                for i in wire::all() {
-                    let mut one = |net: &[u8], bits: u8, router: Option<&[u8]>| {
-                        let v4 = net.len() == 4;
-                        if family != 0 && (family == 2) != v4 {
-                            return;
+                let mut one = |card: u32, net: &[u8], bits: u8, router: Option<&[u8]>| {
+                    let v4 = net.len() == 4;
+                    if family != 0 && (family == 2) != v4 {
+                        return;
+                    }
+                    let mut b = vec![if v4 { 2 } else { 10 }, bits, 0, 0, 254, 4, if router.is_some() { 0 } else { 253 }, 1, 0, 0, 0, 0];
+                    if bits > 0 {
+                        attr(&mut b, 1, net);
+                    }
+                    if let Some(r) = router {
+                        attr(&mut b, 5, r);
+                    }
+                    attr(&mut b, 4, &card.to_le_bytes());
+                    attr(&mut b, 15, &254u32.to_le_bytes());
+                    out.push(self.message(24, seq, &b));
+                };
+                let part = |ip: &wire::Ip| if wire::is4(ip) { ip[12..].to_vec() } else { ip.to_vec() };
+                if let Some(own) = cell::addresses() {
+                    for (i, ip) in own.iter().enumerate() {
+                        if i == 0 && cell::mine().is_some_and(|c| c.net) {
+                            one(2, &[0; 4], 0, Some(&part(&cell::door(ip))));
                         }
-                        let mut b = vec![if v4 { 2 } else { 10 }, bits, 0, 0, 254, 4, if router.is_some() { 0 } else { 253 }, 1, 0, 0, 0, 0];
-                        if bits > 0 {
-                            attr(&mut b, 1, net);
-                        }
-                        if let Some(r) = router {
-                            attr(&mut b, 5, r);
-                        }
-                        attr(&mut b, 4, &i.index.to_le_bytes());
-                        attr(&mut b, 15, &254u32.to_le_bytes());
-                        out.push(self.message(24, seq, &b));
-                    };
-                    let part = |ip: &wire::Ip| if wire::is4(ip) { ip[12..].to_vec() } else { ip.to_vec() };
+                        one(i as u32 + 2, &[ip[12], ip[13], 0, 0], 16, None);
+                    }
+                }
+                for i in wire::all().iter().filter(|_| cell::addresses().is_none()) {
                     for (r, _) in i.routers.lock().iter() {
                         let r = part(r);
-                        one(&vec![0; r.len()], 0, Some(&r));
+                        one(i.index, &vec![0; r.len()], 0, Some(&r));
                     }
                     for o in i.own.lock().iter() {
                         let net = (u128::from_be_bytes(o.ip) & u128::MAX.checked_shl(128 - o.prefix as u32).unwrap_or(0)).to_be_bytes();
-                        one(&part(&net), if wire::is4(&o.ip) { o.prefix - 96 } else { o.prefix }, None);
+                        one(i.index, &part(&net), if wire::is4(&o.ip) { o.prefix - 96 } else { o.prefix }, None);
                     }
                 }
             }

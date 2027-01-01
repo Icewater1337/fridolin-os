@@ -353,7 +353,7 @@ pub fn exec(f: &mut TrapFrame, mut d: Spot, name: Vec<u8>, mut argv: Vec<Vec<u8>
     let st = d.inode.stat();
     let was = proc::cred();
     let mut c = (*was).clone();
-    if st.mode & 0o6000 != 0 && !t.no_new_privs.get() {
+    if st.mode & 0o6000 != 0 && !t.no_new_privs.get() && c.may_become(&st) {
         if st.mode & 0o4000 != 0 {
             (c.euid, c.suid, c.fsuid) = (st.uid, st.uid, st.uid);
         }

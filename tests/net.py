@@ -65,6 +65,11 @@ def serve(c):
             elif what == b"R": # end it rudely
                 c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)); break
             elif what == b"W": time.sleep(pause / 1000)
+            elif what == b"C": # call back at that port, and say what the answer was
+                try:
+                    with socket.create_connection((c.getpeername()[0].removeprefix("::ffff:"), n), 5) as b: b.sendall(b"hi"); d = b.recv(99)
+                except OSError as e: d = os.strerror(e.errno or 0).encode()
+                c.sendall(d.ljust(99))
     except (OSError, EOFError): pass
     finally: c.close()
 def far():

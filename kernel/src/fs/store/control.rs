@@ -13,6 +13,9 @@
 //!   check vda [data]        compare everything with everything
 //!   unlock vda BLOCK KEY    what is encrypted from that block on becomes the disk
 //!                           vda-clear; the key are 64 bytes, as 128 letters
+//!
+//! All that is for root. Other users can have volumes of their own, whose names
+//! begin with the user's number and a dot, and mount them on folders of theirs.
 use super::*;
 use crate::dev::disk;
 use crate::fs::file::{File, Ops};
@@ -45,11 +48,31 @@ fn is_empty(d: &dyn Disk) -> Res<bool> {
     }
     Ok(true)
 }
+/// May this user do that?
+fn may(user: u32, w: &[&str]) -> Res<()> {
+    let own = |v: &str| v.split_once(':').and_then(|(_, n)| n.split_once('.')).is_some_and(|(n, _)| *n == *format!("{user}"));
+    let good = match w {
+        ["create" | "delete", v] => own(v),
+        ["snapshot" | "copy", v, new] => own(v) && own(new),
+        ["mount", v, place] => own(v) && at(place)?.inode.stat().uid == user,
+        ["unmount", place] => {
+            let v = at(place)?.inode.stored().ok_or(EINVAL)?.vol.clone();
+            let name = v.store.core.lock().vols.get(&v.id).map(|r| format!(":{}", r.name));
+            name.is_some_and(|n| own(&n))
+        }
+        _ => false,
+    };
+    if good && crate::proc::may_lead(user) && crate::cell::here() == 0 { Ok(()) } else { Err(EPERM) }
+}
 fn run(line: &str) -> Res<()> {
     // One at a time.
     static TURN: Turn = Turn::new();
     let _turn = TURN.take();
     let w: Vec<&str> = line.split_whitespace().collect();
+    let c = crate::proc::cred();
+    if !c.has(crate::proc::cap::SYS_ADMIN) {
+        may(c.euid, &w)?;
+    }
     match w[..] {
         ["unlock", d, first, key] => {
             let k = disk(d)?;
@@ -90,7 +113,7 @@ fn run(line: &str) -> Res<()> {
         }
         ["close", d] => store(d)?.close(false),
         ["close", d, "drop"] => store(d)?.close(true),
-        ["create", v] if !v.contains('@') => volume(v).and_then(|(s, n)| s.create(n)),
+        ["create", v] if !v.contains('@') => volume(v).and_then(|(s, n)| s.create(n, (c.euid, c.egid))),
         ["snapshot", v, new] => {
             let ((s, n), (t, m)) = (volume(v)?, volume(new)?);
             if !Arc::ptr_eq(&s, &t) || m.split_once('@').is_none_or(|x| x.0 != n || x.1.is_empty()) {
@@ -161,7 +184,6 @@ impl Ops for Control {
         buf.put(l.as_bytes().get(off as usize..).unwrap_or(&[]))
     }
     fn write(&self, _: &File, buf: &mut Buf, _: u64) -> Res {
-        crate::proc::right(crate::proc::cap::SYS_ADMIN)?;
         if buf.left() > 4096 {
             return Err(EINVAL);
         }

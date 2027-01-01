@@ -44,7 +44,12 @@ pub struct Cred {
     /// no rights, 4 it leaves the permitted ones, 6 no new ambient ones.
     /// Each has a lock in the bit above it.
     pub bits: u32,
+    /// In a cell with people of its own (docs/CELLS.md): the number that is root
+    /// there, the first of theirs. What rights they have is for what is theirs.
+    pub people: Option<u32>,
 }
+/// So many numbers such a cell has. Those of user U are U * 65536 and up.
+pub const PEOPLE: u32 = 65536;
 /// The single rights that root's power is made of, numbered as in the manual
 /// page capabilities(7), from which the rules here come, too.
 pub mod cap {
@@ -69,35 +74,70 @@ pub mod cap {
     pub const MKNOD: u32 = 27;
     /// Those that are about files: they follow the user that counts for files.
     pub const FILES: u64 = 1 << 32 | 1 << MKNOD | 1 << 9 | 0b11111;
+    /// What root in a cell with people of its own can have: nothing that reaches
+    /// further than that cell.
+    pub const OF_PEOPLE: u64 = 1 << CHOWN | 1 << DAC_OVERRIDE | 1 << FOWNER | 1 << FSETID | 1 << KILL | 1 << SETGID | 1 << SETUID | 1 << SETPCAP | 1 << NET_BIND_SERVICE | 1 << SYS_CHROOT;
 }
 pub const ALL_CAPS: u64 = (1 << 41) - 1;
 impl Cred {
     /// A user without any rights, and without a way to get some.
     pub fn plain(uid: u32, gid: u32) -> Cred {
-        Cred { uid, euid: uid, suid: uid, fsuid: uid, gid, egid: gid, sgid: gid, fsgid: gid, groups: Vec::new(), effective: 0, permitted: 0, inheritable: 0, ambient: 0, bounding: 0, bits: 0 }
+        Cred { uid, euid: uid, suid: uid, fsuid: uid, gid, egid: gid, sgid: gid, fsgid: gid, groups: Vec::new(), effective: 0, permitted: 0, inheritable: 0, ambient: 0, bounding: 0, bits: 0, people: None }
     }
+    /// One of the people of a cell.
+    pub fn one_of(first: u32, uid: u32, gid: u32, groups: Vec<u32>) -> Cred {
+        let most = if uid == first { cap::OF_PEOPLE } else { 0 };
+        Cred { effective: most, permitted: most, bounding: cap::OF_PEOPLE, groups, people: Some(first), ..Cred::plain(uid, gid) }
+    }
+    /// A right over the machine: nobody in a cell has one. Whoever asks for a
+    /// right that people of a cell may have too has to say so, with the next two.
     pub fn has(&self, right: u32) -> bool {
+        self.people.is_none() && self.has_here(right)
+    }
+    /// A right over the caller's own cell.
+    pub fn has_here(&self, right: u32) -> bool {
         self.effective >> right & 1 != 0
+    }
+    /// A right over something that belongs to that user and group.
+    pub fn has_over(&self, right: u32, uid: u32, gid: u32) -> bool {
+        self.has_here(right) && self.knows(uid) && self.knows(gid)
+    }
+    fn knows(&self, id: u32) -> bool {
+        self.people.is_none_or(|first| id.wrapping_sub(first) < PEOPLE)
+    }
+    /// Is that one of this user's people? It may do with their files and programs
+    /// what root may do with everybody's. Not from within a cell.
+    /// May files of `s` be given to these (u32::MAX: left as they are)?
+    pub fn may_give(&self, s: &Stat, uid: u32, gid: u32) -> bool {
+        let mine = |u: u32, own: u32| u == u32::MAX || u == own || self.leads(u);
+        // In a cell there is no number for anybody else.
+        self.has_over(cap::CHOWN, s.uid, s.gid)
+            || (self.leads(s.uid) || may_lead(self.fsuid) && s.uid == self.fsuid && crate::cell::here() == 0) && mine(uid, self.fsuid) && mine(gid, self.fsgid)
+            || self.fsuid == s.uid && (uid == u32::MAX || uid == s.uid) && (gid == u32::MAX || gid == self.fsgid || self.groups.contains(&gid))
+    }
+    pub fn leads(&self, uid: u32) -> bool {
+        may_lead(self.fsuid) && uid / PEOPLE == self.fsuid && crate::cell::here() == 0
     }
     /// After a change of user: `was` is how it was before.
     pub fn user_changed(&mut self, was: &Cred) {
         if self.bits & 4 != 0 {
             return;
         }
-        let root = |c: &Cred| c.uid == 0 || c.euid == 0 || c.suid == 0;
+        let r = self.people.unwrap_or(0);
+        let root = |c: &Cred| c.uid == r || c.euid == r || c.suid == r;
         if root(was) && !root(self) {
             if self.bits & 16 == 0 {
                 self.permitted = 0;
             }
             self.ambient = 0;
         }
-        if was.euid == 0 && self.euid != 0 {
+        if was.euid == r && self.euid != r {
             self.effective = 0;
-        } else if was.euid != 0 && self.euid == 0 {
+        } else if was.euid != r && self.euid == r {
             self.effective = self.permitted;
-        } else if was.fsuid == 0 && self.fsuid != 0 {
+        } else if was.fsuid == r && self.fsuid != r {
             self.effective &= !cap::FILES;
-        } else if was.fsuid != 0 && self.fsuid == 0 {
+        } else if was.fsuid != r && self.fsuid == r {
             self.effective |= self.permitted & cap::FILES;
         }
         self.effective &= self.permitted;
@@ -107,12 +147,13 @@ impl Cred {
         if self.euid != was.euid || self.egid != was.egid {
             self.ambient = 0;
         }
-        if self.bits & 1 == 0 && (self.uid == 0 || self.euid == 0) {
+        let root = self.people.unwrap_or(0);
+        if self.bits & 1 == 0 && (self.uid == root || self.euid == root) {
             self.permitted = self.inheritable | self.bounding;
             if limited {
                 self.permitted &= was.permitted;
             }
-            self.effective = if self.euid == 0 { self.permitted } else { self.ambient };
+            self.effective = if self.euid == root { self.permitted } else { self.ambient };
         } else {
             self.permitted = self.ambient;
             self.effective = self.ambient;
@@ -132,23 +173,30 @@ impl Cred {
             return Ok(());
         }
         let dir = s.mode & crate::fs::S_IFMT == crate::fs::S_IFDIR;
-        let all = self.has(cap::DAC_OVERRIDE) && (dir || want & 1 == 0 || s.mode & 0o111 != 0);
-        let look = self.has(cap::DAC_READ_SEARCH) && (want == 4 || dir && want & 2 == 0);
+        let all = self.over(cap::DAC_OVERRIDE, s) && (dir || want & 1 == 0 || s.mode & 0o111 != 0);
+        let look = self.over(cap::DAC_READ_SEARCH, s) && (want == 4 || dir && want & 2 == 0);
         if all || look {
             Ok(())
         } else {
             Err(EACCES)
         }
     }
+    fn over(&self, right: u32, s: &Stat) -> bool {
+        self.has_over(right, s.uid, s.gid) || self.leads(s.uid)
+    }
+    /// The set-user-ID bits of a program in a cell count only among its people.
+    pub fn may_become(&self, s: &Stat) -> bool {
+        self.knows(s.uid) && self.knows(s.gid)
+    }
     pub fn check_sticky(&self, dir: &Stat, s: &Stat) -> Res<()> {
-        if dir.mode & 0o1000 != 0 && !self.has(cap::FOWNER) && self.fsuid != s.uid && self.fsuid != dir.uid {
+        if dir.mode & 0o1000 != 0 && !self.over(cap::FOWNER, s) && self.fsuid != s.uid && self.fsuid != dir.uid {
             Err(EPERM)
         } else {
             Ok(())
         }
     }
     pub fn owns(&self, s: &Stat) -> Res<()> {
-        if self.has(cap::FOWNER) || self.fsuid == s.uid {
+        if self.over(cap::FOWNER, s) || self.fsuid == s.uid {
             Ok(())
         } else {
             Err(EPERM)
@@ -156,7 +204,15 @@ impl Cred {
     }
 }
 
-/// Does the caller have this right?
+/// Can this user have people? Not root, whose are all, and not "nobody".
+pub fn may_lead(uid: u32) -> bool {
+    (1..65534).contains(&uid)
+}
+/// Does the caller have this right over its own cell?
+pub fn right_here(which: u32) -> Res<()> {
+    if cred().has_here(which) { Ok(()) } else { Err(EPERM) }
+}
+/// Does the caller have this right over the machine?
 pub fn right(which: u32) -> Res<()> {
     if cred().has(which) {
         Ok(())
@@ -430,7 +486,7 @@ pub fn ask_first(signo: i32) {
     }
 }
 pub fn process(pid: i32) -> Option<Arc<Process>> {
-    any_process(pid).filter(|p| cell::sees(p))
+    any_process(cell::meant(pid)).filter(|p| cell::sees(p))
 }
 pub fn all() -> Vec<Arc<Process>> {
     PROCESSES.lock().values().filter(|p| cell::sees(p)).cloned().collect()
@@ -451,7 +507,7 @@ pub fn cred() -> Arc<Cred> {
     sched::try_current().map_or_else(root_cred, |t| t.cred.lock().clone())
 }
 fn root_cred() -> Arc<Cred> {
-    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), effective: ALL_CAPS, permitted: ALL_CAPS, inheritable: 0, ambient: 0, bounding: ALL_CAPS, bits: 0 })
+    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), effective: ALL_CAPS, permitted: ALL_CAPS, inheritable: 0, ambient: 0, bounding: ALL_CAPS, bits: 0, people: None })
 }
 pub fn limit(which: usize) -> u64 {
     sched::try_current().map_or(1024, |t| t.proc.limits.lock()[which].0)
