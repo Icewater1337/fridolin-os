@@ -8,7 +8,8 @@ The parts, each a start of our system with the same disk: "install" from the ISO
 network, clock, disk, devices, how much it takes at rest, off and on again, "plug": both
 are switched off in the middle of work, "back": they come back by themselves; and only when
 asked for "usb": its devices come and go, "idle": they fall asleep, "button": how it
-switches itself off, "locked": and when nobody is there, "pulls": its plug is pulled over
+switches itself off, "locked": and when nobody is there, "off" and "after": it is locked and this
+whole system goes off, and it is there again, "pulls": its plug is pulled over
 and over, "starts": it is started so. The ISO is Microsoft's trial; it is never part of
 anything that is given away. FOLDER gets pictures of the screen."""
 import base64, hashlib, http.server, os, re, socket, subprocess, sys, threading, time, zlib
@@ -44,13 +45,13 @@ def host(iso, folder, parts):
     memory, cpus = os.environ.get("MEM", "8"), os.environ.get("CPUS", "4")
     result = 0
     for part in parts:
-        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "locked": 200, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
+        minutes = int(os.environ.get("MINUTES", {"install": 190, "use": 150, "usb": 120, "idle": 120, "button": 200, "locked": 200, "off": 90, "after": 90, "pulls": 290, "starts": 290, "plug": 170, "back": 90}[part]))
         # With a network it loads its updates before anybody can use it. That takes an hour here.
         net = "user,restrict=on" if part == "install" and os.environ.get("ALONE") else "user"
         cmd = ["out/vm", "-arch", "amd64", "-machines", "-mem", f"{int(memory) + 3}G", "-cpus", os.environ.get("ALL", cpus), "-net", net, "-up", "-time", str(60 * minutes),
                "-disk", disk, "-disk", iso, "-job", f"LOOK={os.environ.get('LOOK', '')} START_MINUTES={os.environ.get('START_MINUTES', 200)} ENDS={os.environ.get('ENDS', '')} python3 /tests/windows.py inside {part} {memory} {cpus} {minutes}"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
-        good = False
+        good, passed = False, 0
         with open(f"{folder}/{part}.log", "w") as log:
             for l in p.stdout:
                 if m := re.search(r"PICTURE (\S+) (\S+)", l):
@@ -62,8 +63,12 @@ def host(iso, folder, parts):
                 print(l, end="", flush=True)
                 log.write(l)
                 log.flush()
-                good |= f"WINDOWS PASS {part}" in l
-        code = p.wait()
+                if f"WINDOWS PASS {part}" in l:
+                    good, passed = True, time.time()
+            code = p.wait()
+            l = f"after that our system needed {time.time() - passed:.0f} s to go off\n" if good else ""
+            print(l, end="", flush=True)
+            log.write(l)
         fine = good and code in ((0, 124, 125, 137) if part == "plug" else (0,))
         if not fine:
             print(f"WINDOWS FAIL {part} ({code})", flush=True)
@@ -591,8 +596,9 @@ def idle():
 
 def button():
     """Does it switch itself off within the time it gets when this whole computer goes off, with a
-    press every two and a half minutes? One press is not always enough for 26H2: "The attempt by user
-    ... to restart/shutdown computer ... failed", said its log. And updates take their time. The
+    press every two and a half minutes and a battery that runs out if it does not listen? 26H2 breaks
+    it off now and then: "The attempt by user ... to restart/shutdown computer ... failed", said its
+    log, and is locked then. And updates take their time. The
     pictures show what it does meanwhile. ENDS: it is told to end programs without asking anybody."""
     end, n, took = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), 0, []
     ends = os.environ.get("ENDS") == "1"
@@ -607,13 +613,13 @@ def button():
         if n % 2:
             writes()  # signing out takes longer then
         began, shots = time.time(), []
-        p = subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen(["pc", "stop", "--battery", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         while time.time() < began + 890 and " on " in pc("ls").stdout:
             t = round(time.time() - began)
             shots.append((t, subprocess.run(["pc", "picture", "win"], capture_output=True).stdout))
             time.sleep(3 if t < 60 or t % 150 < 30 else 12)
             if p.poll():  # it has said that it is still on
-                p = subprocess.Popen(["pc", "stop", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                p = subprocess.Popen(["pc", "stop", "--battery", "win"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         took.append(round(time.time() - began) if " off " in pc("ls").stdout else "stays")
         say(f"off {n}: ends {ends}:", took[-1])
         if took[-1] == "stays" or took[-1] > 100:
@@ -636,6 +642,34 @@ def button():
         wait(60, "started")
     say(*took)
     check("the button", "stays" not in took, *took)
+    stop()
+
+
+def ended():
+    return ask("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 400 | ? { $_.Id -in 1074, 1073, 41, 6006, 6008, 13, 109, 524, 105, 42, 86 } | select -First 8 | "
+               "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + (($_.Message -replace '\\s+', ' ') + (' ' * 200)).Substring(0, 200).Trim() }")
+
+
+def off():
+    """Somebody has locked it, and then this whole system is switched off: the end of this is that."""
+    pc("start", "win")
+    wait(60, "started")
+    logged_on()
+    pc("type", "win", "win+l")
+    time.sleep(60)
+    check("it is locked", ask("[bool](Get-Process LogonUI -ErrorAction 0)") == "True")
+    picture("off")
+
+
+def after():
+    """It is there again by itself. Did it end in order?"""
+    wait(60, "after")
+    said = ended()
+    say("how it ended:", said)
+    check("its battery ran out", " 524 " in said)
+    check("it ended in order", " 6006 " in said and " 41 " not in said and " 6008 " not in said)
+    check("the battery is gone", (left := ask("(Get-CimInstance Win32_Battery).EstimatedChargeRemaining")) == "", left)
+    whole()
     stop()
 
 
@@ -687,8 +721,7 @@ def locked():
                 else:
                     pc("start", "win")
                     wait(60, "started")
-                    say("how it ended:", ask("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 400 | ? { $_.Id -in 1074, 1073, 41, 6006, 6008, 13, 109, 524, 105, 42, 86 } | select -First 8 | "
-                                             "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + (($_.Message -replace '\\s+', ' ') + (' ' * 200)).Substring(0, 200).Trim() }"))
+                    say("how it ended:", ended())
                     for _ in range(30):
                         time.sleep(10)
                         if ask("(Get-Process explorer, LogonUI -ErrorAction 0).Name") == "explorer":
@@ -894,7 +927,7 @@ def end(part):
 if sys.argv[1] == "inside":
     part, memory, cpus, minutes = sys.argv[2], *map(int, sys.argv[3:6])
     service()
-    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "locked": locked, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
+    {"install": lambda: install(memory, cpus, minutes), "use": use, "usb": usb, "idle": idle, "button": button, "locked": locked, "off": off, "after": after, "pulls": pulls, "starts": starts, "plug": plug, "back": back}[part]()
     end(part)
 else:
     host(sys.argv[1], sys.argv[2], sys.argv[3:] or ["install", "use", "plug", "back"])
