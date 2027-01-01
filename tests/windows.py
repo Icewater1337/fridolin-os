@@ -641,13 +641,16 @@ def button():
 
 def locked():
     """What makes a Windows switch itself off that somebody has locked, or that has locked itself?
-    Others say that it does not listen to one press of the button then. So: what helps?"""
+    It does not listen to the button then. So: what helps? ENDS: its own setting for it."""
     ways = {"once": ["power"], "twice at once": ["power", "power"], "twice": ["power", 3, "power"],
             "shift": ["shift", 3, "power"], "space": ["space", 3, "power"], "ctrl+alt+del": ["ctrl+alt+del", 3, "power"]}
     end, took, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), {}, 0
     pc("start", "win")
     wait(60, "started")
     logged_on()
+    say("its settings:", ask("$w = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows'; $p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'; "
+                             "'' + (Get-ItemProperty $w).ShutdownWarningDialogTimeout + ' ' + (Get-ItemProperty $p).shutdownwithoutlogon" +
+                             ("; Set-ItemProperty $w ShutdownWarningDialogTimeout 1 -Type DWord; (Get-ItemProperty $w).ShutdownWarningDialogTimeout" if os.environ.get("ENDS") == "1" else "")))
     while time.time() < end:
         for rest in (20, 420):
             for way, steps in ways.items():
