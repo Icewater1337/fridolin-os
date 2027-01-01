@@ -341,12 +341,18 @@ def logged_on():
         # The usual version has its pages in front of a desktop that is there already.
         if ask("[bool](Get-Process explorer -ErrorAction 0)") == "True" and notepad(10):
             say("the desktop", on)
+            beats = "[Diagnostics.Stopwatch]::GetTimestamp()"  # since its start
+            there = int(ask(beats))
             restarts()
             try:
                 why()
             except OSError as e:
                 say("no answer why:", e)
-            return time.sleep(60)
+            time.sleep(60)
+            if int(ask(beats)) > there:
+                return
+            say("it has restarted once more, by itself")  # and may have its pages again
+            continue
         before = seen
         picture(f"logon-{i:03d}", always=False)
         if seen != before:
@@ -651,12 +657,13 @@ def ended():
 
 
 def off():
-    """Somebody has locked it, and then this whole system is switched off: the end of this is that."""
+    """Somebody has locked it, and then this whole system is switched off: the end of this is that.
+    ENDS: it has been locked for half an hour, so that its screen may be dark."""
     pc("start", "win")
     wait(60, "started")
     logged_on()
     pc("type", "win", "win+l")
-    time.sleep(60)
+    time.sleep(1800 if os.environ.get("ENDS") == "1" else 60)
     check("it is locked", ask("[bool](Get-Process LogonUI -ErrorAction 0)") == "True")
     picture("off")
 
