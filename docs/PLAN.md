@@ -1,6 +1,6 @@
 # Plan: a native OS for fridolin
 
-30 December 2026. Status: **milestones 0 and 3 passed**. M1, M2, M4 and M4b (Windows) are
+1 January 2027. Status: **milestones 0 and 3 passed**. M1, M2, M4 and M4b (Windows) are
 built and tested in virtual machines; in each, something is still open that only a person can do (a
 login with a real account, a week as a node, the real PC; see their results). Started on 28 December 2026, for one PC model (GMKtec
 EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its own
@@ -419,17 +419,17 @@ one of GitHub's.
 
 | Condition | Result |
 | --- | --- |
-| 1. Installs from Microsoft's unchanged file and comes back after a restart | **Yes**: LTSC in 10 of 10 attempts, after 33 to 67 minutes. A file with answers took the place of a person there. By hand, in the browser, the installer was done on the Mac, emulated, up to the questions of the first start; those **still need a person** once |
-| 2. Screen, keyboard, mouse, network, clock, switching off | **Yes.** Windows has a driver for every device; the clock is right to 0.6 s; the power button takes 10 to 60 s |
-| 3. At rest less than a twentieth of a processor | **Not there: 9.2 %**, 20 minutes after a start, without updates and search. It leaves its machine 234 times a second then. Each time costs 55 microseconds there, and about one on a real computer. **Only the PC can show** what is left |
+| 1. Installs from Microsoft's unchanged file and comes back after a restart | **Yes**: LTSC in 98 of 98 attempts, after 32 to 88 minutes, half of them within 46. The usual 26H2, which loads its updates before it lets anybody in, in 41 of 57 attempts since the last mistake of ours was corrected, after 74 to 182 minutes, half of them within 123. Of the other 16, three were too slow for the test's time, one got no licence and switched itself off, and twelve were spoiled by the test itself: it pressed the power button or "Esc" too early, did not expect that Windows breaks its shutdown off, or lost its helper in there. None stood still; one did before (see below). A file with answers took the place of a person there. By hand, in the browser, the installer was done on the Mac, emulated, up to the questions of the first start; those **still need a person** once |
+| 2. Screen, keyboard, mouse, network, clock, switching off | **Yes.** Windows has a driver for every device; the clock is right to 1.7 s. The power button takes 13 to 88 s with LTSC, 55 to 214 s with 26H2, and 324 s once with updates at its end. A **locked** Windows does not listen to it; a battery that runs out helps there (see below) |
+| 3. At rest less than a twentieth of a processor | **Not there: 9.2 %** with LTSC, 7.9 to 12 % with 26H2, without updates and search. With them 26H2 is not at rest on its first day at all: it updates itself, with up to two processors. LTSC leaves its machine 234 times a second then. Each time costs 55 microseconds there, and about one on a real computer. **Only the PC can show** what is left |
 | 4. Reaches the internet, but not this computer or its neighbours | **Yes**, tried from Windows and from Linux: addresses of this computer, of the network around it and of a cloud's own services. The keeper sits in an empty cell |
-| 5. Pulled plugs leave a Windows that starts | **Yes**: 5 of 5 pulled in the middle of writing, and 7 of 7 times it was there again by itself after the whole computer had restarted |
+| 5. Pulled plugs leave a Windows that starts | **Yes**: 59 of 59 pulled in the middle of writing, and 7 of 7 times it was there again by itself after the whole computer had restarted. In an earlier round one 26H2 went through its own "Automatic Repair" after that; we do not know why. LTSC started 945 of 945 times in a row, in five machines, each time with its network |
 | 6. Less than 10 MB, no memory while none runs | **Yes**, see below |
 
 | Check | Result |
 | --- | --- |
-| All checks, ARM | 67 of 67 in 567 s |
-| All checks, x86-64 on GitHub, three kinds of AMD EPYC: 9V74, 9V45, 7763 | 85 of 85 in 1,141, 1,112 and 1,259 s, Claude Code 100 of 100 in a row |
+| All checks, ARM | 69 of 69 in 605 s |
+| All checks, x86-64 on GitHub's AMD EPYC 7763 | 88 of 88 in 1,275 s, Claude Code 100 of 100 in a row. Before the last check was added, 87 of 87 on a 9V45 and a 9V74 as well, in 1,120 and 1,181 s |
 | An ordinary Linux in such a PC, `make guest-check`, there | 22 s; 30 MB/s each way |
 | Windows' disk, there | writes and reads back 512 MB with 130 to 260 MB/s |
 | Windows' network, there | 2 to 12 MB/s, while it is busy with its updates |
@@ -438,7 +438,7 @@ one of GitHub's.
 | --- | --- |
 | On the disk | 5.6 MB: 1.4 MB of our program, 4.2 MB of firmware |
 | In memory while no PC runs | nothing: the service sleeps until somebody calls it. While a browser is let in it stays, with about 10 MB |
-| Our code | 9,700 lines: the kernel's part 1,000, the devices 5,900, the keeper, the service and the page 2,800 |
+| Our code | 10,300 lines: the kernel's part 1,000, the devices 6,400, the keeper, the service and the page 2,900 |
 | The screen in the browser | only what has changed, compressed |
 
 **What turned out different**
@@ -464,6 +464,68 @@ one of GitHub's.
   processor that sleeps, and that nothing but its beat wakes, gets 64 now, as in any PC. The
   newer Windows (26H2) asks for each beat by itself, 500 times a second; for a sleeping
   processor that comes to the same 64. The check `ticks` counts both.
+- **One installation of 26H2 stood still for good**, near its end: Windows' driver for the USB
+  controller waited, in the interrupt, for work on a device that never came to its end. Looking
+  for the reason we found two things that no real controller does. Each key and each move of the
+  pointer started its device's end again by itself, also one that the driver had just stopped;
+  and Windows does stop the pointer for a while in each start. And a transfer was done and
+  interrupted before the processor that had asked for it could go on. Both are corrected and have
+  a test (`go test ./pc`). **That they were the reason is likely, not proven**: we could not bring
+  it about again on purpose, not with 1,000 devices taken away and given back while somebody
+  types. The keeper's report tells now how the controller stands, should it ever come back.
+- **A keyboard that sleeps has to say when somebody types.** Windows can let the keyboard and the
+  pointer sleep while nobody uses them. Ours claimed that they wake it, but never did; it only
+  worked because of the mistake above, that their ends went on by themselves. With that corrected,
+  a sleeping keyboard was deaf. Now they do as the standard says. LTSC let its pointer and its keyboard
+  sleep and wake about 200 times in each of five rounds, and heard the keys after that 50 of 50 times.
+- **26H2 does not always switch itself off at one press.** Our pictures show why: one of its own
+  background tasks, which registers the computer with Microsoft, does not end in time. Windows then
+  asks "Closing 1 app and shutting down": "Shut down anyway" or "Cancel". When nobody clicks for a
+  minute it breaks off and shows its lock screen. That is Windows, on any slow PC. We had blamed our
+  many presses, wrongly.
+- **A locked Windows does not listen to the power button at all**, and one that broke its shutdown
+  off is locked. 85 of 85 tries failed: one press or two, with a key before it, with Ctrl+Alt+Del
+  before it, with Windows' own setting for it. But it believes a battery. So there is a socket in
+  the PC that stays empty until it is needed. When this whole computer goes off and a PC shows the
+  same screen a minute after the button, a battery is plugged in there that runs out: 50, 20, 3
+  percent. Windows switched itself off in order then in 17 of 17 tries: LTSC after 51 to 83 s, 26H2
+  after 75 to 94 s, and once after some 500. With everything together, the whole computer going off
+  while LTSC is locked: 9 of 9, after 113 to 123 s, also when it had been locked for half an hour, and
+  each was there again by itself. 26H2 went off 6 of 6 times within 72 to 475 s, also where it had
+  broken its shutdown off before. Empty from the start did nothing, Windows wants to see it go down. And
+  where it cannot hibernate, as here, it would do nothing either; the answers that our keeper gives
+  its installer change that one value. There is a setting too with which the button alone would do.
+  But then it would throw away what is not saved without a question, also when somebody sits there.
+- **We pulled the plug in the middle of an update.** When this whole computer goes off, a PC had
+  five minutes. A slow one was still at "Updates are underway" then. Windows survived it, but
+  nobody should count on that: it has 15 minutes now. `pc stop` pulls no plug by itself; it says
+  after five minutes that the PC is still on.
+- **Nobody had ever tried it: the whole computer goes off while a PC runs.** When the test with Windows
+  did, each Windows lost its power at once. It was the test, which kept the service by itself, so
+  that nobody waited for it. As the system has it, it waits. But on the way we found that the data
+  disk was not closed in order: the first program kept the door by which it wakes the service, and
+  that is a file on this disk. Nothing was lost by it, the next start looks such a disk through. The
+  check `pc-off` does all this with our own system in the PC.
+- **A disk that is honest costs little.** Windows asks thousands of times that everything be safe
+  on the disk. We tried a disk that only says so: that saves one to six percent of an installation.
+  It stays honest. The check `killed` shows that nothing is lost of what a killed program had
+  written.
+- **Some of our bad news was the test's own.** One of our tests of the devices stood still once in some
+  hundred runs: it took two locks in the wrong order, which only the test did. "Why did my PC restart?" does not listen to the
+  keyboard, only to the mouse. And 26H2 is so busy with its updates that our helper in it got its
+  turn after half an hour: that looked like a Windows that had not started. The test also pressed
+  "Esc" just when the PC started, which opens the firmware's setup, as on any PC.
+- **The network card kept silent where a real one speaks.** One start of 26H2 out of many was
+  without an address. Reading Intel's data sheet once more, line by line, we found: whoever looks
+  at our card without an interrupt lost what had happened, and could mask the card for good. And it
+  did not say when it had no room for frames any more. Both are corrected and have a test. Whether
+  that was the reason, we do not know. Since then LTSC was in its network in 945 of 945 starts.
+- **A program could stand still in a bucket because of its own clock.** It asked for one that is
+  always due, and we let it ring every 50 microseconds at most. On GitHub a bucket is a machine in
+  a machine in a machine: only setting the clock takes longer there. So it had rung again before
+  the program got to its next instruction. Now it rings no sooner than after four times what
+  setting it has taken lately. On a real computer that is less than a microsecond. The check
+  `calls-slowly` has such a clock.
 - **Windows had no driver for the graphics card** until ours called itself an ordinary VGA
   card. The picture was there before, but Windows listed a device that it did not know.
 - **The clock with the battery forgot what it was set to** when the PC was switched off. Windows

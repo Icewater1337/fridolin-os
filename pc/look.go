@@ -3,7 +3,7 @@ package pc
 import "image"
 
 // Unchanged: two pictures of the same screen show the same, but for a clock for example. What is
-// dark says nothing: so look those that switch themselves off, and Windows that installs updates.
+// dark says nothing: so looks Windows when it installs updates, and mostly when it shuts down.
 func Unchanged(a, b *image.RGBA) bool {
 	if a == nil || b == nil || a.Rect != b.Rect || Dark(b) {
 		return false

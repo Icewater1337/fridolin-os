@@ -26,10 +26,11 @@ It needs a processor of AMD, as [FrIDE's buckets](BUCKETS.md) do.
 3. On the page: "Add a file from this device" and choose the file. Then give the new PC a
    name, choose the file under "Install from", and "Make it".
 4. Start it and open its screen. Windows' installer asks its questions, as on any PC, and
-   restarts by itself several times. On the slow computers of our tests that took 35 to 110
-   minutes. Before it lets anybody in, it loads updates, and it may stop there with one of two
+   restarts by itself several times. On the slow computers of our tests that took 35 to 90
+   minutes with LTSC, and one to three hours with the usual version. Before it lets anybody in, it loads updates, and it may stop there with one of two
    pages: at "Why did my PC restart?" go on with "Next", at "Something went wrong" with "Try
-   again". Both come from Windows itself.
+   again". Use the mouse, the first one does not listen to the keyboard. Both come from Windows
+   itself.
 5. When it is done, take the file out: `pc set NAME --installer none`. It is not needed
    any more, and `pc drop FILE` gives back its room.
 
@@ -53,7 +54,8 @@ pc start windows
 | Network | the internet. Not this computer, not fridolin or FrIDE, not another PC, not your local network, unless you say so |
 | Clock | begins with the time in London. Windows corrects it from the internet as soon as it can, and it stays that way |
 | Disk | takes only as much room as is in it |
-| On and off | "Power button", as on a PC: Windows shuts down. When this system is switched off or restarts, it does that with each PC and starts them again afterwards |
+| On and off | "Switch off" and `pc stop` press the power button, as on a PC: Windows shuts down. With updates at its end that takes minutes. Now and then it asks whether it should close an app, and locks itself when nobody clicks "Shut down anyway" within a minute. **A locked Windows does not listen to the button**; you are told so after a minute. Sign in and switch it off there, or use "Battery empty" (`pc stop --battery`): Windows then switches itself off in order, but does not ask what to save |
+| When this system goes off | it does both for each PC, the button first, and starts them again afterwards. After 15 minutes it pulls the plug |
 
 **A way in from outside**, for Remote Desktop for example, once you have switched that on in
 Windows:
@@ -91,20 +93,24 @@ the next start of the PC.
 | Part | Where | What it does |
 | --- | --- | --- |
 | Kernel | `kernel/src/arch/x86_64/bucket/pc.rs` | the PC's processors with their interrupts and clocks, and the interface by which Windows knows that it is in a virtual machine |
-| Devices | `pc/` | disk (NVMe), USB with keyboard, pointer and the installer's drive, network card (Intel 82574), screen, and the small network around it. Written in Go, tested by itself with `go test ./pc` |
+| Devices | `pc/` | disk (NVMe), USB with keyboard, pointer, the installer's drive and a battery when one is needed, network card (Intel 82574), screen, and the small network around it. Written in Go, tested by itself with `go test ./pc` |
 | Keeper | `init/pckeeper.go` | one for each PC that runs |
 | Service and command | `init/pcs.go`, `init/pcpage.go` | which PCs there are, the page, the ways out and in. It sleeps, and takes no memory, until somebody calls `pc`; it stays while a PC runs, a link is valid or a browser is let in |
 | Firmware | `/usr/lib/fridolin-os/pc-firmware` | OVMF (EDK II, BSD licence) as Debian builds it. The only part that is not ours, and it runs only inside the PC |
 
 Windows gets nothing installed by us: no drivers, no tools. Two settings of Microsoft's own
 turn off its installer's question for a security chip (TPM) and for Secure Boot, which these
-PCs do not have. Windows may therefore refuse large yearly updates of the usual version later;
+PCs do not have. A third one says that Windows is to switch itself off when a battery runs out.
+For a Windows that did not get that from our installation, type once, as its administrator:
+`powercfg /setdcvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 3`. Windows may therefore refuse large yearly updates of the usual version later;
 the installer's file of the new version does them.
 
 ## How it is tested
 
 - `out/check -arch amd64 pc`: our own system in such a PC, with its disk, screen, keyboard, power
   button and pulled plug, the page, and what the keeper can reach.
+- `out/check -arch amd64 pc-off`: the whole system goes off while such a PC runs, and both are there
+  again.
 - `out/check -arch amd64 ticks single`: the hypervisor's messages and Windows' odd single steps,
   each with a system of a few hundred bytes.
 - `make guest-check`: an unmodified Linux from Debian in such a PC. Its drivers for the network

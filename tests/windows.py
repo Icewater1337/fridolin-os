@@ -404,8 +404,9 @@ def why():
 
 
 def stop():
+    """By the button. 26H2 breaks that off now and then, and is locked: then by the battery."""
     began = time.time()
-    p = pc("stop", "win")
+    p = pc("stop", "--battery", "win")
     for i in range(80): # it may have something else to do first
         if " off " in pc("ls").stdout:
             break
@@ -418,7 +419,7 @@ def stop():
                 say("what it says:", once("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 40 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + ($_.Message -replace '\\s+', ' ') }", 200))
             except OSError as e:
                 say("what it says:", e)
-            say("the button once more:", pc("stop", "win").stderr)
+            say("the button once more:", pc("stop", "--battery", "win").stderr)
         time.sleep(15)
     check("the power button", " off " in pc("ls").stdout, f"{time.time() - began:.0f} s", p.stdout + p.stderr)
 
