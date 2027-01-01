@@ -651,6 +651,8 @@ def locked():
     say("its settings:", ask("$w = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows'; $p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'; "
                              "'' + (Get-ItemProperty $w).ShutdownWarningDialogTimeout + ' ' + (Get-ItemProperty $p).shutdownwithoutlogon" +
                              ("; Set-ItemProperty $w ShutdownWarningDialogTimeout 1 -Type DWord; (Get-ItemProperty $w).ShutdownWarningDialogTimeout" if os.environ.get("ENDS") == "1" else "")))
+    again()  # it looks at them when it starts
+    logged_on()
     while time.time() < end:
         for rest in (20, 420):
             for way, steps in ways.items():
