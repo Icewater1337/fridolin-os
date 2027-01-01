@@ -78,7 +78,7 @@ async function show() {
     const on = p.status === "on";
     const row = el("div", "", el("div", "", el("b", p.name), el("br"), el("small", `${on ? "on" : "off"} · ${p.memory / 1024} GB memory · ${p.cpus} processors · ${gb(p.used)} of ${p.disk} GB used` + (p.installer ? ` · ${p.installer} is in` : ""))));
     row.className = "one";
-    if (on) row.append(button("Screen", () => open(p.name), true), button("Switch off", () => ask(["stop", p.name])), button("Pull the plug", async () => { if (confirm(`What is not saved in ${p.name} is lost.`)) await ask(["stop", p.name, "--force"]) }));
+    if (on) row.append(button("Screen", () => open(p.name), true), button("Switch off", () => ask(["stop", p.name])), button("Battery empty", async () => { if (confirm(`Windows switches itself off then, also when it is locked and does not listen to the power button. What is not saved in ${p.name} is lost.`)) await ask(["stop", p.name, "--battery"]) }), button("Pull the plug", async () => { if (confirm(`What is not saved in ${p.name} is lost.`)) await ask(["stop", p.name, "--force"]) }));
     else {
       row.append(button("Switch on", async () => { await ask(["start", p.name]); open(p.name) }, true));
       if (p.installer) row.append(button("Take the file out", () => ask(["set", p.name, "--installer=none"])));

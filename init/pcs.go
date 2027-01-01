@@ -31,6 +31,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"fridolin-os/pc"
 )
 
 // pcs is the service that keeps ordinary PCs, for Windows for example (docs/WINDOWS.md).
@@ -54,6 +56,7 @@ const (
 	pcOffAtLast = 15 * time.Minute
 	pcAgain     = 150 * time.Second
 	pcListens   = 2 * time.Minute // one that starts does not hear the power button yet
+	pcIgnores   = time.Minute     // and one that is locked shows by then that it does not listen
 )
 
 // pcPlan is what stays of a PC.
@@ -145,7 +148,7 @@ func (k *pcs) serve() error {
 		var all sync.WaitGroup
 		for _, p := range k.list() {
 			all.Add(1)
-			go func() { defer all.Done(); p.end(false, true) }()
+			go func() { defer all.Done(); p.end(withAll) }()
 		}
 		all.Wait()
 		os.Exit(0)
@@ -253,7 +256,9 @@ const pcHelp = `pc keeps ordinary PCs in machines of their own, for Windows for 
                                  0.0.0.0:3389:3389 is one for the whole network
   pc set NAME ...                changes any of that, from its next start on;
                                  --installer none takes the file out
-  pc start NAME, pc stop NAME    as with the power button; --force: as with the plug
+  pc start NAME, pc stop NAME    as with the power button; --force: as with the plug;
+                                 --battery: as if its battery ran out. A Windows that
+                                 is locked only listens to that
   pc rm NAME                     removes it with all that is on its disk
   pc open [--network]            a link to the page with their screens; --network: also
                                  for other computers, from now on; --close: no longer
@@ -381,7 +386,9 @@ func (k *pcs) do(args []string, input io.Reader, say func(string)) ([]byte, erro
 	switch what {
 	case "new", "set":
 		known = pcOptions
-	case "stop", "rm":
+	case "stop":
+		known["force"], known["battery"] = false, false
+	case "rm":
 		known["force"] = false
 	case "open":
 		known["network"], known["close"] = false, false
@@ -434,7 +441,13 @@ func (k *pcs) do(args []string, input io.Reader, say func(string)) ([]byte, erro
 	case "start":
 		return one(func(p *pcOne) ([]byte, error) { return nil, p.start() })
 	case "stop":
-		return one(func(p *pcOne) ([]byte, error) { return nil, p.end(has["force"] != nil, false) })
+		how := byButton
+		if has["force"] != nil {
+			how = byPlug
+		} else if has["battery"] != nil {
+			how = byBattery
+		}
+		return one(func(p *pcOne) ([]byte, error) { return nil, p.end(how) })
 	case "rm":
 		return one(func(p *pcOne) ([]byte, error) { return nil, p.remove() })
 	case "picture":
@@ -935,10 +948,22 @@ func (p *pcOne) forget() {
 	}
 }
 
-// end switches it off. all: this whole computer is about to.
-func (p *pcOne) end(force, all bool) error {
+// How a PC is switched off.
+type pcEnd int
+
+const (
+	byButton  pcEnd = iota
+	byBattery       // also if it does not listen to the button, as if its power ran out
+	withAll         // the same, and then by the plug: this whole computer is about to go off
+	byPlug
+)
+
+// end switches it off. Windows does not listen to the power button while it is locked, and a
+// Windows that broke its shutdown off is locked. But it believes a battery that runs out.
+// Whether it listened shows: if not, the same is on its screen a minute later.
+func (p *pcOne) end(how pcEnd) error {
 	p.k.mu.Lock()
-	if all {
+	if how == withAll {
 		p.k.page.over = true
 	}
 	p.k.mu.Unlock()
@@ -948,38 +973,81 @@ func (p *pcOne) end(force, all bool) error {
 	if r == nil {
 		return nil
 	}
-	if !force {
-		// One press, as a person does it, as soon as a system in there listens. Windows breaks its
-		// shutdown off now and then and is there again, so another one follows after a while.
-		var asking, heard atomic.Bool
-		const beat = 5 * time.Second
-		within := pcOffWithin
-		if all {
-			within = pcOffAtLast
+	if how == byPlug {
+		r.proc.Kill()
+		<-r.ended
+		return nil
+	}
+	var asking, heard, deaf atomic.Bool
+	press := func() { // the keeper may be deaf too
+		defer asking.Store(false)
+		before, _ := p.look()
+		if before == nil || pc.Dark(before) { // to save power? Then a key brings it back
+			p.press([]string{"ctrl"})
+			time.Sleep(5 * time.Second)
+			before, _ = p.look()
 		}
-		for t := time.Duration(0); t < within && (heard.Load() || t < pcListens); t += beat {
-			if (!heard.Load() || t > 0 && t%pcAgain == 0) && !asking.Swap(true) {
-				go func() { // the keeper may be deaf
-					defer asking.Store(false)
-					if s, err := r.ask(pcWish{Do: "button"}); err == nil {
-						heard.Store(true)
-						s.Close()
-					}
-				}()
-			}
-			select {
-			case <-r.ended:
-				return nil
-			case <-time.After(beat):
-			}
+		s, err := r.ask(pcWish{Do: "button"})
+		if err != nil {
+			return
 		}
-		if !all {
-			return errors.New("it is still on. Look at its screen: if it installs updates, let it; if it is there again, press once more. What pulls the plug: pc stop --force " + p.plan.Name)
+		s.Close()
+		heard.Store(true)
+		select {
+		case <-r.ended:
+			return
+		case <-time.After(pcIgnores):
+		}
+		if now, _ := p.look(); !pc.Unchanged(before, now) {
+			return
+		}
+		note("%s does not listen to the power button", p.plan.Name)
+		if deaf.Store(true); how != byButton {
+			r.battery(50, 30*time.Second)
+			r.battery(20, 10*time.Second)
+			r.battery(3, 0)
 		}
 	}
-	r.proc.Kill()
-	<-r.ended
-	return nil
+	const beat = 5 * time.Second
+	within := pcOffWithin
+	if how == withAll {
+		within = pcOffAtLast
+	}
+	for t := time.Duration(0); t < within && (heard.Load() || t < pcListens); t += beat {
+		if (!heard.Load() || t > 0 && t%pcAgain == 0) && !asking.Swap(true) {
+			go press()
+		}
+		select {
+		case <-r.ended:
+			return nil
+		case <-time.After(beat):
+		}
+		if deaf.Load() && how == byButton {
+			return errors.New("it does not listen to the power button, as Windows does not while it is locked. Sign in and switch it off there. Or let it believe that its battery is empty; what is not saved there is lost then: pc stop --battery " + p.plan.Name)
+		}
+	}
+	if how == withAll {
+		note("%s gets its plug pulled", p.plan.Name)
+		r.proc.Kill()
+		<-r.ended
+		return nil
+	}
+	if deaf.Load() {
+		r.battery(100, 0)
+	}
+	return errors.New("it is still on. Look at its screen: if it installs updates, let it. What pulls the plug: pc stop --force " + p.plan.Name)
+}
+
+// battery plugs in one with so many percent left, or changes the one that is there. Windows only
+// switches itself off when it has seen one go down, not when it was empty from the start.
+func (r *pcRuns) battery(left int, then time.Duration) {
+	if s, err := r.ask(pcWish{Do: "battery", Port: left}); err == nil {
+		s.Close()
+	}
+	select {
+	case <-r.ended:
+	case <-time.After(then):
+	}
 }
 
 // ask opens a stream to the keeper.
@@ -1043,6 +1111,15 @@ func (p *pcOne) now() (*pcRuns, error) {
 
 // picture is what is on its screen.
 func (p *pcOne) picture() ([]byte, error) {
+	pic, err := p.look()
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	err = png.Encode(&out, pic)
+	return out.Bytes(), err
+}
+func (p *pcOne) look() (*image.RGBA, error) {
 	r, err := p.now()
 	if err != nil {
 		return nil, err
@@ -1052,6 +1129,7 @@ func (p *pcOne) picture() ([]byte, error) {
 		return nil, err
 	}
 	defer s.Close()
+	defer time.AfterFunc(pcAnswers, func() { s.fail(errors.New("no picture")) }).Stop()
 	b, err := getMessage(s, longestMessage)
 	if err != nil {
 		return nil, err
@@ -1066,9 +1144,7 @@ func (p *pcOne) picture() ([]byte, error) {
 			pic.SetRGBA(t.X+i%t.W, t.Y+i/t.W, color.RGBA{t.RGB[3*i], t.RGB[3*i+1], t.RGB[3*i+2], 255})
 		}
 	}
-	var out bytes.Buffer
-	err = png.Encode(&out, pic)
-	return out.Bytes(), err
+	return pic, nil
 }
 
 // press presses keys, for tests and scripts: "a", "enter", "ctrl+alt+del", or

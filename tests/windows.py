@@ -642,9 +642,10 @@ def button():
 def locked():
     """What makes a Windows switch itself off that somebody has locked, or that has locked itself?
     It does not listen to the button then. So: what helps?"""
-    # That helped in 0 of 85: once, twice, a key before it, Ctrl+Alt+Del before it, and Windows'
-    # ShutdownWarningDialogTimeout.
-    ways = {"once": ["power"], "battery at once": ["battery:1"], "battery goes down": ["battery:50", 30, "battery:20", 10, "battery:3"]}
+    # That helped in 0 of 85: once, twice, a key before it, Ctrl+Alt+Del before it, Windows'
+    # ShutdownWarningDialogTimeout, and a battery that is empty from the start.
+    ways = {"once": ["power"], "battery goes down": ["battery:50", 30, "battery:20", 10, "battery:3"],
+            "pc stop": ["stop"], "pc stop --battery": ["stop --battery"]}
     end, took, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), {}, 0
     pc("start", "win")
     wait(60, "started")
@@ -667,7 +668,13 @@ def locked():
                 picture(f"locked-{n}", always=n < 12)
                 began = time.time()
                 for s in steps:
-                    time.sleep(s) if isinstance(s, int) else pc("type", "win", s)
+                    if isinstance(s, int):
+                        time.sleep(s)
+                    elif s.startswith("stop"):
+                        p = pc("stop", "win", *s.split()[1:])
+                        say(f"{way}: {time.time() - began:.0f} s", p.returncode, p.stdout + p.stderr)
+                    else:
+                        pc("type", "win", s)
                 while time.time() < began + 200 and " on " in pc("ls").stdout:
                     time.sleep(1)
                 off = " off " in pc("ls").stdout
