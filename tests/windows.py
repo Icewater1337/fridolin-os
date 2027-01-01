@@ -641,29 +641,25 @@ def button():
 
 def locked():
     """What makes a Windows switch itself off that somebody has locked, or that has locked itself?
-    It does not listen to the button then. So: what helps? ENDS: its own setting for it."""
-    # That helped in 0 of 100: once, twice, a key before it, Ctrl+Alt+Del before it.
+    It does not listen to the button then. So: what helps?"""
+    # That helped in 0 of 85: once, twice, a key before it, Ctrl+Alt+Del before it, and Windows'
+    # ShutdownWarningDialogTimeout.
     ways = {"once": ["power"], "battery at once": ["battery:1"], "battery goes down": ["battery:50", 30, "battery:20", 10, "battery:3"]}
     end, took, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), {}, 0
     pc("start", "win")
     wait(60, "started")
     logged_on()
-    say("its settings:", ask("$w = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows'; $p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'; "
-                             "'' + (Get-ItemProperty $w).ShutdownWarningDialogTimeout + ' ' + (Get-ItemProperty $p).shutdownwithoutlogon" +
-                             ("; Set-ItemProperty $w ShutdownWarningDialogTimeout 1 -Type DWord; (Get-ItemProperty $w).ShutdownWarningDialogTimeout" if os.environ.get("ENDS") == "1" else "")))
-    say("its battery:", ask("powercfg /qh SCHEME_CURRENT SUB_BATTERY | sls 'GUID Alias|Current|Setting GUID'; powercfg /a"))
+    critical = "(powercfg /qh SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT | sls 'Current DC') -replace '.*: ', ''"
+    check("it obeys an empty battery", (now := ask(critical)) == "0x00000003", now)
+    if now != "0x00000003":
+        say("now it does:", ask("powercfg /setdcvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 3; powercfg /setactive SCHEME_CURRENT; " + critical))
+    if os.environ.get("ENDS") == "1":  # Windows' own "forced button shutdown": would that do as well?
+        say("forced:", ask("powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS 833a6b62-dfa4-46d1-82f8-e09e34d029d6 1; powercfg /setactive SCHEME_CURRENT; "
+                           "powercfg /qh SCHEME_CURRENT SUB_BUTTONS 833a6b62-dfa4-46d1-82f8-e09e34d029d6 | sls 'Current AC'"))
     while time.time() < end:
         for rest in (20, 420):
             for way, steps in ways.items():
                 n += 1
-                if " off " in pc("ls").stdout:
-                    pc("start", "win")
-                    wait(60, "started")
-                    for _ in range(30):
-                        time.sleep(10)
-                        if ask("(Get-Process explorer, LogonUI -ErrorAction 0).Name") == "explorer":
-                            break
-                    time.sleep(20)
                 if ask("[bool](Get-Process LogonUI -ErrorAction 0)") != "True":
                     pc("type", "win", "win+l")
                 time.sleep(rest)
@@ -672,7 +668,7 @@ def locked():
                 began = time.time()
                 for s in steps:
                     time.sleep(s) if isinstance(s, int) else pc("type", "win", s)
-                while time.time() < began + 150 and " on " in pc("ls").stdout:
+                while time.time() < began + 200 and " on " in pc("ls").stdout:
                     time.sleep(1)
                 off = " off " in pc("ls").stdout
                 took.setdefault((rest, way), []).append(round(time.time() - began) if off else "stays")
@@ -686,6 +682,11 @@ def locked():
                     wait(60, "started")
                     say("how it ended:", ask("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 400 | ? { $_.Id -in 1074, 1073, 41, 6006, 6008, 13, 109, 524, 105, 42, 86 } | select -First 8 | "
                                              "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + (($_.Message -replace '\\s+', ' ') + (' ' * 200)).Substring(0, 200).Trim() }"))
+                    for _ in range(30):
+                        time.sleep(10)
+                        if ask("(Get-Process explorer, LogonUI -ErrorAction 0).Name") == "explorer":
+                            break
+                    time.sleep(20)
     for (rest, way), t in took.items():
         say(f"all: {rest} s, {way}:", *t)
     check("locked", True)

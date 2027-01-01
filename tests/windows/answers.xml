@@ -40,6 +40,7 @@
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>powershell -Command "$e = ([xml](Get-Content -Raw C:\Windows\Panther\unattend.xml)).unattend.Extensions; [IO.File]::WriteAllBytes('C:\agent.ps1', [Convert]::FromBase64String($e.Agent)); md C:\Windows\Setup\Scripts"</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>powershell -Command "$e = ([xml](Get-Content -Raw C:\Windows\Panther\unattend.xml)).unattend.Extensions; [IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\SetupComplete.cmd', [Convert]::FromBase64String($e.Done))"</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>powercfg /setdcvalueindex SCHEME_BALANCED SUB_BATTERY BATACTIONCRIT 3</Path></RunSynchronousCommand>
       </RunSynchronous>
     </component>
   </settings>

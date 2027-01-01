@@ -605,7 +605,9 @@ func (k *pcKeeper) empty() bool {
 
 // usualAnswers: the installer of Windows 11 wants a chip (TPM) and a check of what
 // starts that this PC does not have. Microsoft's own switches for tests turn these two
-// questions off. Everything else it asks as usual.
+// questions off. Everything else it asks as usual. And when a battery says that it is almost
+// empty, it is to switch itself off: on a PC that cannot hibernate it would do nothing
+// (see Battery in the package pc).
 var usualAnswers = []byte(`<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
   <settings pass="windowsPE">
@@ -613,6 +615,13 @@ var usualAnswers = []byte(`<?xml version="1.0" encoding="utf-8"?>
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>powercfg /setdcvalueindex SCHEME_BALANCED SUB_BATTERY BATACTIONCRIT 3</Path></RunSynchronousCommand>
       </RunSynchronous>
     </component>
   </settings>
