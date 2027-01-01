@@ -24,7 +24,7 @@ import (
 type pcWish struct {
 	Do   string `json:"do"`
 	To   string `json:"to,omitempty"`
-	Port int    `json:"port,omitempty"`
+	Port int    `json:"port,omitempty"` // or how much is left in the battery
 }
 
 const longestMessage = 32 << 20 // more than a whole screen
@@ -65,6 +65,9 @@ func (k *pcKeeper) listen(line io.ReadWriteCloser) *mux {
 			if k.machine.PressPower() {
 				s.Write([]byte{0})
 			}
+		case "battery":
+			k.machine.Battery(byte(min(max(w.Port, 0), 100)))
+			s.Write([]byte{0})
 		case "connect":
 			if k.net.Connect(uint16(w.Port), s, func() { s.Write([]byte{0}) }) != nil {
 				s.Close()

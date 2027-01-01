@@ -238,6 +238,93 @@ func (p *Pointer) Move(x, y int, buttons byte, wheel int) {
 	p.news()
 }
 
+// ---- a battery ----
+
+// Battery is a battery for a whole computer, a "UPS", that says how much is left and that there
+// is no other power. Windows believes that also where it does not listen to the power button:
+// while it is locked. Then it switches itself off in order. Written after the USB list of things
+// that batteries say ("Usage Tables for HID Power Devices", 1.0).
+type Battery struct {
+	hand
+	news func()
+	left byte // percent
+}
+
+const batteryLow = 5
+
+var batteryReport = []byte{0x05, 0x84, 0x09, 0x04, 0xa1, 1, 0x09, 0x24, 0xa1, 0,
+	// What never changes: names, that we count in percent, how much fits in, when it is low.
+	0x85, 1, 0x75, 8, 0x95, 1, 0x15, 0, 0x26, 0xff, 0,
+	0x09, 0xfe, 0xb1, 2, 0x09, 0xff, 0xb1, 2,
+	0x05, 0x85, 0x09, 0x89, 0xb1, 2, 0x09, 0x2c, 0xb1, 2, 0x09, 0x8b, 0xb1, 2, 0x25, 100,
+	0x09, 0x83, 0xb1, 2, 0x09, 0x67, 0xb1, 2, 0x09, 0x8c, 0xb1, 2, 0x09, 0x29, 0xb1, 2, 0x09, 0x8d, 0xb1, 2, 0x09, 0x8e, 0xb1, 2,
+	// How it is now, told by itself and when asked: 8 words with yes or no, percent, seconds.
+	0x85, 2, 0x05, 0x84, 0x09, 0x02, 0xa1, 2, 0x25, 1, 0x75, 1, 0x95, 8,
+	0x05, 0x85, 0x09, 0x44, 0x09, 0x45, 0x09, 0x46, 0x09, 0x47, 0x09, 0x42, 0x09, 0xd0, 0x09, 0xd1, 0x05, 0x84, 0x09, 0x69, 0x81, 0x82,
+	0x05, 0x85, 0x09, 0x44, 0x09, 0x45, 0x09, 0x46, 0x09, 0x47, 0x09, 0x42, 0x09, 0xd0, 0x09, 0xd1, 0x05, 0x84, 0x09, 0x69, 0xb1, 0x82,
+	0xc0, 0x05, 0x85, 0x25, 100, 0x75, 8, 0x95, 1, 0x09, 0x66, 0x81, 0x82, 0x09, 0x66, 0xb1, 0x82,
+	0x27, 0xff, 0xff, 0, 0, 0x75, 16, 0x66, 1, 0x10, 0x09, 0x68, 0x81, 0x82, 0x09, 0x68, 0xb1, 0x82,
+	0xc0, 0xc0}
+
+func (b *Battery) unplug() {
+	b.mu.Lock()
+	b.about = about{"Battery", 4, handConfig(0, 0, batteryReport, 8), batteryReport}
+	b.queue = [][]byte{b.state()}
+	b.wakes.Store(false)
+	b.mu.Unlock()
+}
+func (b *Battery) state() []byte {
+	now := byte(1<<1 | 1<<6) // it gives power, and it is there
+	if b.left <= batteryLow {
+		now |= 1<<4 | 1<<7
+	}
+	s := binary.LittleEndian.AppendUint16([]byte{2, now, b.left}, uint16(b.left)*6)
+	b.last = s
+	return s
+}
+func (b *Battery) set(left byte) {
+	b.mu.Lock()
+	b.left = left
+	if len(b.queue) < 16 {
+		b.queue = append(b.queue, b.state())
+	}
+	b.mu.Unlock()
+	b.news()
+}
+func (b *Battery) control(q [8]byte, out []byte) ([]byte, bool) {
+	const product, number, chemistry = 2, 3, 4
+	n := int(binary.LittleEndian.Uint16(q[6:]))
+	switch {
+	case q[0] == 0xa1 && q[1] == 1 && q[2] == 1:
+		r := []byte{1, product, number, chemistry, 2, 1, 100, 100, 2 * batteryLow, batteryLow, 1, 1}
+		return r[:min(len(r), n)], true
+	case q[0] == 0xa1 && q[1] == 1 && q[2] == 2:
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.last[:min(len(b.last), n)], true
+	case q[0] == 0x80 && q[1] == 6 && q[3] == 3 && q[2] == chemistry:
+		r := []byte{10, 3, 'P', 0, 'b', 0, 'A', 0, 'c', 0}
+		return r[:min(len(r), n)], true
+	}
+	return b.hand.control(q, out)
+}
+
+// Battery plugs in one that has so many percent left, or changes the one that is there.
+func (m *Machine) Battery(left byte) {
+	left = min(left, 100)
+	x := m.usb
+	x.turn.Lock()
+	b, there := x.in[usbSpare].(*Battery)
+	x.turn.Unlock()
+	if there {
+		b.set(left)
+		return
+	}
+	b = &Battery{left: left}
+	b.news = func() { x.touched(usbSpare, &b.hand) }
+	x.plug(b)
+}
+
 // ---- a drive ----
 
 // Drive is a USB drive: a CD, which can only be read, or an ordinary one. It speaks

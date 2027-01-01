@@ -1092,10 +1092,17 @@ func (p *pcOne) press(keys []string) error {
 		}
 	}()
 	for _, k := range keys {
-		if k == "power" {
-			b, err := r.ask(pcWish{Do: "button"})
+		if left, battery := strings.CutPrefix(k, "battery:"); battery || k == "power" {
+			w := pcWish{Do: "button"}
+			if battery {
+				w.Do = "battery"
+				if w.Port, err = strconv.Atoi(left); err != nil {
+					return err
+				}
+			}
+			b, err := r.ask(w)
 			if err != nil {
-				return errors.New("it does not listen to the power button")
+				return errors.New("it does not listen to that")
 			}
 			b.Close()
 			continue

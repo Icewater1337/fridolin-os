@@ -14,7 +14,8 @@ import (
 // into a ring of events.
 
 const (
-	usbSockets = 8 // the first four for USB 2, the others for USB 3, which stay empty
+	usbSockets = 10 // the first five for USB 2, the others for USB 3, which stay empty
+	usbSpare   = 4  // here something can be plugged in while the machine runs
 	usbSlots   = 16
 	usbOwn     = 0x40   // the controller's registers begin here
 	usbTimes   = 0x1000 // the events
@@ -188,6 +189,20 @@ func (m *Machine) addUSB() {
 	go x.work()
 }
 
+// plug puts something into the spare socket. After the next start of the machine it is gone.
+func (x *usb) plug(g gadget) {
+	x.turn.Lock()
+	x.mu.Lock()
+	g.unplug()
+	x.in[usbSpare] = g
+	x.sockets[usbSpare] = hasPower | 7<<5 | inUse | hasChanged | highSpeed
+	x.status |= usbSocket
+	x.ring[0].Or(1 << (usbSpare + 1))
+	x.mu.Unlock()
+	x.turn.Unlock()
+	x.wakeUp()
+}
+
 // touched: somebody has pressed a key, or moved the pointer.
 func (x *usb) touched(socket int, h *hand) {
 	x.mu.Lock()
@@ -243,6 +258,7 @@ const (
 // begin is the state after switching on.
 func (x *usb) begin() {
 	x.mu.Lock()
+	x.in[usbSpare] = nil
 	x.command, x.status, x.notify, x.config, x.orders, x.list = 0, usbHalted, 0, 0, 0, 0
 	x.manage, x.pause, x.parts, x.table, x.read, x.until = 0, 4000, 0, 0, 0, 0
 	for i := range x.sockets {
@@ -286,7 +302,7 @@ func (x *usb) look(at uint64) uint32 {
 	case 0x18:
 		return usbTimes
 	case 0x20:
-		return 2 | 4<<8 | 2<<24 // sockets 1 to 4 are USB 2.0
+		return 2 | 4<<8 | 2<<24 // the first sockets are USB 2.0
 	case 0x24, 0x34:
 		return 0x20425355
 	case 0x28:
@@ -966,7 +982,7 @@ func (m *Machine) USB() (said []string) {
 	}
 	x.mu.Lock()
 	say("USB: command %#x, status %#x, events %#x, read %#x until %#x, %d ring, later %v, sockets %x",
-		x.command, x.status, x.manage, x.read, x.until, x.ringing, x.later, x.sockets[:4])
+		x.command, x.status, x.manage, x.read, x.until, x.ringing, x.later, x.sockets[:usbSpare+1])
 	x.mu.Unlock()
 	if !free {
 		say("USB: it is at work, for longer than 50 ms")

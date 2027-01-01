@@ -642,8 +642,8 @@ def button():
 def locked():
     """What makes a Windows switch itself off that somebody has locked, or that has locked itself?
     It does not listen to the button then. So: what helps? ENDS: its own setting for it."""
-    ways = {"once": ["power"], "twice at once": ["power", "power"], "twice": ["power", 3, "power"],
-            "shift": ["shift", 3, "power"], "space": ["space", 3, "power"], "ctrl+alt+del": ["ctrl+alt+del", 3, "power"]}
+    # That helped in 0 of 100: once, twice, a key before it, Ctrl+Alt+Del before it.
+    ways = {"once": ["power"], "battery at once": ["battery:1"], "battery goes down": ["battery:50", 30, "battery:20", 10, "battery:3"]}
     end, took, n = time.time() + 60 * int(os.environ.get("USB_MINUTES", 120)), {}, 0
     pc("start", "win")
     wait(60, "started")
@@ -651,8 +651,7 @@ def locked():
     say("its settings:", ask("$w = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows'; $p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'; "
                              "'' + (Get-ItemProperty $w).ShutdownWarningDialogTimeout + ' ' + (Get-ItemProperty $p).shutdownwithoutlogon" +
                              ("; Set-ItemProperty $w ShutdownWarningDialogTimeout 1 -Type DWord; (Get-ItemProperty $w).ShutdownWarningDialogTimeout" if os.environ.get("ENDS") == "1" else "")))
-    again()  # it looks at them when it starts
-    logged_on()
+    say("its battery:", ask("powercfg /qh SCHEME_CURRENT SUB_BATTERY | sls 'GUID Alias|Current|Setting GUID'; powercfg /a"))
     while time.time() < end:
         for rest in (20, 420):
             for way, steps in ways.items():
@@ -680,6 +679,13 @@ def locked():
                 say(f"locked {is_locked} for {rest} s, {way}:", took[rest, way][-1])
                 if not off:
                     picture(f"locked-{n}-stays", always=n < 30)
+                    say("its battery:", ask("Get-CimInstance Win32_Battery | % { '' + $_.EstimatedChargeRemaining + ' % ' + $_.BatteryStatus + ' ' + $_.Name }; "
+                                            "Get-PnpDevice -PresentOnly -Class Battery, HIDClass, USB -ErrorAction 0 | % { $_.Status + ' ' + $_.FriendlyName + ' ' + $_.InstanceId }"))
+                else:
+                    pc("start", "win")
+                    wait(60, "started")
+                    say("how it ended:", ask("Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 400 | ? { $_.Id -in 1074, 1073, 41, 6006, 6008, 13, 109, 524, 105, 42, 86 } | select -First 8 | "
+                                             "% { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' ' + $_.Id + ' ' + (($_.Message -replace '\\s+', ' ') + (' ' * 200)).Substring(0, 200).Trim() }"))
     for (rest, way), t in took.items():
         say(f"all: {rest} s, {way}:", *t)
     check("locked", True)

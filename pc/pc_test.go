@@ -591,6 +591,70 @@ func TestWide(t *testing.T) {
 
 // Whatever a machine writes into its devices and into the memory they look at, we go
 // on, and it reaches nothing but its own.
+// The battery's messages are as long as its description says, and it can be plugged in
+// while the machine runs.
+func TestBattery(t *testing.T) {
+	m, _, _ := newPC(t)
+	m.store(0, usbPlace+0x40, 4, usbRuns)
+	if m.load(0, usbPlace+0x480, 4)&inUse != 0 {
+		t.Error("it is there already")
+	}
+	m.Battery(40)
+	if s := m.load(0, usbPlace+0x480, 4); s&(inUse|hasChanged) != inUse|hasChanged {
+		t.Errorf("nobody can see it: %#x", s)
+	}
+	m.Battery(3)
+	b := m.usb.in[usbSpare].(*Battery)
+	long := map[[2]byte]uint32{} // input or feature, number: bits
+	var size, count uint32
+	var number byte
+	deep := 0
+	for r := batteryReport; len(r) > 0; {
+		n := int([]byte{0, 1, 2, 4}[r[0]&3])
+		v := uint32(0)
+		for i := range n {
+			v |= uint32(r[1+i]) << (8 * i)
+		}
+		switch r[0] &^ 3 {
+		case 0x74:
+			size = v
+		case 0x94:
+			count = v
+		case 0x84:
+			number = byte(v)
+		case 0x80:
+			long[[2]byte{1, number}] += size * count
+		case 0xb0:
+			long[[2]byte{3, number}] += size * count
+		case 0xa0:
+			deep++
+		case 0xc0:
+			deep--
+		}
+		r = r[1+n:]
+	}
+	if deep != 0 || len(long) != 3 {
+		t.Errorf("%d open, %v", deep, long)
+	}
+	for w, bits := range long {
+		got, ok := b.control([8]byte{0xa1, 1, w[1], w[0], 0, 0, 64}, nil)
+		if !ok || uint32(len(got)) != 1+bits/8 || got[0] != w[1] {
+			t.Errorf("%v: %d bits, % x", w, bits, got)
+		}
+	}
+	p := make([]byte, 8)
+	if n, ok := b.in(3, [][]byte{p}); !ok || n != 5 || p[2] != 40 || p[1] != 0x42 {
+		t.Errorf("%d % x", n, p)
+	}
+	if n, _ := b.in(3, [][]byte{p}); n != 5 || p[2] != 3 || p[1] != 0xd2 {
+		t.Errorf("%d % x", n, p)
+	}
+	m.Reset()
+	if m.usb.sockets[usbSpare]&inUse != 0 || m.usb.in[usbSpare] != nil { // its registers are not in their place yet
+		t.Error("it is still there after a restart")
+	}
+}
+
 func TestHostile(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
 	end := time.Now().Add(4 * time.Second)
@@ -639,6 +703,7 @@ func TestHostile(t *testing.T) {
 		m.Card.Receive(content(r.Intn(3000)))
 		m.Keyboard.Key(4, true)
 		m.Pointer.Move(5, 5, 1, 0)
+		m.Battery(byte(r.Intn(101)))
 		m.USB()
 	}
 }
