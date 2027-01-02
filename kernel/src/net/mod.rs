@@ -104,6 +104,11 @@ pub trait Socket: Send + Sync {
     fn lead(&self, _addr: &[u8]) -> Res<()> {
         Err(EOPNOTSUPP)
     }
+    /// The other one: the cells of this user get here by the first address of their
+    /// networks, at the same port.
+    fn offer(&self, _user: u32) -> Res<()> {
+        Err(EOPNOTSUPP)
+    }
     fn error(&self) -> i32 {
         0
     }

@@ -271,6 +271,10 @@ impl Ino {
         let m = self.meta.lock();
         (m.mode & S_IFMT == S_IFREG && m.rdev != 0).then(|| ((m.rdev >> 32) as u32, m.rdev as u32))
     }
+    /// The same, if that is the image which is here, with the length.
+    pub fn all_lent(&self) -> Option<(u64, u64)> {
+        self.lent().ok().flatten().map(|first| (first, self.meta.lock().size))
+    }
     /// Gives an empty file the contents of one of the image, or one of an image that is
     /// gone those of the one that is here.
     pub fn lend(&self, first: u64, len: u64) -> Res<()> {

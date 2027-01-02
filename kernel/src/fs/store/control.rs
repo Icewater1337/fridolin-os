@@ -7,6 +7,7 @@
 //!   create vda:NAME         a volume
 //!   snapshot vda:NAME vda:NAME@WHEN
 //!   copy vda:NAME@WHEN vda:NEW
+//!   rename vda:NAME vda:NEW
 //!   delete vda:NAME
 //!   mount vda:NAME /place
 //!   unmount /place
@@ -55,7 +56,7 @@ fn may(user: u32, w: &[&str]) -> Res<()> {
     let own = |v: &str| v.split_once(':').and_then(|(_, n)| n.split_once('.')).is_some_and(|(n, _)| *n == *format!("{user}"));
     let good = match w {
         ["create" | "delete", v] => own(v),
-        ["snapshot" | "copy", v, new] => own(v) && own(new),
+        ["snapshot" | "copy" | "rename", v, new] => own(v) && own(new),
         ["mount", v, place] => own(v) && at(place)?.inode.stat().uid == user,
         ["unmount", place] => {
             let v = at(place)?.inode.stored().ok_or(EINVAL)?.vol.clone();
@@ -129,6 +130,13 @@ fn run(line: &str) -> Res<()> {
                 return Err(EINVAL);
             }
             s.copy(n, m)
+        }
+        ["rename", v, new] if !new.contains('@') => {
+            let ((s, n), (t, m)) = (volume(v)?, volume(new)?);
+            if !Arc::ptr_eq(&s, &t) {
+                return Err(EINVAL);
+            }
+            s.rename(n, m)
         }
         ["delete", v] => volume(v).and_then(|(s, n)| s.delete(n)),
         ["mount", v, place] => {

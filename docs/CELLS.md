@@ -56,6 +56,8 @@ its own, 0 to 65,535.
 | **What their root may do** | Chown, chmod, read, write and signal what is theirs; become one of them; use every port of the cell; change its root folder. The kernel asks for each of these whether it concerns one of them. Everything else that root may on a system is refused, **also where the kernel's question was forgotten**: the usual question always gets a no in a cell |
 | **Files of others** | Look like 65534's, and their mode counts as for a stranger. A program that runs as its owner does so only if the owner is one of them |
 | **From outside** | *U* may do with the files and programs of its people what root may do with everybody's, and nobody else may (but root) |
+| **A friend** | Root can give a program a friend: another user whose files count as its own, also for the people in the cells that it makes. What they make in the friend's folders belongs to the friend. That is how the containers of a [bucket](BUCKETS.md#containers-in-a-bucket) work with the project of its agent. Nothing but a service with `friend` in its file has one (`prctl(20307, uid, gid)`) |
+| **A door** | A listener of the computer that root or its owner opens for the cells of one user (`setsockopt(…, 20307, 2, uid)`) can be reached from them, at the first address of their network and the same port. All others stay closed |
 | **Number 1** | Is the first process of the cell, in the eyes of everybody in there, its own too: some images begin with a program that insists on it. All other numbers are the real ones |
 
 Words that only such a cell has:

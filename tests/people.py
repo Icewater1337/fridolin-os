@@ -118,6 +118,15 @@ def caller():
     u.connect(("10.9.0.2", 9)); assert u.getsockname()[0] == "10.99.0.2" # as programs find out their address
     ip = sys.argv[2]; got = ask(ip, 8080); assert got[0] == "B 10.99.0.1 10.99.0.3:80 hi", got # as every other machine would
     no(lambda: ask(ip, 8081), R); no(lambda: ask("127.0.0.1", 8080), R); print("fine")
+def befriended():
+    "with the files of a friend, as root and as somebody else"
+    p = "/tmp/p/"; me = os.getuid(); s = os.stat(p + "own"); assert (s.st_uid, s.st_gid, s.st_mode & 0o777) == (me, os.getgid(), 0o600), s
+    assert open(p + "own").read() == ("own+" if me else "own"); open(p + "own", "a").write("+"); os.chown(p + "own", 33, 44); assert os.stat(p + "own").st_uid == me; os.chmod(p + "own", 0o640); os.chmod(p + "own", 0o600); os.utime(p + "own", (5, 5))
+    d = f"{p}new{me}"; os.mkdir(d, 0o700); open(d + "/f", "w").write("x"); os.symlink("f", d + "/l"); os.link(d + "/f", d + "/h"); f = os.open(d, os.O_TMPFILE | os.O_RDWR, 0o600); assert os.fstat(f).st_uid == me; os.rename(d + "/h", d + "/g"); os.unlink(p + "sticky/x%d" % me); no(lambda: open(p + "roots/f"), E.EACCES); no(lambda: open(p + "roots/new", "w"), E.EACCES)
+    no(lambda: call(157, 167, 20307, 0, 0, 0, 0), E.EPERM); no(lambda: os.listdir(D + "/home"), E.ENOENT, E.ENOTDIR) if me else None
+    assert ask("10.99.0.1", 3129) == ("10.99.0.7 10.99.0.1:3129", "10.99.0.7"); no(lambda: ask("10.99.0.1", 3130), E.EHOSTUNREACH); no(lambda: ask("10.98.0.1", 3129), E.EHOSTUNREACH, E.ENETUNREACH)
+    if me == 0: assert child(lambda: (become(7, 8), befriended())) == 0
+    print("fine", flush=True)
 def stay(): open("/tmp/mark", "w").write("here"); print("on", flush=True); signal.pause()
 def joined():
     assert open("/tmp/mark").read() == "here" and os.getuid() == 5 and os.getcwd() == "/tmp"; no(lambda: os.kill(1, 0), E.EPERM); os.stat("/proc/1/status"); print("fine", flush=True); sys.argv[2:] and signal.pause()
@@ -188,6 +197,27 @@ def networks():
             assert False
         assert child(wrong, LEADER) == 0
     [p.kill() or p.wait() for p in (*b, c, d)]; q.wait()
+def friends():
+    "who may use the files of somebody, and the server at the door"
+    h = D + "/home"; p = h + "/p"; os.makedirs(p + "/sticky"); os.mkdir(p + "/roots"); open(p + "/own", "w").write("own"); [open(f"{p}/{n}", "w").close() for n in ("sticky/x0", "sticky/x7", "roots/f")]; [os.chown(f"{p}/{n}", 1000, 1000) for n in ("..", "", "own", "sticky", "sticky/x0", "sticky/x7")]; os.chmod(h, 0o700); os.chmod(p + "/own", 0o600); os.chmod(p + "/sticky", 0o1777); os.chmod(p + "/roots/f", 0o600)
+    words = ["users", "ro-bind", "/usr", "/usr", *[w for n in ("bin", "lib", "lib64", "sbin") for w in ("symlink", "usr/" + n, "/" + n)], "ro-bind", "/etc", "/etc", "ro-bind", ME, "/people.py", "tmpfs", "/tmp", "bind", p, "/tmp/p", "proc", "/proc", "dev", "/dev", "network", "red", "10.99.0.7"]; run = ["python3", "/people.py", "befriended"]
+    s = socket.socket(); s.setsockopt(1, 2, 1); s.bind(("127.0.0.1", 3129)); s.setsockopt(20307, 2, struct.pack("<I", LEADER)); s.listen()
+    def serve():
+        while True: c, a = s.accept(); c.sendall(f"{a[0]} {':'.join(map(str, c.getsockname()))}".encode()); c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    def go(friend, uid, words, run):
+        def f(): friend and call(157, 167, 20307, 1000, 1000, 0, 0); become(uid); no(lambda: call(157, 167, 20307, 0, 0, 0, 0), E.EPERM); enter(words, run)
+        return subprocess.Popen(["/bin/false"], preexec_fn=f, stdout=subprocess.PIPE, text=True)
+    assert child(lambda: no(lambda: open(p + "/own"), E.EACCES), LEADER) == 0; well(go(True, LEADER, words, run))
+    assert open(p + "/own").read() == "own++" and (s_ := os.stat(p + "/own")).st_mtime == 5 and {(x.st_uid, x.st_gid) for r, ds, fs in os.walk(p) if "roots" not in r for n in (".", *ds, *fs) if n != "roots" for x in [os.lstat(f"{r}/{n}")]} == {(1000, 1000)} and sorted(os.listdir(p + "/new7")) == ["f", "g", "l"]
+    # Without that, nobody gets there: not to the folder, and not to the server.
+    def wrong():
+        become(LEADER)
+        try: enter(words, run)
+        except OSError as e: assert e.errno == E.EACCES, e; return
+        assert False
+    assert child(wrong) == 0; no(lambda: ask("10.99.0.1", 3129), E.EHOSTUNREACH, E.ENETUNREACH); i = words.index(p); rest = words[:i - 1] + words[i + 2:]
+    q = go(False, OTHER, rest, ["python3", "-c", "import socket\ntry: socket.create_connection(('10.99.0.1', 3129), 2); print('it answers')\nexcept OSError: print('fine')"]); well(q)
 def joining():
     p = inside("stay"); line(p, "on"); n = number(p); words = ["join", n, "uid", 5, "chdir", "/tmp"]; run = ["python3", ME, "joined"]; well(start(words, run, stdout=subprocess.PIPE, text=True))
     for who, w in ((OTHER, words), (0, words), (LEADER, ["join", 1000]), (LEADER, [*words, "tmpfs", "/x"]), (LEADER, ["join", n, "uid", 65536])):
@@ -227,6 +257,6 @@ if __name__ == "__main__":
         become(LEADER)
         try: enter(["join", sys.argv[2]], ["sleep", "1000"])
         except OSError: sys.exit(1)
-    if sys.argv[1:]: globals()[sys.argv[1]](*([] if sys.argv[1] in ("caller", "joined") else sys.argv[2:])); sys.exit()
-    for f in (users, signals, networks, joining, terminals, volumes): t = time.time(); f(); print(f"{f.__name__}: ok ({time.time() - t:.1f} s)", flush=True)
+    if sys.argv[1:]: globals()[sys.argv[1]](*([] if sys.argv[1] in ("caller", "joined", "befriended") else sys.argv[2:])); sys.exit()
+    for f in (users, signals, networks, friends, joining, terminals, volumes): t = time.time(); f(); print(f"{f.__name__}: ok ({time.time() - t:.1f} s)", flush=True)
     print("PEOPLE PASS")

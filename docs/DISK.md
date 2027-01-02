@@ -113,7 +113,8 @@ there is:
 format vda [erase]      open vda      close vda [drop]      check vda [data]
 unlock vda FIRST KEY    lock vda      (encryption: makes the disk vda-clear, or ends it)
 create vda:data         snapshot vda:data vda:data@monday   delete vda:data@monday
-copy vda:data@monday vda:other        mount vda:data /data  unmount /data
+copy vda:data@monday vda:other        rename vda:other vda:new     (one without snapshots, not in use)
+mount vda:data /data    unmount /data
 show /data/a/folder /opt/b            hide /opt/b
 root /place                 (what is mounted there becomes the root of everything: a bucket's system)
 ```

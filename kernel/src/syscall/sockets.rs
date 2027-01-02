@@ -196,6 +196,7 @@ pub fn setsockopt(fd: usize, level: i32, name: i32, at: usize, len: usize) -> Re
     let (family, _, _) = s.kind();
     match (level, name) {
         (OURS, 1) => return s.lead(&v).map(|_| 0),
+        (OURS, 2) => return s.offer(u32::from_le_bytes(v.try_into().map_err(|_| EINVAL)?)).map(|_| 0),
         (1, 3 | 4 | 28..=30 | 38..=39) => return Err(ENOPROTOOPT),
         (1, _) => {}
         (0 | 6 | 17 | 41, _) if family == net::AF_INET || family == net::AF_INET6 => {}

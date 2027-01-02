@@ -671,6 +671,28 @@ impl Store {
         })?;
         self.sync()
     }
+    /// Gives a volume another name. Not one that is in use, nor one with snapshots, whose
+    /// names begin with its own.
+    pub fn rename(&self, name: &str, new: &str) -> Res<()> {
+        self.room(4, false)?;
+        self.change(|c| {
+            if c.named(new).is_some() {
+                return Err(EEXIST);
+            }
+            let v = c.named(name).ok_or(ENOENT)?;
+            let (id, state) = (v.id, v.state);
+            if state != 0 {
+                return Err(EINVAL);
+            }
+            if c.vols.values().any(|o| o.of == id) || self.mounted.lock().iter().any(|m| m.id == id) {
+                return Err(EBUSY);
+            }
+            c.vols.get_mut(&id).ok_or(EIO)?.name = new.into();
+            c.fresh.insert(id);
+            Ok(())
+        })?;
+        self.sync()
+    }
     pub fn delete(&self, name: &str) -> Res<()> {
         self.room(4, false)?;
         self.change(|c| {

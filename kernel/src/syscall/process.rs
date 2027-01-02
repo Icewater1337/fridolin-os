@@ -582,6 +582,14 @@ pub fn prctl(a: [usize; 6]) -> Res {
         38 => t.no_new_privs.set(true),
         39 => return Ok(t.no_new_privs.get() as usize),
         41 | 42 => return Ok(0),
+        // Ours: from now on the files of this user and group count as the caller's own, or
+        // nobody's any more (docs/CELLS.md).
+        crate::cell::CALL => {
+            proc::right(cap::SETUID)?;
+            let mut c = (*proc::cred()).clone();
+            c.friend = (a[1] as u32 != u32::MAX).then_some((a[1] as u32, a[2] as u32));
+            *t.cred.lock() = Arc::new(c);
+        }
         47 => {
             let mut c = (*proc::cred()).clone();
             if a[1] == 4 {

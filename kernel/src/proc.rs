@@ -47,6 +47,9 @@ pub struct Cred {
     /// In a cell with people of its own (docs/CELLS.md): the number that is root
     /// there, the first of theirs. What rights they have is for what is theirs.
     pub people: Option<u32>,
+    /// A user and its group whose files this one may use as if they were its own, and
+    /// so may everybody in the cells it makes (docs/CELLS.md). Only root gives that.
+    pub friend: Option<(u32, u32)>,
 }
 /// So many numbers such a cell has. Those of user U are U * 65536 and up.
 pub const PEOPLE: u32 = 65536;
@@ -83,7 +86,7 @@ pub const ALL_CAPS: u64 = (1 << 41) - 1;
 impl Cred {
     /// A user without any rights, and without a way to get some.
     pub fn plain(uid: u32, gid: u32) -> Cred {
-        Cred { uid, euid: uid, suid: uid, fsuid: uid, gid, egid: gid, sgid: gid, fsgid: gid, groups: Vec::new(), effective: 0, permitted: 0, inheritable: 0, ambient: 0, bounding: 0, bits: 0, people: None }
+        Cred { uid, euid: uid, suid: uid, fsuid: uid, gid, egid: gid, sgid: gid, fsgid: gid, groups: Vec::new(), effective: 0, permitted: 0, inheritable: 0, ambient: 0, bounding: 0, bits: 0, people: None, friend: None }
     }
     /// One of the people of a cell.
     pub fn one_of(first: u32, uid: u32, gid: u32, groups: Vec<u32>) -> Cred {
@@ -102,6 +105,15 @@ impl Cred {
     /// A right over something that belongs to that user and group.
     pub fn has_over(&self, right: u32, uid: u32, gid: u32) -> bool {
         self.has_here(right) && self.knows(uid) && self.knows(gid)
+    }
+    /// Does a file of this user count as one's own?
+    pub fn likes(&self, uid: u32) -> bool {
+        self.friend.is_some_and(|f| f.0 == uid)
+    }
+    /// Whose a new file in that folder is. What is made in a friend's folder is the friend's.
+    pub fn new_owner(&self, folder: &Stat) -> (u32, u32) {
+        let (uid, gid) = self.friend.filter(|f| f.0 == folder.uid).unwrap_or((self.fsuid, self.fsgid));
+        (uid, if folder.mode & 0o2000 != 0 { folder.gid } else { gid })
     }
     fn knows(&self, id: u32) -> bool {
         self.people.is_none_or(|first| id.wrapping_sub(first) < PEOPLE)
@@ -163,7 +175,7 @@ impl Cred {
     }
     /// May this user do `want` (4 read, 2 write, 1 execute or enter)?
     pub fn check(&self, s: &Stat, want: u32) -> Res<()> {
-        let shift = if self.fsuid == s.uid {
+        let shift = if self.fsuid == s.uid || self.likes(s.uid) {
             6
         } else if self.fsgid == s.gid || self.groups.contains(&s.gid) {
             3
@@ -183,21 +195,21 @@ impl Cred {
         }
     }
     fn over(&self, right: u32, s: &Stat) -> bool {
-        self.has_over(right, s.uid, s.gid) || self.leads(s.uid)
+        self.has_over(right, s.uid, s.gid) || self.leads(s.uid) || self.likes(s.uid) && self.has_here(right)
     }
     /// The set-user-ID bits of a program in a cell count only among its people.
     pub fn may_become(&self, s: &Stat) -> bool {
         self.knows(s.uid) && self.knows(s.gid)
     }
     pub fn check_sticky(&self, dir: &Stat, s: &Stat) -> Res<()> {
-        if dir.mode & 0o1000 != 0 && !self.over(cap::FOWNER, s) && self.fsuid != s.uid && self.fsuid != dir.uid {
+        if dir.mode & 0o1000 != 0 && !self.over(cap::FOWNER, s) && ![s.uid, dir.uid].iter().any(|u| self.fsuid == *u || self.likes(*u)) {
             Err(EPERM)
         } else {
             Ok(())
         }
     }
     pub fn owns(&self, s: &Stat) -> Res<()> {
-        if self.over(cap::FOWNER, s) || self.fsuid == s.uid {
+        if self.over(cap::FOWNER, s) || self.fsuid == s.uid || self.likes(s.uid) {
             Ok(())
         } else {
             Err(EPERM)
@@ -510,7 +522,7 @@ pub fn cred() -> Arc<Cred> {
     sched::try_current().map_or_else(root_cred, |t| t.cred.lock().clone())
 }
 fn root_cred() -> Arc<Cred> {
-    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), effective: ALL_CAPS, permitted: ALL_CAPS, inheritable: 0, ambient: 0, bounding: ALL_CAPS, bits: 0, people: None })
+    Arc::new(Cred { uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0, groups: Vec::new(), effective: ALL_CAPS, permitted: ALL_CAPS, inheritable: 0, ambient: 0, bounding: ALL_CAPS, bits: 0, people: None, friend: None })
 }
 pub fn limit(which: usize) -> u64 {
     sched::try_current().map_or(1024, |t| t.proc.limits.lock()[which].0)

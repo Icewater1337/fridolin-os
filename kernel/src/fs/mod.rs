@@ -474,9 +474,9 @@ pub fn create(f: &Found, what: New, mode: u32) -> Res<Spot> {
     let c = crate::proc::cred();
     let dir = matches!(what, New::Dir);
     let ps = f.parent.inode.stat();
-    let gid = if ps.mode & 0o2000 != 0 { ps.gid } else { c.fsgid };
+    let (uid, gid) = c.new_owner(&ps);
     let mode = if ps.mode & 0o2000 != 0 && dir { mode | 0o2000 } else { mode };
-    f.parent.inode.create(&f.name, what, mode, c.fsuid, gid)?;
+    f.parent.inode.create(&f.name, what, mode, uid, gid)?;
     let d = f.parent.child_now(&f.name)?;
     notify::event(&f.parent, notify::CREATE, &f.name, dir, 0);
     Ok(d)

@@ -163,6 +163,8 @@ pub struct Tcp {
     /// Where callers of this listener are led to: to the cell of that user with
     /// this address.
     leads: Var<Option<(Addr, u32)>>,
+    /// Whose cells may call this one at the door of their networks.
+    offers: Var<Option<u32>>,
     listener: Var<i32>, // the process that listens
 }
 /// A socket that came across the wall of a cell is good for what it is connected
@@ -203,6 +205,7 @@ impl Tcp {
             cell,
             chosen: Var::new(false),
             leads: Var::new(None),
+            offers: Var::new(None),
             listener: Var::new(0),
         })
     }
@@ -323,11 +326,15 @@ impl Tcp {
     /// into one, as every other machine does.
     fn reach(&self, f: &File, to: Addr) -> Res {
         let (there, mut from) = cell::at(&to.ip).unwrap_or((self.cell, to.ip));
+        let door = at_door(&to);
+        if let Some((_, me)) = &door {
+            from = *me;
+        }
         let offered = |t: &Tcp| match t.leads.get() {
             Some((_, owner)) => wire::ours(&to.ip) && cell::calls_for(owner),
             None => cell::mine().is_some_and(|c| c.is_kept_by(t.listener.get())),
         };
-        let t = listener(&to, there).or_else(|| listener(&to, 0).filter(|t| offered(t))).ok_or(ECONNREFUSED)?;
+        let t = door.map(|d| d.0).or_else(|| listener(&to, there)).or_else(|| listener(&to, 0).filter(|t| offered(t))).ok_or(ECONNREFUSED)?;
         let led = t.leads.get().is_some();
         let t = t.led().ok_or(ECONNREFUSED)?;
         if !self.bound.get() {
@@ -386,6 +393,13 @@ impl Socket for Tcp {
         self.leads.set(Some((to, crate::proc::cred().euid)));
         Ok(())
     }
+    fn offer(&self, user: u32) -> Res<()> {
+        if cell::here() != 0 || self.cell != 0 {
+            return Err(EPERM);
+        }
+        self.offers.set(Some(user));
+        Ok(())
+    }
     fn listen(&self, backlog: usize) -> Res {
         own(self.cell)?;
         self.listener.set(me().pid);
@@ -419,7 +433,7 @@ impl Socket for Tcp {
             Role::Here(_) => return Err(EISCONN),
             _ => return Err(EINVAL),
         }
-        if !to.local() {
+        if !to.local() && at_door(&to).is_none() {
             self.call(to)?;
             return match self.wire() {
                 Some(t) if !f.nonblock() => self.await_call(f, &t),
@@ -575,6 +589,14 @@ impl Ops for Tcp {
 pub fn listener(to: &Addr, cell: u16) -> Option<Arc<Tcp>> {
     let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
     live.into_iter().find(|t| t.cell == cell && t.listening() && t.here.get().takes(to, t.only6()))
+}
+/// Who takes calls at the first address of a network that the caller is in, and by
+/// which of its addresses the caller comes there.
+fn at_door(to: &Addr) -> Option<(Arc<Tcp>, Ip)> {
+    let me = cell::addresses()?.into_iter().find(|a| cell::door(a) == to.ip)?;
+    let owner = cell::owner();
+    let live: Vec<Arc<Tcp>> = TCP.lock().iter().filter_map(|w| w.upgrade()).collect();
+    live.into_iter().find(|t| t.cell == 0 && t.offers.get().is_some() && t.offers.get() == owner && t.listening() && t.here.get().port == to.port).map(|t| (t, me))
 }
 /// The name of a card, as an option holds it.
 fn name_of(v: Vec<u8>) -> String {

@@ -54,7 +54,8 @@ pub fn open(dir: i32, path: usize, flags: u32, mode: u32) -> Res {
             return Err(ENOTDIR);
         }
         d.writable()?;
-        let i = d.inode.nameless(mode & 0o7777 & !place.umask, cred.fsuid, cred.fsgid)?;
+        let (uid, gid) = cred.new_owner(&d.inode.stat());
+        let i = d.inode.nameless(mode & 0o7777 & !place.umask, uid, gid)?;
         let l = fs::label(i, format!("/tmp/#{} (deleted)", fs::new_ino()));
         return new_fd(File::open(&l, flags & !(O_TMPFILE | O_DIRECTORY))?, flags);
     }
@@ -317,7 +318,8 @@ pub fn ioctl(fd: usize, cmd: u32, arg: usize) -> Res {
         0xf701 if f.spot.inode.stored().is_some() => {
             proc::right_here(cap::SYS_ADMIN)?;
             let from = file(arg)?;
-            let (first, len) = from.spot.inode.ram().and_then(|r| r.borrowed()).ok_or(EINVAL)?;
+            let i = &from.spot.inode;
+            let (first, len) = i.stored().map_or_else(|| i.ram().and_then(|r| r.borrowed()), |s| s.all_lent()).ok_or(EINVAL)?;
             f.spot.writable()?;
             f.spot.inode.stored().ok_or(EINVAL)?.lend(first, len).map(|()| 0)
         }
@@ -601,6 +603,10 @@ fn set_owner(d: &Spot, uid: u32, gid: u32) -> Res {
     let (uid, gid) = (cell::real_uid(uid)?, cell::real_gid(gid)?);
     let c = proc::cred();
     let s = d.inode.stat();
+    // A friend's files stay the friend's. To whoever asks they look like their own anyway.
+    if c.likes(s.uid) {
+        return Ok(0);
+    }
     if !c.may_give(&s, uid, gid) {
         return Err(EPERM);
     }

@@ -63,6 +63,12 @@ while time.monotonic() - start < seconds * .6:
     elif k < .9:
         if any(s.startswith(v + "@") for s in snaps): do("unmount " + path(v)); fails("delete vda:" + v, errno.EBUSY); mount(v)
         else: drop(v)
+    elif k < .93:
+        numbers += 1; n = f"other{numbers}"; fails(f"rename vda:{v} vda:{n}", errno.EBUSY); do("unmount " + path(v))
+        if any(s.startswith(v + "@") for s in snaps): fails(f"rename vda:{v} vda:{n}", errno.EBUSY); n = v
+        else:
+            len(vols) > 1 and fails(f"rename vda:{v} vda:{next(x for x in vols if x != v)}", errno.EEXIST); do(f"rename vda:{v} vda:{n}"); vols[n] = vols.pop(v); v in origin and origin.update({n: origin.pop(v)})
+        mount(n); same(n, vols[n], "renamed")
     elif k < .97: same(v, vols[v], "volume")
     else:
         do("check vda data"); do("close vda"); do("open vda"); [mount(x) for x in vols]; [same(x, m, "opened again") for x, m in vols.items()]

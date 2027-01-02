@@ -145,6 +145,14 @@ fn outside(people: Option<u32>, pair: (u32, u32), n: u32) -> Res<u32> {
     }
 }
 pub fn stat(s: Stat) -> Stat {
+    let Some(c) = mine() else { return s };
+    if c.people.is_some() {
+        // In there the friend has no number. Whoever looks finds its own.
+        let who = proc::cred();
+        if who.likes(s.uid) {
+            return Stat { uid: uid(who.fsuid), gid: gid(who.fsgid), ..s };
+        }
+    }
     Stat { uid: uid(s.uid), gid: gid(s.gid), ..s }
 }
 /// /proc/PID/uid_map and gid_map: inside, outside, how many.
@@ -192,6 +200,10 @@ pub fn addresses() -> Option<Vec<Ip>> {
 /// The first address of that cell.
 pub fn address_of(id: u16) -> Option<Ip> {
     CELLS.lock().get(&id).and_then(|c| c.nets.first().map(|n| n.1))
+}
+/// Whose cell the caller is in.
+pub fn owner() -> Option<u32> {
+    mine().map(|c| c.owner)
 }
 /// Is the caller in a cell of this user that may call other machines, with an
 /// address of its own?
@@ -460,6 +472,7 @@ impl Who {
     }
     fn cred(self, first: u32) -> Cred {
         let mut c = Cred::one_of(first, first + self.uid, first + self.gid, self.groups.iter().map(|g| first + g).collect());
+        c.friend = proc::cred().friend;
         let most = self.rights.unwrap_or(u64::MAX);
         (c.effective, c.permitted, c.bounding) = (c.effective & most, c.permitted & most, c.bounding & most);
         c
@@ -634,7 +647,7 @@ pub fn list() -> String {
     let mut s = String::from("cell  first  processes  threads     memory      limit       disk    time  name\n");
     for c in CELLS.lock().values() {
         let mb = |pages: usize| pages as f32 / 256.0;
-        s += &format!("{:>4} {:>6} {:>10} {:>8} {:>7.1} MB {:>7.0} MB {:>7.1} MB {:>6.1}s  {}\n", c.id, c.first, c.alive.get(), c.tasks.get(), mb(frame::used(c.id)), mb(frame::limit(c.id)), c.stored.get() as f32 / (1 << 20) as f32, c.share.used() as f32 / 1e9, c.name);
+        s += &format!("{:>4} {:>6} {:>10} {:>8} {:>7.1} MB {:>7.0} MB {:>7.1} MB {:>6.2}s  {}\n", c.id, c.first, c.alive.get(), c.tasks.get(), mb(frame::used(c.id)), mb(frame::limit(c.id)), c.stored.get() as f32 / (1 << 20) as f32, c.share.used() as f32 / 1e9, c.name);
     }
     s
 }
