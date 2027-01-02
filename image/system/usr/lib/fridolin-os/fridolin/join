@@ -40,8 +40,8 @@ if [ "$own" ]; then
 else
 	install -d -o fridolin -g fridolin -m 700 /data/home
 fi
-/opt/fridolin/node tailnet --name "$name"
-/opt/fridolin/node join "$code" --core "$core" --name "$name" --box --box-system fridolin-os --box-no-fride \
+/usr/lib/fridolin-os/fridolin/node tailnet --name "$name"
+/usr/lib/fridolin-os/fridolin/node join "$code" --core "$core" --name "$name" --box --box-system fridolin-os --box-no-fride \
 	--allow uname --allow uptime= --allow df \
 	--root /data/shared:rw --backup-root /data/backups --workstation --workstation-root /data/work
 # From now on the node always runs, and a core only as its child. These files take the
@@ -49,9 +49,9 @@ fi
 mkdir -p /data/system/services
 old=/data/system/services/fridolin
 sets=$([ ! -e $old ] || sed -n 's/^set \{1,\}//p' $old)
-printf 'run /opt/fridolin/start run --container --no-whatsapp\nuser fridolin\noff yes\n' >$old
+printf 'run /usr/lib/fridolin-os/fridolin/start run --container --no-whatsapp\nuser fridolin\noff yes\n' >$old
 {
-	printf '# a node of the core at %s\nrun    /opt/fridolin/node run\nuser   fridolin\nfolder /data/node\nneeds  data network time\ngrace  45\n' "$core"
+	printf '# a node of the core at %s\nrun    /usr/lib/fridolin-os/fridolin/node run\nuser   fridolin\nfolder /data/node\nneeds  data network time\ngrace  45\n' "$core"
 	[ -z "${TS_CONTROL_URL:-}" ] || echo "set    TS_CONTROL_URL=$TS_CONTROL_URL"
 	[ -z "$own" ] || [ -z "$sets" ] || echo "$sets" | sed 's/^/set    /'
 } >/data/system/services/node
@@ -62,7 +62,7 @@ if [ "$own" ]; then
 	# data with the core.
 	if [ -e /data/fridolin/home ] && [ ! -e /data/home ]; then mv /data/fridolin/home /data/home; fi
 	install -d -o fridolin -g fridolin -m 700 /data/home
-	/opt/fridolin/node core-host adopt
+	/usr/lib/fridolin-os/fridolin/node core-host adopt
 else
 	# What a core of this machine had before lies beside the new, empty folder.
 	if [ -e /data/fridolin ]; then mv /data/fridolin "/data/fridolin-before-$(date +%s)"; fi

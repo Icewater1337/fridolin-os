@@ -10,11 +10,11 @@ import http.client, json, os, re, subprocess, sys, threading, time
 HOST = ("127.0.0.1", 18765); DATA = "/data/fridolin"; bad = 0
 env = dict(os.environ, ANTHROPIC_BASE_URL=sys.argv[1], ANTHROPIC_API_KEY="dummy-not-a-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
 os.makedirs(DATA, exist_ok=True); os.chown(DATA, 10001, 10001)
-subprocess.run(["/opt/fridolin/start", "paths"], env=env, stdout=subprocess.DEVNULL, check=True)
+subprocess.run(["/usr/lib/fridolin-os/fridolin/start", "paths"], env=env, stdout=subprocess.DEVNULL, check=True)
 with open(DATA + "/config.json") as f: c = json.load(f)
 c["allowed_numbers"] = ["15550100001@s.whatsapp.net", "15550100002@s.whatsapp.net"]; c["debounce"] = {"quiet_ms": 0}; c["sandbox"] = {**c.get("sandbox", {}), "enabled": True}
 with open(DATA + "/config.json", "w") as f: json.dump(c, f)
-log = open("/tmp/core.log", "wb"); core = subprocess.Popen(["/opt/fridolin/start", "run", "--container", "--no-whatsapp"], env=env, stdout=log, stderr=log)
+log = open("/tmp/core.log", "wb"); core = subprocess.Popen(["/usr/lib/fridolin-os/fridolin/start", "run", "--container", "--no-whatsapp"], env=env, stdout=log, stderr=log)
 def give_up(why): print(open("/tmp/core.log").read()[-6000:]); print("BRAINS FAIL", why); os._exit(1)
 def ask(method, path, body=None):
     c = http.client.HTTPConnection(*HOST, timeout=20); h = {"X-Bridge-Token": token, "X-Bridge-Dashboard": "1", "Content-Type": "application/json"}
@@ -67,7 +67,7 @@ for what, (command, wanted) in WORST.items():
     mem = [int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemFree")]; print("     free memory:", mem[0], "MB")
 check("the bad brain works again", "one", "echo fine; ps ax | wc -l", "fine")
 for name in ("one", "two"):
-    r = subprocess.run(["/opt/fridolin/start", "check", "--config", DATA + "/config.json", "--try-sandbox", name], env=env, capture_output=True, text=True); ok = r.returncode == 0 and "FAIL" not in r.stdout and "hidden:" in r.stdout; bad += not ok
+    r = subprocess.run(["/usr/lib/fridolin-os/fridolin/start", "check", "--config", DATA + "/config.json", "--try-sandbox", name], env=env, capture_output=True, text=True); ok = r.returncode == 0 and "FAIL" not in r.stdout and "hidden:" in r.stdout; bad += not ok
     print("ok   fridolin's own look into the sandbox of " + name if ok else f"FAIL {r.returncode} {r.stdout[-3000:]} {r.stderr[-1000:]}")
 print(open("/proc/cells").read()); core.terminate(); core.wait(30); time.sleep(.5); left = open("/proc/cells").read().split("\n")[1:-1]
 if left: bad += 1; print("cells left:", left)

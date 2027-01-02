@@ -45,6 +45,8 @@ func main() {
 		os.Exit(sudoMain(os.Args[1:]))
 	case "images":
 		os.Exit(imagesMain(os.Args[1:]))
+	case "fridolin-update":
+		os.Exit(fridolinUpdateMain(os.Args[1:]))
 	case "install":
 		os.Exit(installMain())
 	}
@@ -77,6 +79,7 @@ func main() {
 			if os.MkdirAll("/data/root", 0o700) == nil {
 				home = "/data/root"
 			}
+			startFridolin()
 		}
 		go network()
 		go windows()

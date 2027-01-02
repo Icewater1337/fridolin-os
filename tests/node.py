@@ -16,7 +16,7 @@ def core(new=False):
     set_up = "import json\nn='/data/fridolin/config.json'\nc=json.load(open(n))\nc['nodes']={**c.get('nodes',{}),'enabled':True}\nc['allowed_numbers']=['15550100001@s.whatsapp.net']; c['debounce']={'quiet_ms':0}; c['policy']={**c.get('policy',{}),'max_runs_per_hour':9999}; c['core']={**c.get('core',{}),'tailnet':{'enabled':True}}\njson.dump(c,open(n,'w'),indent=1)"
     job = f"""{ALONE}
 sys stop fridolin
-install -d -o fridolin -g fridolin -m 700 /data/fridolin; /opt/fridolin/start paths >/dev/null
+install -d -o fridolin -g fridolin -m 700 /data/fridolin; /usr/lib/fridolin-os/fridolin/start paths >/dev/null
 mkdir -p /data/system/services
 {{ grep -v '^#' /etc/system/services/fridolin; printf 'set %s\\n' {' '.join(SETTINGS)} ANTHROPIC_API_KEY=dummy-not-a-key FRIDOLIN_RESTIC_NODE_BOX=a-password-of-this-test; }} >/data/system/services/fridolin
 echo {base64.b64encode(set_up.encode()).decode()} | base64 -d >/tmp/set-up.py; python3 /tmp/set-up.py; sys load; sys start fridolin""" if new else ALONE

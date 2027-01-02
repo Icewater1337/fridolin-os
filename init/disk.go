@@ -85,6 +85,7 @@ func closeData() {
 		return
 	}
 	os.Chdir("/")
+	endFridolin()
 	for _, p := range slices.Backward(places) {
 		if err := store("unmount " + p.at); err != nil {
 			say("the disk is still in use: %v", err)

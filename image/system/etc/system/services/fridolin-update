@@ -1,0 +1,6 @@
+# Brings fridolin to the version that its core asks for on the page Nodes (docs/NODE.md).
+# It only runs while there is such a request.
+run    /usr/local/sbin/fridolin-update asked
+when   /data/node/box-update.json /data/node/box-update.taken.json
+needs  data network time
+grace  60

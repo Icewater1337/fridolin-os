@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stands in for fridolin in the check of fridolin-update: says and does what that needs.
+here=$(dirname "$0"); v=$(cat "$here/version"); how=$(cat "$here/how" 2>/dev/null) d=/data/node
+word() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$2"; }
+tell() { printf '{"connected": %s, "version": "%s", "at": "%s"}\n' "$1" "$v" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" >$d/new && mv $d/new $d/box-status.json; }
+case "$1 ${2:-}" in
+"version ") [ "$how" != silent ] || exit 1; echo "$v" ;;
+"box pending")
+	[ -e $d/box-update.json ] || exit 3
+	mv $d/box-update.json $d/box-update.taken.json; r=$d/box-update.taken.json
+	if grep -q unsigned $r; then echo "not signed by the core" >&2; printf '{"to": "%s", "ok": "no"}\n' "$(word version $r)" >$d/box-update-result.json; rm $r; exit 1; fi
+	printf 'VERSION=%s\nNODE_IMAGE=%s\nFRIDE_IMAGE=x\n' "$(word version $r)" "$(word node_image $r)" ;;
+"box result")
+	printf '{"to": "%s", "ok": "%s", "error": "%s"}\n' "$(word version $d/box-update.taken.json)" "$5" "${6:-}" >$d/new && mv $d/new $d/box-update-result.json; rm $d/box-update.taken.json ;;
+"box verify") case "$3" in "$FRIDOLIN_BOX_REGISTRY"/fridolin-core@sha256:*) ;; *) echo "$3 is from elsewhere" >&2; exit 1 ;; esac ;;
+"node run")
+	[ "$how" != broken ] || { echo "it breaks"; exit 1; }
+	echo "node $v in $HOME with $FRIDOLIN_BOX_REGISTRY, $(command -v tool)"
+	trap 'tell false; exit 0' TERM
+	while :; do [ "$how" = lonely ] || tell true; sleep .3; done ;;
+"run "*)
+	[ "$how" != broken ] || { echo "it breaks"; exit 1; }
+	mkdir -p /tmp/core && touch /tmp/core/health && cd /tmp/core && exec python3 -m http.server -b 127.0.0.1 18765 ;;
+*) echo "what is $*?" >&2; exit 2 ;;
+esac

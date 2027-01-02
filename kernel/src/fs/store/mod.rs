@@ -818,7 +818,7 @@ impl Store {
         c.trees.thorough = true;
         let mut r = c.trees.walk(c.pool.root, 0, &mut |_, _, _| true);
         let mut files = 0;
-        for v in c.vols.values() {
+        for (id, v) in &c.vols {
             let mut all: BTreeMap<u64, (Option<Meta>, u64, u64, u32)> = BTreeMap::new(); // blocks, end, names
             all.entry(ROOT).or_default().3 = 2;
             let mut going = BTreeSet::new(); // very long ones are removed in several rounds
@@ -849,6 +849,11 @@ impl Store {
             });
             r = r.and(e);
             files += all.len();
+            // Names are in the trees at once, and what a file says about itself with the next
+            // state. So who was changed since the last one does not have to fit.
+            for m in self.mounted.lock().iter().filter(|m| m.id == *id) {
+                all.retain(|ino, _| !m.changed.lock().contains_key(ino));
+            }
             for (ino, (m, blocks, end, links)) in all {
                 let Some(m) = m else {
                     if links == 0 && going.contains(&ino) {

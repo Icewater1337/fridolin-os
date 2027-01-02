@@ -6,17 +6,30 @@ ARG CLAUDE_VERSION=2.1.351
 ARG TARGETARCH
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
-      git gh curl jq make unzip python3 ripgrep procps busybox-static ca-certificates less strace >/dev/null \
+      git curl jq make unzip python3 ripgrep procps busybox-static ca-certificates less strace >/dev/null \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man /usr/share/locale
 RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
     mkdir /tmp/c && cd /tmp/c \
  && npm pack --silent @anthropic-ai/claude-code-linux-$a@$CLAUDE_VERSION \
  && tar xzf *.tgz && install -m755 package/claude /usr/local/bin/claude \
  && cd / && rm -rf /tmp/c /root/.npm
+# GitHub's program, newer than Debian's: it also tells who built an image (fridolin-update).
+# Version and checksums are those of fridolin's own image.
+ARG GH=2.108.0
+RUN set -eu; cd /tmp; case "$TARGETARCH" in \
+      amd64) s=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;; \
+      arm64) s=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;; \
+    esac; \
+    curl -fsSL --retry 5 --retry-all-errors -o gh.tgz https://github.com/cli/cli/releases/download/v$GH/gh_${GH}_linux_$TARGETARCH.tar.gz; \
+    echo "$s  gh.tgz" | sha256sum -c - >/dev/null; \
+    tar xzf gh.tgz --strip-components=2 gh_${GH}_linux_$TARGETARCH/bin/gh; install -m755 gh /usr/local/bin/gh; rm -rf /tmp/*
 # The user in a bucket.
 RUN groupmod -n agent node && usermod -l agent -d /home/agent -c agent node && rm -rf /home/node && install -d -o agent -g agent /home/agent
 # Whoever is in this group may use containers.
 RUN groupadd --gid 10004 containers && useradd --uid 10004 --gid 10004 --home-dir /data/containers --shell /usr/sbin/nologin containers
+# fridolin, and who fetches new versions of it.
+RUN groupadd --gid 10001 fridolin && useradd --uid 10001 --gid 10001 --home-dir /data/fridolin/home --shell /bin/bash fridolin
+RUN groupadd --gid 10005 packages && useradd --uid 10005 --gid 10005 --home-dir /data/packages --shell /usr/sbin/nologin packages
 
 # ---- the system: what fridolin runs besides, and its user ----
 FROM programs AS system
@@ -36,8 +49,7 @@ RUN set -eu; cd /tmp; get() { curl -fsSL --retry 5 --retry-all-errors -o "$1" "$
     get litestream.tgz https://github.com/benbjohnson/litestream/releases/download/v$LITESTREAM/litestream-$LITESTREAM-linux-$la.tar.gz $l; \
     bunzip2 restic.bz2; unzip -q rclone.zip; tar xzf litestream.tgz litestream; \
     install -m755 restic rclone-*/rclone litestream /usr/local/bin/; rm -rf /tmp/*
-RUN groupadd --gid 10001 fridolin && useradd --uid 10001 --gid 10001 --home-dir /data/fridolin/home --shell /bin/bash fridolin \
- && git config --system --add safe.directory '*'
+RUN git config --system --add safe.directory '*'
 RUN groupadd --gid 10002 fride && useradd --uid 10002 --gid 10002 --home-dir /data/fride/home --shell /bin/bash fride
 
 RUN groupadd --gid 10003 pc && useradd --uid 10003 --gid 10003 --home-dir /data/pc --shell /usr/sbin/nologin pc

@@ -7,6 +7,7 @@
 # make fridolin-inside  fridolin's own tests and its brains in cells, inside it
 # make fride-check      FrIDE with buckets, inside it (x86-64)
 # make fridolin-node    a core and a node, two machines, all by themselves
+# make fridolin-published   the newest published fridolin comes to a core and its node (internet)
 # make fridolin-move    the core moves: from Docker to this system, between two with it, and back
 # ARCH=arm64 builds for ARM instead of x86-64 (needs no emulation on a Mac).
 ARCH ?= amd64
@@ -76,7 +77,7 @@ key: out/mkimage
 	@out/mkimage -newkey -o $(UPDATE_KEY) > $(UPDATE_KEY).pub.new && mv $(UPDATE_KEY).pub.new $(UPDATE_KEY).pub && echo 'the key is in $(UPDATE_KEY): keep a copy of it, and give it to nobody'
 
 # A system with little in it, for the checks that install and update.
-SPARE = usr/local/bin/node,usr/local/bin/claude,usr/local/lib,usr/local/include,usr/local/share,usr/share,usr/lib/python3.11,usr/lib/git-core,usr/lib/node_modules,usr/bin/gh,usr/bin/rg,usr/bin/perl,usr/bin/git,usr/bin/python3.11,var/lib,opt
+SPARE = usr/local/bin/node,usr/local/bin/claude,usr/local/lib,usr/local/include,usr/local/share,usr/share,usr/lib/python3.11,usr/lib/git-core,usr/lib/node_modules,usr/local/bin/gh,usr/bin/rg,usr/bin/perl,usr/bin/git,usr/bin/python3.11,var/lib,opt
 out/small-$(ARCH).img: tests/picture.sh out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(shell find image/files -type f)
 	@out/mkimage -o $@ -drop $(DROP),$(SPARE) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) tests/picture.sh=/tests/picture.sh
 # And what goes onto a stick.
@@ -109,7 +110,8 @@ DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
 WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(FIRMWARE) $(KNOWN) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride $(CONTAINERS)=/usr/bin/containers
 comma := ,
 $(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) $(CONTAINERS) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find tests image/files image/system -type f -not -name '*.pyc')
-	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(CONTAINERS)=/usr/bin/containers $(INSIDE) $(FIRMWARE) tests=/tests image/system/etc/system/services/containers=/tests/containers.service
+	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(CONTAINERS)=/usr/bin/containers $(INSIDE) $(FIRMWARE) tests=/tests image/system/etc/system/services/containers=/tests/containers.service \
+	  tests/package=/opt/fridolin image/system/usr/lib/fridolin-os/fridolin=/usr/lib/fridolin-os/fridolin image/system/usr/local/sbin=/usr/local/sbin image/system/etc/system/services/fridolin-update=/etc/system/services/fridolin-update
 
 # The system with fridolin, built from the checkout next to this one. That
 # one is only read. FRIDOLIN names another place.
@@ -167,6 +169,9 @@ $(TESTS)/list: $(SOURCE)/version
 fridolin-node: system out/tailnet-for-tests
 	python3 tests/node.py $(ARCH) $(MINUTES)
 
+fridolin-published: system out/tailnet-for-tests
+	python3 tests/published.py $(ARCH) $(VERSION_OF_FRIDOLIN)
+
 # Two parts that do not need each other. The second waits 18 minutes for a move that was
 # broken off; OWN= leaves it out.
 OWN ?= yes
@@ -213,4 +218,4 @@ lint:
 # Large, and used again.
 .SECONDARY:
 FORCE:
-.PHONY: all key system guest-check fride-check fridolin fridolin-check fridolin-inside fridolin-node fridolin-move node run check lint FORCE
+.PHONY: all key system guest-check fride-check fridolin fridolin-check fridolin-inside fridolin-node fridolin-move fridolin-published node run check lint FORCE

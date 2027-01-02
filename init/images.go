@@ -36,6 +36,7 @@ import (
 //	images tag NAME NEW    a further name
 //	images rm NAME...      take a name away, and the image with its last one
 //	images clean           throw away the layers that no image has
+//	images digest NAME     what the registry has under that name now
 //	images fill ROOT PATH FOLDER   what an image has at that place, for a new volume
 //
 // An image is a file ID.json. Its layers are volumes of the disk (fs/store in the
@@ -74,8 +75,13 @@ type health struct {
 }
 
 func imagesMain(w []string) int {
+	if os.Getuid() == packagesUser {
+		containersAt = packagesAt
+	}
 	err := errors.New("usage: images pull NAME | tag NAME NEW | rm NAME... | clean")
 	switch {
+	case len(w) == 2 && w[0] == "digest":
+		err = showDigest(w[1])
 	case len(w) == 1 && w[0] == "unpack": // in a cell
 		err = unpackHere(os.Stdin, os.Stdout)
 	case len(w) == 2 && w[0] == "copy": // in a cell
@@ -611,6 +617,7 @@ type imageName struct{ host, path, tag, digest string }
 
 var (
 	pathRule   = regexp.MustCompile(`^[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$`)
+	envRule    = regexp.MustCompile(`^[A-Z0-9_]+$`)
 	tagRule    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 	digestRule = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	hostRule   = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:[0-9]+)?$`)
@@ -872,6 +879,17 @@ func (r *registry) file(b blob) (f *os.File, err error) {
 
 var manifests = []string{"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
 
+func showDigest(what string) error {
+	n, err := parseName(what)
+	if err != nil {
+		return err
+	}
+	b, err := newRegistry(n).text("/manifests/"+n.tag, "", manifests...)
+	if err == nil {
+		fmt.Printf("sha256:%x\n", sha256.Sum256(b))
+	}
+	return err
+}
 func pull(what string) error {
 	n, err := parseName(what)
 	if err != nil {

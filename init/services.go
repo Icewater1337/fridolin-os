@@ -34,6 +34,7 @@ import (
 //	call   /data/pc/socket               a socket, handed over as number 3 (CALLED=1 says so).
 //	                                     When it ends well it starts again only when called there.
 //	                                     Its user and its group may call
+//	when   /data/node/asked.json         it only runs while there is such a file, or one of these
 //	ports  low                           it may use the ports below 1024, which are root's
 var serviceFolders = []string{"/etc/system/services", "/data/system/services"}
 
@@ -47,6 +48,7 @@ type service struct {
 	since  time.Time
 	starts int
 	last   string        // how it ended the last time
+	sleeps string        // until what, if it is right that it does not run
 	door   *os.File      // where it is called, while it sleeps too
 	poke   chan struct{} // something is wanted
 }
@@ -57,6 +59,7 @@ type plan struct {
 	call            string
 	low             bool
 	run, set, needs []string
+	when            []string
 	grace           time.Duration
 	manual          bool
 }
@@ -145,6 +148,8 @@ func read(name, file string) (*service, error) {
 			p.manual = rest == "yes"
 		case "call":
 			p.call = rest
+		case "when":
+			p.when = strings.Fields(rest)
 		case "ports":
 			p.low = rest == "low"
 		default:
@@ -153,6 +158,10 @@ func read(name, file string) (*service, error) {
 	}
 	if len(p.run) == 0 || !filepath.IsAbs(p.run[0]) {
 		return nil, errors.New("it needs \"run\" and the full path of a program")
+	}
+	// Where our scripts were before other versions of fridolin could lie over that folder.
+	if n, ok := strings.CutPrefix(p.run[0], "/opt/fridolin/"); ok && (n == "start" || n == "node") {
+		p.run[0] = scriptsAt + n
 	}
 	return &service{name: name, plan: p, wanted: !p.manual, poke: make(chan struct{}, 1)}, nil
 }
@@ -193,7 +202,7 @@ func (s *service) watch() {
 			wait = time.Second
 			continue
 		}
-		if !s.ready() {
+		if !s.asked() || !s.ready() {
 			continue
 		}
 		began := time.Now()
@@ -216,6 +225,10 @@ func (s *service) watch() {
 			wait = time.Second
 			continue
 		}
+		if how == "status 0" && len(s.now().when) > 0 {
+			wait = time.Second
+			continue
+		}
 		if time.Since(began) > time.Minute {
 			wait = time.Second
 		}
@@ -225,6 +238,24 @@ func (s *service) watch() {
 		case <-s.poke:
 		}
 		wait = min(2*wait, time.Minute)
+	}
+}
+
+// asked waits for one of the files that the service is there for. False if something
+// else is wanted in the meantime.
+func (s *service) asked() bool {
+	defer s.sleep("")
+	for {
+		when := s.now().when
+		if len(when) == 0 || slices.ContainsFunc(when, func(f string) bool { _, err := os.Stat(f); return err == nil }) {
+			return true
+		}
+		s.sleep("there is something to do")
+		select {
+		case <-time.After(5 * time.Second):
+		case <-s.poke:
+			return false
+		}
 	}
 }
 
@@ -344,9 +375,8 @@ func doorAt(name string, uid, gid int) (*os.File, error) {
 
 // called waits until somebody calls at its door, or something else is wanted.
 func (s *service) called() {
-	s.mu.Lock()
-	s.last = "sleeps until somebody calls"
-	s.mu.Unlock()
+	s.sleep("somebody calls")
+	defer s.sleep("")
 	r, w, err := os.Pipe()
 	if err != nil {
 		time.Sleep(time.Second)
@@ -402,6 +432,11 @@ func (s *service) follow(end chan int) string {
 			kill = nil
 		}
 	}
+}
+func (s *service) sleep(until string) {
+	s.mu.Lock()
+	s.sleeps = until
+	s.mu.Unlock()
 }
 func (s *service) want(on bool) {
 	s.mu.Lock()
@@ -613,10 +648,12 @@ func status() string {
 		state := "off"
 		if s.pid != 0 {
 			state = fmt.Sprintf("runs since %v as process %d", time.Since(s.since).Round(time.Second), s.pid)
+		} else if s.wanted && s.sleeps != "" {
+			state = "sleeps until " + s.sleeps
 		} else if s.wanted {
 			state = "starts again soon"
 		}
-		if s.last != "" {
+		if s.last != "" && s.sleeps == "" {
 			state += ", " + s.last
 		}
 		if s.starts > 1 {
@@ -645,6 +682,20 @@ func status() string {
 }
 
 // ask is the other side: the program sys.
+func askQuietly(w ...string) (string, error) {
+	c, err := net.Dial("unix", socket)
+	if err != nil {
+		return "", fmt.Errorf("the system does not answer: %w", err)
+	}
+	defer c.Close()
+	fmt.Fprintln(c, strings.Join(w, " "))
+	b, _ := io.ReadAll(c)
+	if len(b) == 0 || b[0] != '0' {
+		return "", errors.New(strings.TrimSpace(string(b[min(1, len(b)):])))
+	}
+	return string(b[1:]), nil
+}
+
 func ask(w []string) int {
 	if own := map[string]func([]string) error{"update": updateMain, "keys": keysMain, "password": passwordMain}; len(w) > 0 && own[w[0]] != nil {
 		if err := own[w[0]](w[1:]); err != nil {
@@ -667,17 +718,11 @@ func ask(w []string) int {
 		fmt.Print(strings.Join(l[max(0, len(l)-60):], ""))
 		return 0
 	}
-	c, err := net.Dial("unix", socket)
+	s, err := askQuietly(w...)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "sys: the system does not answer:", err)
+		fmt.Fprintln(os.Stderr, "sys:", err)
 		return 1
 	}
-	fmt.Fprintln(c, strings.Join(w, " "))
-	b, _ := io.ReadAll(c)
-	if len(b) == 0 || b[0] != '0' {
-		fmt.Fprint(os.Stderr, "sys: ", string(b[min(1, len(b)):]))
-		return 1
-	}
-	fmt.Print(string(b[1:]))
+	fmt.Print(s)
 	return 0
 }

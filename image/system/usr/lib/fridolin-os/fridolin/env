@@ -1,0 +1,11 @@
+# What fridolin's own image says about itself, and where its things are on this system.
+# Read by the scripts beside it.
+export FRIDOLIN_CONTAINER=1 TZ=UTC LANG=C.UTF-8
+export FRIDOLIN_HOME=/data/fridolin FRIDOLIN_CONFIG=/data/fridolin/config.json
+export PATH=/opt/fridolin/venv/bin:/usr/local/bin:/usr/bin:/bin
+# Who publishes it: fridolin-update takes versions from there, and only such that were
+# built by that repository.
+export FRIDOLIN_BOX_REGISTRY=ghcr.io/icewater1337
+export FRIDOLIN_BOX_SOURCE=https://raw.githubusercontent.com/Icewater1337/fridolin/main
+# A published version that lies over the one that came with the system.
+if [ -e /run/fridolin/env ]; then . /run/fridolin/env; fi

@@ -56,7 +56,7 @@ def setting(m, want=None):
     if want is None: return inner.get("timezone")
     inner["timezone"] = want; s, b, r = ask("PUT", "/api/config", {"etag": c["etag"], "config": inner}); m.expect(s == 200, f"changing a setting: {s} {b[:300]}")
 
-m = Machine("until curl -fs -o /dev/null http://127.0.0.1:18765/health; do sleep .1; done; runuser -u fridolin -- /opt/fridolin/start open --print; sleep 200")
+m = Machine("until curl -fs -o /dev/null http://127.0.0.1:18765/health; do sleep .1; done; runuser -u fridolin -- /usr/lib/fridolin-os/fridolin/start open --print; sleep 200")
 first = m.healthy(); r = json.loads(ask("GET", "/ready")[1]); m.expect(r["ready"] and r["whatsapp"] == "disabled", f"not ready, or with WhatsApp: {r}")
 s, page, _ = ask("GET", "/"); m.expect(s == 200 and b"<html" in page, "no page"); s = ask("GET", "/api/brains")[0]; m.expect(s == 401, f"open without a login: {s}")
 code = m.wait_for(r"#login=(\S+)").group(1); s, b, _ = ask("POST", "/api/login", {"code": code}); m.expect(s == 200, "the link does not work"); proof = json.loads(b)["binding"]; m.expect(ask("GET", "/api/brains")[0] == 200, "not logged in")

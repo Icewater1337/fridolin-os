@@ -194,7 +194,7 @@ func notWell() string {
 	defer services.Unlock()
 	for _, s := range services.all {
 		s.mu.Lock()
-		pid, wanted, since := s.pid, s.wanted, s.since
+		pid, wanted, since := s.pid, s.wanted && s.sleeps == "", s.since
 		s.mu.Unlock()
 		if wanted && (pid == 0 || time.Since(since) < 5*time.Second) {
 			return s.name + " does not run"

@@ -115,5 +115,15 @@ while time.monotonic() < end:
             del model[p]
     if rounds % 3 == 0: compare("before")
     do("check vda"); do("close vda"); do("open vda"); do("mount vda:data /data"); compare("after opening again")
+# The check itself must not be confused by who changes names meanwhile.
+busy = os.fork()
+if busy == 0:
+    while True:
+        for n in range(20):
+            with open(f"{D}/new", "w") as f: f.write("x" * n * 999)
+            os.rename(f"{D}/new", f"{D}/one{n % 3}"); os.makedirs(f"{D}/deep/{n}", exist_ok=True); os.rmdir(f"{D}/deep/{n}")
+end = time.time() + 3
+while time.time() < end: do("check vda")
+os.kill(busy, 9); os.waitpid(busy, 0); do("check vda data")
 print(open("/dev/store").read(), end="")
 print(f"STORE PASS, {steps} changes, opened {rounds} times")

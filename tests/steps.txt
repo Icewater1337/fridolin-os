@@ -71,6 +71,8 @@ update-cuts    240   host: python3 tests/install.py @ARCH@ cuts nvme 512
 screen         120   amd64 host: python3 tests/screen.py @ARCH@
 typing          90   python3 /tests/keyboard.py
 console        240   host: python3 tests/console.py @ARCH@
+package        300   host: python3 tests/package.py @ARCH@
+package-cuts   300   host: python3 tests/package.py @ARCH@ cuts
 git            100   /tests/git.sh
 node            90   node /tests/node.js
 memory         120   /tests/memory.sh

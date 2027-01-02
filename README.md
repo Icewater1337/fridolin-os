@@ -89,6 +89,8 @@ Checks with the real fridolin. They need its checkout, so GitHub does not run th
 | `make fridolin-check` | Opens the dashboard by program, changes something, pulls the plug, looks again |
 | `make fridolin-inside` | Runs fridolin's own tests inside our system, then a core with two brains, one of them hostile. `ONLY=brains` for that alone |
 | `make fridolin-node` | Two machines, a core and a node, in a Tailscale network of their own. `MINUTES=60` goes on longer |
+| `make fridolin-move` | The core moves: from Docker to this system and back, and between two machines with it |
+| `make fridolin-published` | The newest published fridolin comes to a core and to its node. Needs the internet |
 | `make fride-check` | x86-64 only. FrIDE with two buckets at work, one of which crashes; then FrIDE's own tests with real sandboxes. `ONLY=two` for the first alone |
 
 ## What is where
