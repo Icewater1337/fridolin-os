@@ -509,7 +509,7 @@ impl Machine {
         let r = if address < SIZE { space::serve(SLOT + address, want) } else { Err(space::Fault::NotMapped) };
         match r {
             Ok(()) => {
-                let around = if self.pc.is_some() { self.more(address, want) } else { 16 * PAGE };
+                let around = self.more(address, want, if self.pc.is_some() { 64 } else { 16 });
                 if !self.show(address, around) {
                     proc::out_of_memory();
                 }

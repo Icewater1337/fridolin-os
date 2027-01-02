@@ -194,6 +194,9 @@ def the_service_starts_anew():
     os.kill(keeper("two"), signal.SIGSTOP); D.kill(); D.wait(); time.sleep(1); left = [l for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.split("\n") if "-wire" in l and "machine" in l]; need(not left, "machines without a keeper", left); D = service("-idle", "2s"); need(sh("two", "echo again") == "again\n")
     # Nothing to do: it goes to sleep. A command that runs keeps it awake, and so does somebody at one of its ports.
     long = subprocess.Popen(["sbx", "exec", "one", "sleep", "7"]); subprocess.Popen(["sbx", "exec", "two", "sh", "-c", "(python3 -c \"import socket; s = socket.create_server(('', 7788)); open('/tmp/up', 'w'); s.accept()[0].recv(9)\" &); while ! [ -e /tmp/up ]; do sleep .1; done"]).wait()
+    for _ in range(600): # the first one may still be on its way
+        if state("one") == "running": break
+        time.sleep(.1)
     c = socket.create_connection(("127.0.0.1", next(r["host_port"] for r in json.loads(sbx("ports", "two", "--json")) if r["sandbox_port"] == 7788))); time.sleep(4.5); need([state(n) for n in ("one", "two")] == ["running"] * 2, "asleep too early"); c.close(); need(long.wait(30) == 0); time.sleep(4); need([state(n) for n in ("one", "two")] == ["stopped"] * 2, "it does not go to sleep"); need(sh("one", "echo awake") == "awake\n")
 
 def service(*a):

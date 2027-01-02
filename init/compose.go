@@ -739,6 +739,10 @@ func (c *compose) raise(o upOptions, names []string) error {
 	if o.noStart {
 		return nil
 	}
+	running := map[string]bool{}
+	for _, x := range there {
+		running[x.called()] = x.State.Running && !anew[x.service()]
+	}
 	for _, n := range list {
 		if err := c.await(n); err != nil {
 			return err
@@ -758,7 +762,11 @@ func (c *compose) raise(o upOptions, names []string) error {
 			if _, err := containersOut(what, x); err != nil {
 				return fmt.Errorf("container %s: %w", x, err)
 			}
-			tellf("Container %s  Started", x)
+			if running[x] && what == "start" {
+				tellf("Container %s  Running", x)
+			} else {
+				tellf("Container %s  Started", x)
+			}
 		}
 	}
 	if o.wait {

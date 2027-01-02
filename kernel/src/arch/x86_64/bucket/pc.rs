@@ -738,20 +738,19 @@ impl Machine {
             true
         })
     }
-    /// Such a system takes all of its memory sooner or later, to wipe it. So it gets a
-    /// larger piece at once where it writes to a new place, and does not come out for
-    /// each page. Returns the size of the piece.
-    pub(super) fn more(&self, address: usize, want: u8) -> usize {
-        const PIECE: usize = 64 * PAGE;
-        let from = SLOT + (address & !(PIECE - 1));
+    /// Coming out is what costs, and with hypervisors below us it costs a lot. So who writes
+    /// to a new place gets so many pages at once. Returns the size of the piece.
+    pub(super) fn more(&self, address: usize, want: u8, pages: usize) -> usize {
+        let piece = pages * PAGE;
+        let from = SLOT + (address & !(piece - 1));
         if want == space::W {
-            for va in (from..from + PIECE).step_by(PAGE) {
+            for va in (from..from + piece).step_by(PAGE) {
                 if !frame::enough(frame::payer()) || space::serve(va, want).is_err() {
                     break;
                 }
             }
         }
-        PIECE
+        piece
     }
     fn whole(&self) -> &Whole {
         self.pc.as_ref().expect("only of a PC")
