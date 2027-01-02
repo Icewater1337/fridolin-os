@@ -49,8 +49,9 @@ Installing it from a stick, on the PC or in a virtual machine, and updating it:
 Windows and other ordinary systems, each in a virtual machine of ours, seen in the browser:
 [docs/WINDOWS.md](docs/WINDOWS.md).
 
-PostgreSQL, nginx and whatever else comes as a container, in the shell of the running system:
-`containers run -d --name web -p 8080:80 nginx`. More in [docs/CONTAINERS.md](docs/CONTAINERS.md).
+PostgreSQL, nginx and whatever else comes as a container, in the shell that `make fridolin` or
+`make node` shows (`make run` has no services): `containers run -d --name web -p 8080:80 nginx`,
+then `curl localhost:8080`. More in [docs/CONTAINERS.md](docs/CONTAINERS.md).
 
 A machine that joins your running fridolin as a node, step by step:
 [docs/NODE.md](docs/NODE.md). Your fridolin itself stays where it is.

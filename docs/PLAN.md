@@ -581,7 +581,7 @@ and without Docker. How to use it, what it can do and what not: [CONTAINERS.md](
 | On the disk | 870 KB for command, service and keeper |
 | In memory | nothing while no container runs, then 0.9 MB for the service and 1.0 MB for the keeper of each container. The smallest program in Go that waits like a keeper needs 3.3 MB |
 | A container, from the command to its end | 2.1 ms, a hundred in a row |
-| Thirty at once | 0.1 s to start, 0.1 s to remove |
+| Thirty at once | 0.1 to 0.2 s to start, less than 0.1 s to remove |
 | A real image from Docker Hub | 2 to 5 s the first time |
 | Our code | 3,200 lines of Blood, 1,060 of Go for images, about 700 more in the kernel |
 

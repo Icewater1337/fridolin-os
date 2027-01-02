@@ -16,7 +16,10 @@ containers stop web
 containers rm -v web
 ```
 
-Whoever knows Docker knows these. `containers help` lists them:
+To try it on your computer: `make fridolin` or `make node`, and type these in its shell. `make run`
+starts the bare system without services, so without containers too.
+
+Whoever knows Docker knows the commands. `containers help` lists them:
 
 | | |
 | --- | --- |
