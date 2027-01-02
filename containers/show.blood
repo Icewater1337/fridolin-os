@@ -62,6 +62,19 @@ fn size(n: u64) -> str {
     "?"
 }
 
+/// As "stats" shows memory: 12.34MiB.
+fn binary_size(n: u64) -> str {
+    let by: u64 = 1
+    for u in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if n / by < 1024 {
+            let h = n % by * 100 / by
+            return if by == 1 || h == 0 { "${n / by}$u" } else if h % 10 == 0 { "${n / by}.${h / 10}$u" } else { "${n / by}.${h / 10}${h % 10}$u" }
+        }
+        by *= 1024
+    }
+    "?"
+}
+
 fn moment(ns: u64) -> str {
     if ns == 0 { return "0001-01-01T00:00:00Z" }
     std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() })
@@ -112,54 +125,6 @@ fn labels_json(l: Vec<str>) -> str {
         all.push((p.before, quoted(p.after)))
     }
     object(all)
-}
-
-/// A template like {{.Names}}\t{{.Label "x"}} or {{json .State}}, filled in from a document.
-fn fill(template: str, doc: str) -> str fails { Bad } {
-    let v = std.json.decode<std.json.Value>(doc) catch { _ => fail Bad { why: "a document that is none" } }
-    let t = template.replace("\\t", "\t").replace("\\n", "\n")
-    let r = ""
-    let at: u64 = 0
-    while at < t.len() {
-        let a = t.find_from("{{", at) catch { _ => t.len() }
-        r.push(t[at..a])
-        if a == t.len() { break }
-        let b = t.find_from("}}", a) catch { _ => fail Bad { why: "template parsing error: unclosed action" } }
-        r.push(term(t[a + 2..b].trim(), v)?)
-        at = b + 2
-    }
-    r
-}
-
-fn term(e: str, v: std.json.Value) -> str fails { Bad } {
-    let w = e.split_whitespace()
-    let unknown = Bad { why: "this is not understood in a template: {{$e}}" }
-    if w.len() == 2 && w[0] == "json" { return std.json.encode(reach(v, w[1]) ?? std.json.Value.Null) }
-    if w.len() == 1 && e.starts_with(".") { return plain(reach(v, e) ?? std.json.Value.Null) }
-    let name = (e.split_once("\"") catch { _ => fail unknown.clone() }).after.strip_suffix("\"") catch { _ => fail unknown.clone() }
-    if w[0] == ".Label" {
-        for l in plain(reach(v, ".Labels") ?? std.json.Value.Null).split(",") { if l.starts_with("$name=") { return l[name.len() + 1..l.len()].clone() } }
-        return ""
-    }
-    if w[0] == "index" && w.len() > 2 {
-        let o = reach(v, w[1]) ?? std.json.Value.Null
-        return plain(o.get(name) catch { _ => std.json.Value.Null })
-    }
-    fail unknown
-}
-
-fn reach(v: std.json.Value, path: str) -> Option<std.json.Value> {
-    let at = v.clone()
-    for p in path.split(".") {
-        if p.is_empty() { continue }
-        at = at.get(p) catch { _ => return .None }
-    }
-    .Some(at)
-}
-
-fn plain(v: std.json.Value) -> str {
-    let t = std.json.encode(v)
-    if t.starts_with("\"") { std.json.decode<str>(t) catch { _ => t } } else if t == "null" { "" } else { t }
 }
 
 fn row(c: Config, s: State, whole: bool) -> str needs { std.sys.Clock } {
@@ -230,15 +195,9 @@ fn pretty(doc: str) -> str { std.json.format_pretty(doc) ?? doc.clone() }
 
 fn yes(b: bool) -> str { if b { "true" } else { "false" } }
 
-test "templates" {
-    let d = "{\"Names\":\"web\",\"Labels\":\"a=1,com.x=y z\",\"State\":{\"Running\":true,\"Env\":[\"A=b\"]},\"Config\":{\"Labels\":{\"k.l\":\"v\"}}}"
-    assert fill("{{.Names}}\\t{{.Label \"com.x\"}}|{{.Label \"no\"}}|", d)? == "web\ty z||"
-    assert fill("{{json .State.Env}} {{.State.Running}} {{index .Config.Labels \"k.l\"}} {{ .Nope }}", d)? == "[\"A=b\"] true v "
-    assert (try { let _ = fill("{{range .X}}", d)?; false } catch { _ => true }) && (try { let _ = fill("{{.X", d)?; false } catch { _ => true })
-}
-
 test "spans and sizes" {
     assert span(0) == "Less than a second" && span(59000000000) == "59 seconds" && span(180000000000) == "3 minutes" && span(86400000000000 * 3) == "3 days"
     assert size(999) == "999B" && size(13300) == "13.3kB" && size(245000000) == "245MB" && size(1230000000) == "1.23GB" && size(4050000) == "4.05MB"
     assert cut("abc", 3) == "abc" && cut("abcd", 3) == "ab…"
+    assert binary_size(0) == "0B" && binary_size(1536) == "1.5KiB" && binary_size(12 * 1048576 + 125830) == "12.12MiB" && binary_size(3 * 1073741824) == "3GiB" && hundredths(1205) == "12.05%"
 }

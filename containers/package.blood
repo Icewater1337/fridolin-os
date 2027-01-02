@@ -7,7 +7,7 @@ Package {
             "syscall", "fork", "waitpid", "kill", "dup2", "close", "setsid", "read", "write", "poll", "sigprocmask", "signalfd", "signal",
             "socket", "bind", "listen", "connect", "accept4", "sendmsg", "recvmsg", "setsockopt", "getsockopt", "fcntl", "getsockname", "socketpair", "ioctl", "open", "pipe2",
             "fchown", "lchown", "fchmod", "ftruncate", "lseek", "flock", "getrandom", "prctl", "umask", "getuid", "isatty", "inotify_init1",
-            "inotify_add_watch", "memmove", "_exit", "execve",
+            "inotify_add_watch", "memmove", "_exit", "execv",
         ]
     }
 }

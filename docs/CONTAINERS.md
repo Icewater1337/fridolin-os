@@ -26,14 +26,24 @@ Whoever knows Docker knows the commands. `containers help` lists them:
 | Containers | `run` `create` `start` `stop` `restart` `kill` `rm` `ps` `logs` `exec` `attach` `wait` `port` `top` `rename` `inspect` |
 | Images | `pull` `images` `tag` `rmi` |
 | Volumes, networks | `volume ls, create, rm, inspect, prune`; `network ls, create, rm, inspect, prune` |
-| The rest | `system prune` `info` `version` |
+| Making images | `build`, also as `buildx build`, `commit` |
+| Several that belong together | `compose` with `up` `down` `ps` `logs` `exec` `run` `build` `pull` `config` `start` `stop` `restart` `kill` `rm` `create` `scale` `images` `port` `top` `cp` `ls` `wait` |
+| Files | `cp` |
+| The rest | `stats` `system prune` `image prune` `container prune` `info` `version` |
 
 The output looks as Docker's does, `--format`, `--filter` and the codes at the end too, so
-scripts can go on. **The command is not called `docker`**, because not everything is there: a
-program that finds `docker` expects all of it.
+scripts can go on. **On the system itself the command is not called `docker`**, because not
+everything is there: a program that finds `docker` expects all of it. In a [bucket](BUCKETS.md#containers-in-a-bucket)
+it is, with `docker-compose`, because the scripts of projects call it so. There is no socket for
+Docker's own interface, neither here nor there.
 
 **Who may use it:** root, and who is in the group `containers`. With Docker that group is as
 good as root. Here it is not: the service is an ordinary user.
+
+**Projects.** `containers compose up -d` in a folder with a `compose.yaml` does what one expects:
+it makes or fetches the images, then networks, volumes and containers, and starts them in the
+right order. Of all that only what changed is made anew the next time. `containers build -t NAME .`
+makes an image from a `Dockerfile`, and steps that did not change are not done again.
 
 **After a restart** of the system a container starts again if it was made with `--restart
 always` or `unless-stopped` and nobody had stopped it.
@@ -59,7 +69,10 @@ always` or `unless-stopped` and nobody had stopped it.
 | `--privileged` `--device` `--gpus` `--ipc` `--pid` `--userns` `--volumes-from` `--link` `--ip`, networks of the kind `container:` | are refused |
 | `--cpus` and the like | have no effect, and it says so. All cells share the processors fairly |
 | `--network host` | can call others, but nothing leads in. It says so, too |
-| `build` `compose` `cp` `stats` `commit` `save` `load` `push` `login` `events` `update` `pause` | do not exist yet |
+| `save` `load` `push` `login` `events` `update` `pause`, and `compose` with `watch` `attach` `push` | do not exist yet |
+| `build` | is done by the one who asks, and only the steps with `RUN` and the unpacking run in cells. For other processors, with several outputs, or with a syntax of its own (`# syntax=` beyond the usual one) it does not work. `ADD` from git does not exist |
+| `compose` | says for each word in a file that has no effect here that it has none, and refuses those without which the project would be another one (`privileged`, `devices`, `network_mode: service:…`) |
+| Networks with `internal: true` | are like all others. It says so |
 | A plain shell as the first program | ends at once with `stop`. With Docker it takes ten seconds, because nobody tells it |
 | `--restart always` after `containers stop` | stays off after a restart of the system, as `unless-stopped` does |
 | What a container says | the last 20 MB or so are kept |
@@ -90,16 +103,18 @@ hello-world, nginx, redis, postgres, python and syncthing.
 | The command | Hands over what was typed, its terminal and its files | Blood |
 | The service | Ordinary user 10004. Plans containers, keeps the list, answers. **Only there while a container runs or somebody asks** | Blood |
 | A keeper for each container that runs | Starts the cell, writes down what it says, restarts it, looks whether it is well | Blood |
+| `docker` | `build`, `compose`, `cp` and `commit`. Runs as whoever typed it, reads the project with the rights of that one, and asks the service for everything else, as a person could | Go |
 | `images` | Fetches from a registry, checks every part against its number, unpacks. In a cell of its own, where nothing is but the folder to fill, because it is the one that reads archives made by strangers | Go |
 | The cell | Everything that is a wall | The kernel, Rust |
 
-The first three are one program of 870 KB, `containers/*.blood`. **It is not trusted:** it has
+The first three are one program of 1 MB, `containers/*.blood`. **It is not trusted:** it has
 no rights but those of its user, and may open ports below 1024. So a mistake in it, or in its very young compiler, can spoil
 containers and nothing else.
 
 **An image is a volume, and a container is a copy of it** ([DISK.md](DISK.md)): a copy takes no
 time and no room, and only what is changed afterwards is stored. Each layer of an image is a
-volume too, so images with the same beginning share it.
+volume too, so images with the same beginning share it. A step of a build is the same: what the
+container that did it has changed becomes a layer by giving its volume another name.
 
 **Where things are:** `/data/containers` has a folder for each container (what it is, its state,
 what it said), the list of images, the networks and the volumes.
@@ -116,7 +131,7 @@ To change something:
 
 ```bash
 make ARCH=arm64 system            # compiles, and runs the program's own tests
-make ARCH=arm64 check ONLY="containers c-running c-terminals c-logs c-places c-nets c-staying"
+make ARCH=arm64 check ONLY="containers c-running c-terminals c-logs c-places c-nets c-staying c-building c-moving c-composing"
 ```
 
 A new version of the compiler needs all checks on both processors.
@@ -127,6 +142,8 @@ A new version of the compiler needs all checks on both processors.
 | --- | --- |
 | `containers` | Fetching and unpacking, from a registry of our own that also lies, breaks off and sends archives that want out |
 | `c-running` `c-terminals` `c-logs` `c-places` `c-nets` `c-staying` | The commands, as a person types them; a hundred containers one after the other, thirty at once; keepers and the service killed at the worst moment |
+| `c-building` `c-moving` `c-composing` | Images made from a `Dockerfile` with all it may say, files in and out, and whole projects, as an ordinary user types it: the agent of a bucket, in a system like the inside of one |
+| `buckets` | A project with containers in a real bucket, x86-64 |
 | `system` | A container in the whole system that is there again after a restart, and who may use it |
 | `people` `shm` | What the kernel does for them |
 

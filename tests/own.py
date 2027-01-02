@@ -57,7 +57,7 @@ if sys.argv[1] == "outside":
     print("READY", flush=True); os.execv(AS, [AS, "python3", T + "own.py", "within", part] if len(sys.argv) < 4 else [AS, "sleep", "9"])
 
 was = json.load(open(NOTE)); new = not os.path.exists("/opt/mine"); used = sum(int(l.split("used ")[1].split()[0]) for l in open("/dev/store") if ":system " in l)
-OURS = ("/etc/hosts", "/etc/hostname", "/etc/ssl/bucket.crt", "/etc/ssl/certs/ca-certificates.crt", "/usr/bin/sudo", "/var/lib/fridolin-os", "/system", "/run/user")  # what a bucket's start writes itself
+OURS = ("/etc/hosts", "/etc/hostname", "/etc/ssl/bucket.crt", "/etc/ssl/certs/ca-certificates.crt", "/usr/bin/sudo", "/usr/bin/docker", "/usr/bin/docker-compose", "/data", "/run/containers.socket", "/run/log", "/var/lib/fridolin-os", "/system", "/run/user")  # what a bucket's start writes itself
 if part == "first":
     now = tree(True); skip = lambda p: p.startswith(OURS) or p in ("/sbin/init", "/usr/sbin/init") or os.path.ismount(p)
     for p in was.keys() & now.keys():
@@ -74,6 +74,8 @@ printf '#!/bin/sh\\necho hello from a package\\n' >/tmp/p/usr/bin/hello-own; chm
 def same(p, of): need(read(p) == read(of), p, "is not what", of, "is")
 need(read(T + "odd.py").endswith(b"# mine\n") and not os.path.exists(T + "ticks.py") and os.stat(T + "long.py").st_mode & 0o777 == 0o600 and not os.path.exists(T + "leak.py") and read("/opt/mine") == b"mine" and not os.path.lexists("/bin/rbash"))
 need(sh("hello-own; dpkg-query -W -f '${Status}' hello-own; id -un somebody; cat /etc/mine /usr/lib/own/x; command -v sudo") == "hello from a package\ninstall ok installedsomebody\nminex\n/usr/bin/sudo\n"); need(not os.path.exists("/run/only-now")); need(b"leak" in read(T + "moved.py").lower()); same("/opt/full", T + "full.py")
+# The right to be root is that of sudo alone, and for the agent alone.
+as_ = lambda uid, *w: subprocess.run(w, user=uid, group=uid, extra_groups=[], capture_output=True, text=True); need(os.stat("/sbin/init").st_mode & 0o7777 == 0o755 and os.stat("/usr/bin/sudo").st_mode & 0o7777 == 0o4755 and lent("/usr/bin/sudo") == lent("/sbin/init") and as_(1000, "sudo", "-n", "id", "-u").stdout == "0\n" and "only for" in as_(10004, "sudo", "-n", "id").stderr)
 need(read("/etc/ssl/certs/ca-certificates.crt").count(b"of this bucket") == 1); need(len(os.listdir("/opt/guest")) > 1 and [same(f"/opt/guest/{n}", f"{T}guest/{n}") for n in os.listdir("/opt/guest") if part == "again" and os.path.exists(T + "guest")] == [], "the folder that was moved")
 mounts = [l.split()[:3] for l in open("/proc/mounts")]; need(mounts[0][:2] == ["fos", "/"] and {"/proc", "/sys", "/dev", "/tmp", "/home/agent"} <= {m[1] for m in mounts} and not [m for m in mounts if "(" in m[1]], mounts)
 ids = {lent(p)[0] for p, x in tree(False).items() if os.path.isfile(p) and not os.path.islink(p)} - {0}; need(len(ids) == 1, "of several systems:", ids)

@@ -43,7 +43,7 @@ fn command(a: Ask, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fail
     let what = if a.args.is_empty() { "help" } else { a.args[0].clone() }
     let rest = [a.args[i].clone() for i in 1..std.num.max(a.args.len(), 1)]
     if what == "container" && !rest.is_empty() {
-        what = if rest[0] == "ls" || rest[0] == "list" { "ps" } else { rest[0].clone() }
+        what = match rest[0] { "ls" | "list" => "ps", "prune" => "container prune", _ => rest[0].clone() }
         rest = [rest[i].clone() for i in 1..rest.len()]
     }
     if what == "image" && !rest.is_empty() {
@@ -83,8 +83,25 @@ fn command(a: Ask, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fail
         "inspect" => inspect(rest)?
         "volume" | "volumes" => volume_command(rest)?
         "network" | "networks" => network_command(rest)?
-        "system" => if rest == ["prune"] || rest == ["prune", "-f"] { prune(conn)? } else { fail Bad { why: "only \"system prune\" exists here" } }
-        "version" | "--version" | "-v" => { say("containers of fridolin-os, commands as in Docker"); 0 }
+        "system" => {
+            if rest.is_empty() || rest[0] != "prune" { fail Bad { why: "only \"system prune\" exists here" } }
+            let o = options([rest[i].clone() for i in 1..rest.len()], "f|force a|all volumes filter=", false)?
+            prune_containers(o.all("filter"))?
+            let _ = network_command(["prune"])?
+            if o.has("volumes") { prune_volumes(false, o.all("filter"))? }
+            prune_images(o, conn)?
+            run_go(["forget"], conn)?
+        }
+        "container prune" => { prune_containers(options(rest, "f|force filter=", false)?.all("filter"))?; 0 }
+        "image prune" => { prune_images(options(rest, "f|force a|all filter=", false)?, conn)?; run_go(["clean"], conn)? }
+        // For those who build (init/build.go).
+        "image make" => if rest.len() == 1 { run([GO, "make", rest[0].clone()], conn, true)? } else { fail Bad { why: "make what?" } }
+        "image show" => if rest.len() == 1 { run_go(["show", rest[0].clone()], conn)? } else { fail Bad { why: "show what?" } }
+        "image forget" => run_go(["forget"], conn)?
+        "archive" => archive(rest, conn)?
+        "stats" => stats(rest, conn)?
+        "--version" | "-v" => { say("Docker version $VERSION, or rather the containers of fridolin-os, whose commands are like those"); 0 }
+        "version" => show_version(rest)?
         "info" => info(rest)?
         "help" | "--help" | "-h" => { help(); 0 }
         _ => fail Bad { why: "there is no command \"$what\" here. \"help\" lists them" }
@@ -100,7 +117,9 @@ fn help() needs { C } {
   pull, images, tag, rmi                          images
   volume ls|create|rm|inspect|prune               what stays when a container goes
   network ls|create|rm|inspect|prune              which of them find each other
-  system prune                                    take away what nobody uses")
+  stats                                           what they need
+  system prune                                    take away what nobody uses
+  build, compose, cp, commit                      make images, run several together, files")
 }
 
 /// The only word that must be there.
@@ -114,11 +133,15 @@ fn some(o: Options) -> Vec<str> fails { Bad } {
     o.rest.clone()
 }
 
+/// The version of Docker that has these commands.
+const VERSION: str = "28.0.0"
+const GO: str = "/usr/lib/fridolin-os/images"
+
 /// The part in Go (init/images.go): images.
 fn run_go(move words: Vec<str>, conn: i32) -> i32 needs { C } fails { Bad } {
-    let w: Vec<str> = ["/usr/lib/fridolin-os/images"]
+    let w: Vec<str> = [GO]
     add(mut w, move words)
-    run(w, conn)?
+    run(w, conn, false)?
 }
 
 /// One of several names is done, or why not. The others go on.
@@ -131,7 +154,7 @@ fn told(name: str, r: Result<(), Bad>) -> i32 needs { C } {
 
 // ---- making one ----
 
-const OF_RUN: str = "a|attach= add-host= cap-add= cap-drop= cpus= c|cpu-shares= cpuset-cpus= d|detach detach-keys= device= dns= dns-option= dns-search= entrypoint= e|env= expose= gpus= group-add= health-cmd= health-interval= health-retries= health-start-period= health-timeout= h|hostname= init i|interactive ip= ipc= l|label= link= log-driver= log-opt= m|memory= memory-reservation= memory-swap= mount= name= net|network= net-alias|network-alias= no-healthcheck oom-score-adj= pid= pids-limit= platform= privileged p|publish= P|publish-all pull= q|quiet read-only restart= rm security-opt= shm-size= sig-proxy stop-signal= stop-timeout= t|tty tmpfs= ulimit= u|user= userns= v|volume= volumes-from= w|workdir="
+const OF_RUN: str = "a|attach= add-host= cap-add= cap-drop= cpus= c|cpu-shares= cpuset-cpus= d|detach detach-keys= device= dns= dns-option= dns-search= entrypoint= e|env= expose= gpus= group-add= health-cmd= health-interval= health-retries= health-start-period= health-timeout= health-words= h|hostname= init i|interactive ip= ipc= l|label= link= log-driver= log-opt= m|memory= memory-reservation= memory-swap= mount= name= net|network= net-alias|network-alias= no-healthcheck oom-score-adj= pid= pids-limit= platform= privileged p|publish= P|publish-all pull= q|quiet read-only restart= rm security-opt= shm-size= sig-proxy stop-signal= stop-timeout= t|tty tmpfs= ulimit= u|user= userns= v|volume= volumes-from= w|workdir="
 
 /// Makes a container, and the image comes if it is not here. Also the options it was made with.
 fn create(a: Ask, words: Vec<str>, conn: i32) -> (Config, Options) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
@@ -224,9 +247,16 @@ fn planned(a: Ask, o: Options, i: Image) -> Config needs { C, std.sys.Clock } fa
         hosts.push("${if p.after == "host-gateway" { "172.17.0.1" } else { p.after.clone() }}\t${p.before}")
     }
     let health = i.health.clone()
-    if o.has("no-healthcheck") { health = .None } else if !o.get("health-cmd", "").is_empty() {
+    if o.has("no-healthcheck") { health = .None } else if o.given.find_index({ g => g.0.starts_with("health-") }) is .Some(_) {
+        // Given as a list of words, it goes without a shell: that is ours, for "compose".
+        let probe = if health is .Some(h) { h.probe } else { [] }
+        if o.given_as("health-cmd") { probe = ["CMD-SHELL", o.get("health-cmd", "")] }
+        if o.given_as("health-words") {
+            probe = ["CMD"]
+            add(mut probe, std.json.decode<Vec<str>>(o.get("health-words", "")) catch { _ => fail Bad { why: "--health-words needs a list" } })
+        }
         health = .Some(Health {
-            probe: ["CMD-SHELL", o.get("health-cmd", "")], interval: time_of(o.get("health-interval", "30s"))?, timeout: time_of(o.get("health-timeout", "30s"))?,
+            probe, interval: time_of(o.get("health-interval", "30s"))?, timeout: time_of(o.get("health-timeout", "30s"))?,
             start: time_of(o.get("health-start-period", "0s"))?, retries: o.get("health-retries", "3").parse_u64() ?? 3,
         })
     }
@@ -259,6 +289,7 @@ fn fill_volumes(mut c: Config) needs { C, std.sys.Fs, std.sys.Clock } fails { Ba
     let mounted = false
     for i in 0..c.places.len() {
         if !c.places[i].outside.is_empty() {
+            if !exists(c.places[i].outside) { let _ = try make_dir(c.places[i].outside) }
             let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(c.places[i].outside)) catch { e => fail said_io("${c.places[i].outside} (the user \"containers\" must be able to reach it)", e) }
             continue
         }
@@ -268,7 +299,7 @@ fn fill_volumes(mut c: Config) needs { C, std.sys.Fs, std.sys.Clock } fails { Ba
         if !list("${volume_path(name)}/data").is_empty() { continue }
         if !mounted { ask_store("mount ${root_volume(c.id)?} $at/root")? }
         mounted = true
-        let code = run(["/usr/lib/fridolin-os/images", "fill", "$at/root", c.places[i].inside.clone(), "${volume_path(name)}/data"], -1)?
+        let code = run([GO, "fill", "$at/root", c.places[i].inside.clone(), "${volume_path(name)}/data"], -1, false)?
         if code != 0 { fail Bad { why: "the volume $name could not be filled" } }
     }
     if mounted { ask_store("unmount $at/root")? }
@@ -543,9 +574,7 @@ fn list_containers(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock 
     for c in all {
         let s = state(c.id)
         if !(o.has("all") || most < 1000000 || s.status == "running" || s.status == "restarting" || o.all("filter").find_index({ f => f.starts_with("status=") }) is .Some(_)) { continue }
-        let wanted = true
-        for f in o.all("filter") { if !fits(c, s, f)? { wanted = false } }
-        if !wanted || n >= most { continue }
+        if !fits_all(c, s, o.all("filter"))? || n >= most { continue }
         n += 1
         let id = if o.has("no-trunc") { c.id.clone() } else { short(c.id) }
         let format = o.get("format", "")
@@ -558,10 +587,48 @@ fn list_containers(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock 
     0
 }
 
+/// Every label has to be there. Of several other filters of one kind, one is enough.
+fn fits_all(c: Config, s: State, filters: Vec<str>) -> bool fails { Bad } {
+    for f in filters {
+        let any = fits(c, s, f)?
+        let kind = "${f[0..f.find("=") ?? 0]}="
+        if kind != "label=" { for g in filters { if g.starts_with(kind) && fits(c, s, g)? { any = true } } }
+        if !any { return false }
+    }
+    true
+}
+
+/// For networks and volumes, and for what is to go.
+fn chosen(name: str, labels: Vec<str>, created: u64, used: bool, filters: Vec<str>) -> bool needs { std.sys.Clock } fails { Bad } {
+    for f in filters {
+        let p = f.split_once("=") catch { _ => fail Bad { why: "invalid filter: $f" } }
+        let fits = match p.before {
+            "label" => has_label(labels, p.after)
+            "label!" => !has_label(labels, p.after)
+            "name" => name.contains(p.after)
+            "driver" => p.after == "local" || p.after == "bridge"
+            "dangling" => used != (p.after == "true" || p.after == "1")
+            "until" => created + time_of(p.after)? < now()
+            _ => fail Bad { why: "invalid filter: $f" }
+        }
+        if !fits { return false }
+    }
+    true
+}
+
 fn fits(c: Config, s: State, filter: str) -> bool fails { Bad } {
     let f = filter.split_once("=") catch { _ => fail Bad { why: "invalid filter: $filter" } }
     match f.before {
-        "name" => c.name.contains(f.after)
+        "name" => {
+            let w = "${if f.after.starts_with("^") { "" } else { "^" }}${f.after}"
+            let all = "/${c.name}/"
+            // ^/web$ means exactly this one.
+            if f.after.starts_with("^") || f.after.ends_with("$") {
+                let t = (w.strip_prefix("^") ?? w.clone()).replace("/", "")
+                let inner = t.strip_suffix("$") ?? t.clone()
+                all.contains("${if f.after.starts_with("^") { "/" } else { "" }}$inner${if f.after.ends_with("$") { "/" } else { "" }}")
+            } else { c.name.contains(f.after) || f.after == "/${c.name}" }
+        }
         "id" => c.id.starts_with(f.after)
         "status" => s.status == f.after
         "health" => s.health == f.after
@@ -771,6 +838,11 @@ fn list_images(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fa
     0
 }
 
+/// What -f means for volumes and networks goes by the command.
+fn short_f(what: str) -> str {
+    (if what == "ls" || what == "list" { "f|filter= format=" } else if what == "inspect" { "f|format=" } else { "f|force filter= format=" }).clone()
+}
+
 fn remove_images(words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs } fails { Bad } {
     let o = options(words, "f|force no-prune", false)?
     let code: i32 = 0
@@ -790,12 +862,19 @@ fn remove_images(words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs } fail
 
 fn volume_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
     let what = if words.is_empty() { "ls" } else { words[0].clone() }
-    let o = options([words[i].clone() for i in 1..std.num.max(words.len(), 1)], "q|quiet ${if what == "ls" || what == "list" { "f|filter=" } else { "f|force filter=" }} label= d|driver= o|opt= format= a|all", false)?
+    let o = options([words[i].clone() for i in 1..std.num.max(words.len(), 1)], "q|quiet ${short_f(what)} label= d|driver= o|opt= a|all", false)?
     match what {
         "ls" | "list" => {
             let rows: Vec<Vec<str>> = [["DRIVER", "VOLUME NAME"]]
-            for v in volumes() { if o.has("quiet") { say(v.name) } else { rows.push(["local", v.name.clone()]) } }
-            if !o.has("quiet") { table(rows) }
+            let used = used_volumes()
+            for v in volumes() {
+                if !chosen(v.name, v.labels, v.created, used.contains(v.name), o.all("filter"))? { continue }
+                if o.has("quiet") { say(v.name) } else if !plain_table(o) {
+                    let doc = object([("Name", quoted(v.name)), ("Driver", quoted("local")), ("Mountpoint", quoted("${volume_path(v.name)}/data")), ("Labels", quoted(joined(v.labels, ","))), ("Scope", quoted("local"))])
+                    say(shaped(o, doc)?)
+                } else { rows.push(["local", v.name.clone()]) }
+            }
+            if !o.has("quiet") && plain_table(o) { table(rows) }
             0
         }
         "create" => {
@@ -811,7 +890,7 @@ fn volume_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock }
             for n in some(o)? { code |= told(n, try remove_volume(n)) }
             code
         }
-        "prune" => { prune_volumes(o.has("all"))?; 0 }
+        "prune" => { prune_volumes(o.has("all"), o.all("filter"))?; 0 }
         "inspect" => {
             let all: Vec<str> = []
             for n in some(o)? {
@@ -832,25 +911,43 @@ fn remove_volume(n: str) needs { std.sys.Fs } fails { Bad } {
 }
 
 /// Volumes without a name that no container has, or all such.
-fn prune_volumes(all: bool) needs { C, std.sys.Fs } fails { Bad } {
+fn prune_volumes(all: bool, filters: Vec<str>) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
     let l = lock()?
     defer close(l)
-    let used: Vec<str> = []
-    for c in configs() { for p in c.places { used.push(p.volume.clone()) } }
-    for v in volumes() { if (all || v.own) && !used.contains(v.name) { delete_tree(volume_path(v.name))?; say(v.name) } }
+    let used = used_volumes()
+    for v in volumes() { if (all || v.own) && !used.contains(v.name) && chosen(v.name, v.labels, v.created, false, filters)? { delete_tree(volume_path(v.name))?; say(v.name) } }
 }
 
-fn network_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+fn used_volumes() -> Vec<str> needs { std.sys.Fs } {
+    let used: Vec<str> = []
+    for c in configs() { for p in c.places { if !p.volume.is_empty() { used.push(p.volume.clone()) } } }
+    used
+}
+
+/// Whether a list is to be a table, and if not, one line of it.
+fn plain_table(o: Options) -> bool { o.get("format", "").is_empty() || o.get("format", "").starts_with("table") }
+fn shaped(o: Options, doc: str) -> str fails { Bad } {
+    let f = o.get("format", "")
+    if f == "json" || f == "{{json .}}" { doc.clone() } else { fill(f, doc)? }
+}
+
+fn network_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
     let what = if words.is_empty() { "ls" } else { words[0].clone() }
-    let o = options([words[i].clone() for i in 1..std.num.max(words.len(), 1)], "q|quiet ${if what == "ls" || what == "list" { "f|filter=" } else { "f|force filter=" }} label= d|driver= o|opt= subnet= internal attachable ipv6 format=", false)?
+    let o = options([words[i].clone() for i in 1..std.num.max(words.len(), 1)], "q|quiet ${short_f(what)} label= d|driver= o|opt= subnet= internal attachable ipv6", false)?
     let l = lock()?
     defer close(l)
     let all = networks()?
     match what {
         "ls" | "list" => {
             let rows: Vec<Vec<str>> = [["NETWORK ID", "NAME", "DRIVER", "SCOPE"]]
-            for n in all { if o.has("quiet") { say(n.name) } else { rows.push([n.base.clone(), n.name.clone(), "bridge", "local"]) } }
-            if !o.has("quiet") { table(rows) }
+            let used = used_networks()
+            for n in all {
+                if !chosen(n.name, n.labels, 0, used.contains(n.name), o.all("filter"))? { continue }
+                if o.has("quiet") { say(n.name) } else if !plain_table(o) {
+                    say(shaped(o, object([("ID", quoted(n.base)), ("Name", quoted(n.name)), ("Driver", quoted("bridge")), ("Scope", quoted("local")), ("Labels", quoted(joined(n.labels, ",")))]))?)
+                } else { rows.push([n.base.clone(), n.name.clone(), "bridge", "local"]) }
+            }
+            if !o.has("quiet") && plain_table(o) { table(rows) }
             0
         }
         "create" => {
@@ -874,10 +971,9 @@ fn network_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad }
             code
         }
         "prune" => {
-            let used: Vec<str> = ["bridge"]
-            for c in configs() { for k in c.links { used.push(k.network.clone()) } }
-            for n in all { if !used.contains(n.name) { say(n.name) } }
-            all.retain { n => used.contains(n.name) }
+            let stay = used_networks()
+            for n in all { if !stay.contains(n.name) { if chosen(n.name, n.labels, 0, false, o.all("filter"))? { say(n.name) } else { stay.push(n.name.clone()) } } }
+            all.retain { n => stay.contains(n.name) }
             save_networks(all)?
             0
         }
@@ -904,17 +1000,132 @@ fn remove_network(name: str) needs { std.sys.Fs } fails { Bad } {
     save_networks(all)?
 }
 
-fn prune(conn: i32) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+fn used_networks() -> Vec<str> needs { std.sys.Fs } {
+    let used: Vec<str> = ["bridge"]
+    for c in configs() { for k in c.links { used.push(k.network.clone()) } }
+    used
+}
+
+/// Those that do not run. One of a build is only about to.
+fn prune_containers(filters: Vec<str>) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
     for c in configs() {
-        if keeper_of_running(c) { continue }
+        if keeper_of_running(c) || has_label(c.labels, "fridolin-os.build=1") && now() < c.created + 3600000000000 || !chosen(c.name, c.labels, c.created, false, filters)? { continue }
         let l = lock()?
         let r = try remove_container(c, false)
         close(l)
         if r is .Ok(_) { say(short(c.id)) }
     }
-    let _ = network_command(["prune"])?
-    for i in images()? { if i.names.is_empty() { let _ = run_go(["rm", i.id.clone()], conn)? } }
-    run_go(["clean"], conn)?
+}
+
+/// Those without a name, or with "all" those that no container has.
+fn prune_images(o: Options, conn: i32) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let used = [c.image_id.clone() for c in configs()]
+    for i in images()? {
+        if used.contains(i.id) || !i.names.is_empty() && !o.has("all") { continue }
+        let made = (std.time.parse_rfc3339(i.created) catch { _ => std.time.Timestamp { ns: 0 } }).ns.to_u64()
+        if !chosen("", i.labels, made, false, o.all("filter"))? { continue }
+        if run_go(["rm", i.id.clone()], conn)? == 0 { say("deleted: sha256:${i.id}") }
+    }
+}
+
+/// Files of a container as an archive, out of it or into it. Also of one that does not run.
+fn archive(words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    if words.len() < 3 || words[0] != "get" && words[0] != "put" { fail Bad { why: "archive needs \"get\" or \"put\", a container and what of it" } }
+    let c = find(words[1])?
+    let at = place_of(c.id)
+    let only: i32 = -1
+    if !keeper_of_running(c) {
+        only = open("$at/lock", 65, 384)?
+        let _ = C.flock(only, 6) catch { _ => fail Bad { why: "container ${c.name} is just being started, or its files are in use" } }
+        let _ = store("unmount $at/root")?
+        ask_store("mount ${root_volume(c.id)?} $at/root")?
+    }
+    let w: Vec<str> = [GO, words[0].clone(), "$at/root"]
+    for p in c.places { add(mut w, ["-place", if p.volume.is_empty() { p.outside.clone() } else { "${volume_path(p.volume)}/data" }, p.inside.clone()]) }
+    for i in 2..words.len() { w.push(words[i].clone()) }
+    let r = try run(w, conn, true)
+    if only >= 0 {
+        let _ = store("unmount $at/root")?
+        close(only)
+    }
+    match move r { .Ok(code) => code, .Err(e) => fail e }
+}
+
+// ---- what they need ----
+
+struct Need { cell: str, tasks: str, memory: u64, limit: u64, time: u64 }
+
+/// What the system counts for each that runs: memory in KB, time in hundredths of a second.
+fn needs_of_all() -> Vec<Need> needs { std.sys.Fs } {
+    let all: Vec<Need> = []
+    for l in (read_file("/proc/cells") catch { _ => "" }).split("\n") {
+        let w = l.split_whitespace()
+        if w.len() < 11 || !w[w.len() - 1].starts_with("c-") { continue }
+        let tenths = w[4].replace(".", "").parse_u64() ?? 0
+        all.push(Need { cell: w[w.len() - 1].clone(), tasks: w[3].clone(), memory: tenths * 1024 / 10, limit: (w[6].parse_u64() ?? 0) * 1024, time: (w[10].strip_suffix("s") ?? "0").replace(".", "").parse_u64() ?? 0 })
+    }
+    all
+}
+
+fn stats(words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "a|all no-stream no-trunc format=", false)?
+    let wanted = [find(n)?.id.clone() for n in o.rest]
+    let whole = memory_here()?
+    let before = needs_of_all()
+    let at = now()
+    loop () {
+        let l: Vec<Look> = [Look { fd: conn, want: READABLE, there: 0 }]
+        wait_for(mut l, if o.has("no-stream") { 500 } else { 1000 })
+        if l[0].there != 0 { break }
+        let after = needs_of_all()
+        let took = std.num.max((now() - at) / 1000000, 1)
+        at = now()
+        let rows: Vec<Vec<str>> = [["CONTAINER ID", "NAME", "CPU %", "MEM USAGE / LIMIT", "MEM %", "PIDS"]]
+        let lines: Vec<str> = []
+        for c in configs() {
+            if !wanted.is_empty() && !wanted.contains(c.id) { continue }
+            let cell = "c-${short(c.id)}"
+            let n = Need { cell: cell.clone(), tasks: "0", memory: 0, limit: 0, time: 0 }
+            if after.find_index({ x => x.cell == cell }) is .Some(i) { n = Need { cell: cell.clone(), tasks: after[i].tasks.clone(), memory: after[i].memory, limit: after[i].limit, time: after[i].time } } else if !o.has("all") && wanted.is_empty() { continue }
+            let was = if before.find_index({ x => x.cell == cell }) is .Some(i) { before[i].time } else { n.time }
+            let limit = if n.limit == 0 || n.limit * 1024 > whole { whole } else { n.limit * 1024 }
+            // Hundredths of a second in so many milliseconds, in hundredths of a percent.
+            let busy = hundredths(if n.time > was { (n.time - was) * 100000 / took } else { 0 })
+            let used = "${binary_size(n.memory * 1024)} / ${binary_size(limit)}"
+            let part = hundredths(n.memory * 1024 * 10000 / limit)
+            let id = if o.has("no-trunc") { c.id.clone() } else { short(c.id) }
+            if plain_table(o) { rows.push([id, c.name.clone(), busy, used, part, n.tasks.clone()]) } else {
+                lines.push(shaped(o, object([
+                    ("Container", quoted(id)), ("ID", quoted(id)), ("Name", quoted(c.name)), ("CPUPerc", quoted(busy)), ("MemUsage", quoted(used)), ("MemPerc", quoted(part)),
+                    ("NetIO", quoted("--")), ("BlockIO", quoted("--")), ("PIDs", quoted(n.tasks)),
+                ]))?)
+            }
+        }
+        if !o.has("no-stream") && plain_table(o) { out(1, "\x1b[H\x1b[2J") }
+        if plain_table(o) { table(rows) } else { for t in lines { say(t) } }
+        if o.has("no-stream") { return 0 }
+        before = after
+        continue()
+    }
+    -1
+}
+
+fn hundredths(n: u64) -> str { "${n / 100}.${n / 10 % 10}${n % 10}%" }
+
+fn memory_here() -> u64 needs { std.sys.Fs } fails { Bad } {
+    for l in read_file("/proc/meminfo")?.split("\n") { if l.starts_with("MemTotal:") { return std.num.max((l.split_whitespace()[1].parse_u64() ?? 0) * 1024, 1) } }
+    fail Bad { why: "how much memory is there?" }
+}
+
+/// What kind of processor this is, by the loader that ordinary programs have.
+fn processor() -> str needs { std.sys.Fs } { if exists("/lib64/ld-linux-x86-64.so.2") { "x86_64" } else { "aarch64" } }
+
+fn show_version(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "f|format=", false)?
+    let side = object([("Version", quoted(VERSION)), ("ApiVersion", quoted("1.48")), ("Os", quoted("linux")), ("Arch", quoted(if processor() == "x86_64" { "amd64" } else { "arm64" })), ("GitCommit", quoted("fridolin-os"))])
+    let doc = object([("Client", side.clone()), ("Server", side)])
+    if o.get("format", "").is_empty() { say("Containers of fridolin-os. The commands are like those of Docker\nVersion: $VERSION") } else { say(shaped(o, doc)?) }
+    0
 }
 
 fn info(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
@@ -922,13 +1133,13 @@ fn info(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
     let running: u64 = 0
     let all = configs()
     for c in all { if state(c.id).status == "running" { running += 1 } }
-    let memory: u64 = 0
-    for l in read_file("/proc/meminfo")?.split("\n") { if l.starts_with("MemTotal:") { memory = (l.split_whitespace()[1].parse_u64() ?? 0) * 1024 } }
+    let processors: u64 = 0
+    for l in (read_file("/proc/cpuinfo") catch { _ => "" }).split("\n") { if l.starts_with("processor") { processors += 1 } }
     let doc = object([
-        ("Containers", "${all.len()}"), ("ContainersRunning", "$running"), ("ContainersPaused", "0"), ("ContainersStopped", "${all.len() - running}"), ("Images", "${images()?.len()}"),
-        ("Driver", quoted("volumes")), ("MemTotal", "$memory"), ("OSType", quoted("linux")), ("OperatingSystem", quoted("fridolin-os")), ("DockerRootDir", quoted(HOME)),
+        ("ServerVersion", quoted(VERSION)), ("Containers", "${all.len()}"), ("ContainersRunning", "$running"), ("ContainersPaused", "0"), ("ContainersStopped", "${all.len() - running}"), ("Images", "${images()?.len()}"),
+        ("Driver", quoted("volumes")), ("NCPU", "$processors"), ("MemTotal", "${memory_here()?}"), ("OSType", quoted("linux")), ("Architecture", quoted(processor())), ("OperatingSystem", quoted("fridolin-os")),
+        ("Name", quoted((read_file("/etc/hostname") catch { _ => "" }).trim())), ("DockerRootDir", quoted(HOME)),
     ])
-    let f = o.get("format", "")
-    say(if f.is_empty() { pretty(doc) } else if f == "json" { doc } else { fill(f, doc)? })
+    say(if o.get("format", "").is_empty() { pretty(doc) } else { shaped(o, doc)? })
     0
 }

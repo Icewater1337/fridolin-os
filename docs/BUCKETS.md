@@ -40,6 +40,23 @@ stays so, and packages installed with `apt` are updated with `apt`, in the bucke
 know: a file of the system that somebody only *moved* to another place gets the new contents too,
 and goes if the new system has no such file.
 
+## Containers in a bucket
+
+Projects often come with containers: a database, a queue, themselves. In a bucket `docker`, `docker
+compose` and `docker build` work as their scripts expect, without `sudo`. They are our own
+[containers](CONTAINERS.md), with the same gaps, in the machine of this bucket.
+
+| | |
+| --- | --- |
+| **The project's folder** | A container that gets it (`-v .:/app`) may read and write it as if it were root there, and what it makes belongs to the agent. So nothing is left over that only root can delete |
+| **Other machines** | Only through the bucket's own way out, by the bucket's own rules. Containers are told so as programs in the bucket are, by `HTTPS_PROXY` and the like. What ignores these has no network |
+| **Logins** | A host that a login belongs to answers with the bucket's own certificate. Containers do not know it, so for those hosts they need it from you: `-v /etc/ssl/bucket.crt:…` |
+| **Ports** | `-p` opens them in the bucket, where the agent, and FrIDE's preview, find them |
+| **When the bucket is switched off** | they end, as with every computer. Those with `--restart` are there again when it is switched on |
+
+If somebody installs Docker itself, its commands take the place of ours, but its service cannot run:
+it needs Linux's own walls.
+
 ## How to use it
 
 FrIDE does it all, unchanged: it knows the command `sbx` of Docker's sandboxes, and our
@@ -98,6 +115,7 @@ We do not make a cell look like a bucket: it would be a weaker wall under the sa
 | `in-calls`, `in-many` | Our checks of calls, and Python, Node, git and Claude Code, once more inside a bucket |
 | `hostile` | Kernels made up at random, each with 600 pieces chosen to hurt: registers, interrupts, broken page tables, lying devices, noise. Beside them a decent machine and a program outside have to calculate correctly |
 | `buckets` | The service and `sbx`: every promise above, tried from inside; machines that lie on the line or take nothing from it |
+| `c-building` `c-moving` `c-composing` | Containers in a system like a bucket's ([CONTAINERS.md](CONTAINERS.md#how-it-is-tested)) |
 | `own` | A bucket's own system: laid, changed as people change one, brought to another version, also with the power going in the middle |
 | `make fride-check` | FrIDE itself, x86-64: Claude Code in two buckets at once, each looks for the other's files, secrets and ports, one crashes in three ways while fridolin is asked all the time. Then FrIDE's own three tests with real sandboxes, unchanged |
 | By reading | Somebody who had not written it read the whole wall like an attacker, on 29 December 2026, and found ten things. Two were bad: one instruction at the very last address ended the whole computer, and a host that quotes a request gave a login away. All are corrected but one, which FrIDE wants so (see below), and each has its check |
@@ -110,7 +128,7 @@ We do not make a cell look like a bucket: it would be a weaker wall under the sa
 | Where the system is itself a virtual machine, the wall between buckets is only as good as the layers below. On GitHub's older AMD computers (EPYC 7763 and 9V74, not on the newer 9V45) a hostile kernel can make another bucket crash: they give the fault with which a machine ended to the next one on that processor. It learns nothing by that | Somebody runs this system with hostile buckets on such a rented computer |
 | The processor's own leaks. As with [cells](CELLS.md), it forgets its predictions between buckets, but two that run on the two halves of one core at once can measure each other. And a bucket's kernel may lead the ends of functions in ours astray for a moment (AMD calls it SRSO). Zen 5 is said to have a switch against that; it can only be tried on the PC | Before unknown code runs beside secrets on the PC |
 | All buckets share the memory of the system's programs, read only. By timing, one can tell what another one recently used | Only against somebody who measures patiently |
-| No Docker inside. The system itself has [containers](CONTAINERS.md), a bucket has none | FrIDE's stacks need Docker and do not run in a bucket |
+| Containers inside are ours, not Docker's: no `push`, no `login`, no socket for Docker's own interface ([all of them](CONTAINERS.md#known-gaps)) | A project's tests start their containers through that socket (Testcontainers) |
 | `sbx exec -t` (a terminal) does not exist. FrIDE does not use it: it has terminals of its own inside | Somebody wants a shell by hand: `sbx exec -i NAME bash` |
 | A bucket's disk file grows and does not shrink when files in it are deleted | A bucket that wrote a lot once. Removing the bucket frees it |
 | A hostile kernel can make the service hold about 250 MB: data that nobody fetches, requests that never end | Many hostile buckets at once |

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -36,7 +37,12 @@ import (
 //	                                     Its user and its group may call
 //	when   /data/node/asked.json         it only runs while there is such a file, or one of these
 //	ports  low                           it may use the ports below 1024, which are root's
+//	friend agent                         may call too, and the files of this user count as the
+//	                                     service's own (docs/CELLS.md)
 var serviceFolders = []string{"/etc/system/services", "/data/system/services"}
+
+// What services get into their environment besides.
+var forServices []string
 
 type service struct {
 	name string
@@ -56,7 +62,7 @@ type service struct {
 // plan is what the file says.
 type plan struct {
 	user, folder    string
-	call            string
+	call, friend    string
 	low             bool
 	run, set, needs []string
 	when            []string
@@ -150,6 +156,8 @@ func read(name, file string) (*service, error) {
 			p.call = rest
 		case "when":
 			p.when = strings.Fields(rest)
+		case "friend":
+			p.friend = rest
 		case "ports":
 			p.low = rest == "low"
 		default:
@@ -314,9 +322,25 @@ func (s *service) begin() (chan int, error) {
 		}
 		os.Chown(p.folder, uid, gid)
 	}
-	env = append(env, p.set...)
+	env = append(append(env, forServices...), p.set...)
+	callers := gid
+	if p.friend != "" {
+		f, err := user.Lookup(p.friend)
+		if err != nil {
+			return nil, err
+		}
+		friend, _ := strconv.Atoi(f.Uid)
+		callers, _ = strconv.Atoi(f.Gid)
+		// That goes by thread, and on to what the thread starts.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := befriend(friend, callers); err != nil {
+			return nil, fmt.Errorf("friend %s: %w", p.friend, err)
+		}
+		defer befriend(-1, 0)
+	}
 	if p.call != "" && s.door == nil {
-		if s.door, err = doorAt(p.call, uid, gid); err != nil {
+		if s.door, err = doorAt(p.call, uid, callers); err != nil {
 			return nil, err
 		}
 	}
@@ -354,6 +378,14 @@ func (s *service) begin() (chan int, error) {
 	s.starts++
 	s.mu.Unlock()
 	return end, nil
+}
+
+// The system's call for that (kernel/src/syscall/process.rs). Only root may.
+func befriend(uid, gid int) error {
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, cellCall, uintptr(uid), uintptr(gid)); e != 0 {
+		return e
+	}
+	return nil
 }
 
 func doorAt(name string, uid, gid int) (*os.File, error) {

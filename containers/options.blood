@@ -67,6 +67,7 @@ fn Options.get(o: Options, name: str, otherwise: str) -> str {
     for g in o.given { if g.0 == name { v = g.1.clone() } }
     v
 }
+fn Options.given_as(o: Options, name: str) -> bool { o.given.find_index({ g => g.0 == name }) is .Some(_) }
 fn Options.all(o: Options, name: str) -> Vec<str> { [g.1.clone() for g in o.given if g.0 == name] }
 
 /// 512m, 2g, 1024: in bytes.

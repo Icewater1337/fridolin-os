@@ -1,0 +1,10 @@
+# Containers in a bucket (docs/BUCKETS.md): its agent may call, and the files of that one
+# are for the containers as if they were their own. So a project's folder can be shown to
+# them, and what they write there belongs to the agent.
+run    /usr/bin/containers service
+user   containers
+folder /data/containers
+friend agent
+grace  14
+ports  low
+call   /run/containers.socket

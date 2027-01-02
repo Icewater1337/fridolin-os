@@ -428,7 +428,14 @@ func asBucketMain(args []string) int {
 	settle(wish{Name: "bucket", CA: "none"})
 	name, err := find(args[0], []string{"PATH=" + path})
 	if err == nil {
-		err = syscall.Exec(name, args, os.Environ())
+		go reap()
+		startInside()
+		var end chan int
+		if end, _, err = startAs(name, args, &os.ProcAttr{Env: os.Environ(), Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}}); err == nil {
+			code := <-end
+			stopServices()
+			return code
+		}
 	}
 	return complain("as-bucket: " + err.Error())
 }

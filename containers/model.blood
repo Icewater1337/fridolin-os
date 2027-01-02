@@ -1,6 +1,7 @@
 /// What is stored about images, containers, networks and volumes, and where.
 ///
 ///   /data/containers/images/ID.json     an image (written by init/images.go)
+///   .../steps/NUMBER.json               how far a build was (init/layers.go)
 ///   .../c/ID/config.json                what a container shall be
 ///   .../c/ID/state.json                 how it is, written by its keeper
 ///   .../c/ID/log                        what it said
@@ -120,7 +121,8 @@ fn ask_store(order: str) needs { C } fails { Bad } {
     if code != 0 { fail said(order, std.os.Errno { code }) }
 }
 
-/// The disk our volumes are on, and what there is.
+/// The disk our volumes are on, and what there is: the one with the system's data, or a
+/// bucket's own.
 fn disk() -> (str, Vec<str>) needs { std.sys.Fs } fails { Bad } {
     let all: Vec<str> = []
     let on = ""
@@ -128,6 +130,7 @@ fn disk() -> (str, Vec<str>) needs { std.sys.Fs } fails { Bad } {
         let w = l.split_whitespace()
         if w.len() < 2 || w[0] != "volume" && w[0] != "snapshot" { continue }
         if w[1].ends_with(":data") { on = w[1].strip_suffix(":data") ?? "" }
+        if on.is_empty() && w[1].ends_with(":system") { on = w[1].strip_suffix(":system") ?? "" }
         all.push(w[1].clone())
     }
     if on.is_empty() { fail Bad { why: "there is no disk for data" } }
@@ -170,6 +173,8 @@ fn find_image(what: str) -> Option<Image> needs { std.sys.Fs } fails { Bad } {
     let name = full_name(what)
     let id = what.strip_prefix("sha256:") ?? what.clone()
     let found: Option<Image> = .None
+    // How far a build is.
+    if id.len() == 64 && good_name(id) && exists("$HOME/steps/$id.json") { return .Some(parsed<Image>("$HOME/steps/$id.json")?) }
     for i in move images()? {
         if i.names.contains(name) { return .Some(i) }
         if id.len() >= 4 && i.id.starts_with(id) { found = .Some(i) }

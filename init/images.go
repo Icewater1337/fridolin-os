@@ -39,6 +39,8 @@ import (
 //	images digest NAME     what the registry has under that name now
 //	images fill ROOT PATH FOLDER   what an image has at that place, for a new volume
 //
+// and what it takes to build some (init/layers.go).
+//
 // An image is a file ID.json. Its layers are volumes of the disk (fs/store in the
 // kernel): each begins as a snapshot of the one below and gets what is new. So a layer
 // is there once however many images have it, and a container starts as a copy of the
@@ -82,8 +84,10 @@ func imagesMain(w []string) int {
 	switch {
 	case len(w) == 2 && w[0] == "digest":
 		err = showDigest(w[1])
-	case len(w) == 1 && w[0] == "unpack": // in a cell
-		err = unpackHere(os.Stdin, os.Stdout)
+	case len(w) > 0 && w[0] == "unpack": // in a cell
+		err = unpackHere(os.Stdin, os.Stdout, len(w) > 1)
+	case len(w) == 2 && w[0] == "show":
+		err = showImage(w[1])
 	case len(w) == 2 && w[0] == "copy": // in a cell
 		err = copyHere(w[1], "/.to")
 	case len(w) > 1 && w[0] == "enter":
@@ -92,6 +96,10 @@ func imagesMain(w []string) int {
 			wrong, e := callCell(w[1:i], w[i+1], w[i+2:], nil)
 			err = fmt.Errorf("no cell, word %d: %w", int32(wrong), e)
 		}
+	case len(w) > 2 && (w[0] == "get" || w[0] == "put"):
+		err = passFiles(w)
+	case len(w) > 1 && w[0] == "give": // in a cell
+		err = giveFiles(w[1:], os.Stdout)
 	case len(w) == 4 && w[0] == "fill":
 		_, err = asPeople(nil, "ro-bind", w[1], "/", "bind", w[3], "/.to", "ro-bind", "/proc/self/exe", "/.images", "--", "/.images", "images", "copy", w[2])
 	default:
@@ -112,6 +120,10 @@ func imagesMain(w []string) int {
 			err = errors.Join(err, clean())
 		case len(w) == 1 && w[0] == "clean":
 			err = clean()
+		case len(w) == 2 && w[0] == "make":
+			err = makeImage(w[1])
+		case len(w) == 1 && w[0] == "forget":
+			err = forgetSteps(0)
 		default:
 			err = errors.New("what is \"" + strings.Join(w, " ") + "\"?")
 		}
@@ -133,7 +145,7 @@ func lockImages() (*os.File, error) {
 		return nil, err
 	}
 	if syscall.Flock(int(l.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		fmt.Println("waiting for another download to end")
+		fmt.Fprintln(os.Stderr, "waiting until other work on images has ended")
 		err = syscall.Flock(int(l.Fd()), syscall.LOCK_EX)
 	}
 	return l, err
@@ -157,7 +169,8 @@ func images() (all []*ourImage, err error) {
 	return all, err
 }
 func (i *ourImage) file() string { return containersAt + "/images/" + i.ID + ".json" }
-func (i *ourImage) save() error {
+func (i *ourImage) save() error  { return i.saveAs(i.file()) }
+func (i *ourImage) saveAs(name string) error {
 	for _, l := range []*[]string{&i.Names, &i.Layers, &i.Env, &i.Entrypoint, &i.Cmd, &i.Volumes, &i.Ports, &i.Labels} {
 		if *l == nil {
 			*l = []string{} // whoever reads it wants no null
@@ -176,7 +189,26 @@ func (i *ourImage) save() error {
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), i.file())
+	return os.Rename(f.Name(), name)
+}
+
+// What is given back to the disk only once nobody needs it, steps of builds too.
+func needed() (map[string]bool, error) {
+	all, err := images()
+	if err != nil {
+		return nil, err
+	}
+	l, err := steps()
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	for _, i := range append(all, l...) {
+		for _, l := range i.Layers {
+			used[l] = true
+		}
+	}
+	return used, nil
 }
 
 // By one of its names, or by the beginning of its number.
@@ -256,7 +288,7 @@ func removeImage(what string) error {
 
 func mine() string { return strconv.Itoa(os.Getuid()) + "." }
 
-// The disk our volumes are on: the one with the system's data.
+// The disk our volumes are on: the one with the system's data, or a bucket's own.
 func volumes() (disk string, there map[string]bool, err error) {
 	b, err := os.ReadFile("/dev/store")
 	if err != nil {
@@ -269,7 +301,7 @@ func volumes() (disk string, there map[string]bool, err error) {
 			continue
 		}
 		d, name, _ := strings.Cut(w[1], ":")
-		if name == "data" {
+		if name == "data" || name == systemVolume && disk == "" {
 			disk = d
 		}
 		there[w[1]] = true
@@ -283,15 +315,9 @@ func volumes() (disk string, there map[string]bool, err error) {
 // Those that no image has. One that something still builds on cannot go yet: that is
 // asked again the next time.
 func clean() error {
-	all, err := images()
+	used, err := needed()
 	if err != nil {
 		return err
-	}
-	used := map[string]bool{}
-	for _, i := range all {
-		for _, l := range i.Layers {
-			used[l] = true
-		}
 	}
 	disk, there, err := volumes()
 	if err != nil {
@@ -300,9 +326,18 @@ func clean() error {
 	for again := true; again; {
 		again = false
 		for v := range there {
-			l, isLayer := strings.CutPrefix(v, disk+":"+mine()+"l-")
-			if l, _, _ = strings.Cut(l, "@"); !isLayer || used[l] {
-				continue
+			if c, ok := strings.CutPrefix(v, disk+":"+mine()+"c-"); ok {
+				// What an image was made of, and what is left of containers on whose files
+				// an image built.
+				c, _, held := strings.Cut(c, "@")
+				if !held && exists(containersAt+"/c/"+c) {
+					continue
+				}
+			} else {
+				l, isLayer := strings.CutPrefix(v, disk+":"+mine()+"l-")
+				if l, _, _ = strings.Cut(l, "@"); !isLayer || used[l] {
+					continue
+				}
 			}
 			switch err := store("delete " + v); {
 			case err == nil:
@@ -318,6 +353,11 @@ func clean() error {
 
 // Lets a program run in a cell with people of our own, as their root.
 func asPeople(in *os.File, words ...string) (string, error) {
+	var out strings.Builder
+	err := runInCell(in, &out, words...)
+	return strings.TrimSpace(out.String()), err
+}
+func runInCell(in *os.File, out io.Writer, words ...string) error {
 	i := slices.Index(words, "--")
 	args := append([]string{"enter", "users", "name", "images", "no-net", "with-parent", "memory", strconv.Itoa(1 << 30), "tasks", "500"}, words[:i]...)
 	c := exec.Command("/proc/self/exe", append(args, words[i:]...)...)
@@ -326,12 +366,12 @@ func asPeople(in *os.File, words ...string) (string, error) {
 		c.Stdin = in
 	}
 	var bad strings.Builder
-	c.Stderr = &bad
-	out, err := c.Output()
+	c.Stdout, c.Stderr = out, &bad
+	err := c.Run()
 	if s := strings.TrimSpace(bad.String()); err != nil && s != "" {
 		err = errors.New(s)
 	}
-	return strings.TrimSpace(string(out)), err
+	return err
 }
 
 // Makes the volume of a layer out of the one below and an archive.
@@ -357,10 +397,14 @@ func addLayer(disk, below, name, want string, archive *os.File) (err error) {
 		err = os.Chown(at, first, first)
 	}
 	got := ""
-	if err == nil {
-		got, err = asPeople(archive, "bind", at, "/to", "ro-bind", "/proc/self/exe", "/images", "--", "/images", "images", "unpack")
+	if err == nil && archive != nil {
+		words := []string{"bind", at, "/to", "ro-bind", "/proc/self/exe", "/images", "--", "/images", "images", "unpack"}
+		if want == "" { // one of our own (init/build.go)
+			words = append(words, "whole")
+		}
+		got, err = asPeople(archive, words...)
 	}
-	if err == nil && got != want {
+	if err == nil && want != "" && got != want {
 		err = fmt.Errorf("the layer is %s and should be %s", got, want)
 	}
 	err = errors.Join(err, store("unmount "+at))
@@ -375,12 +419,14 @@ func addLayer(disk, below, name, want string, archive *os.File) (err error) {
 
 // ---- in the cell ----
 
-// Unpacks an archive into /to, and says what its checksum was.
-func unpackHere(in io.Reader, out io.Writer) error {
+// Unpacks an archive into /to, and says what its checksum was. whole: it has to say
+// itself that nothing is missing.
+func unpackHere(in io.Reader, out io.Writer, whole bool) error {
 	if err := errors.Join(syscall.Chroot("/to"), os.Chdir("/")); err != nil {
 		return err
 	}
 	syscall.Umask(0)
+	who := people{}
 	b := bufio.NewReaderSize(in, 1<<20)
 	var plain io.Reader = b
 	switch head, _ := b.Peek(4); {
@@ -412,6 +458,11 @@ func unpackHere(in io.Reader, out io.Writer) error {
 			return fmt.Errorf("the archive: %w", err)
 		}
 		name := filepath.Clean("/" + h.Name)
+		if name, err = asBuilt(name, h, who); err != nil {
+			return fmt.Errorf("%s: %w", h.Name, err)
+		} else if name == "" {
+			continue
+		}
 		dir, base := filepath.Split(name)
 		if name == "/" {
 			if h.Typeflag == tar.TypeDir {
@@ -475,6 +526,9 @@ func unpackHere(in io.Reader, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", h.Name, err)
 		}
+	}
+	if _, ok := who[isWhole]; whole && !ok {
+		return errors.New("the archive is not complete")
 	}
 	// What comes after the archive's end belongs to the checksum, too.
 	if _, err := io.Copy(io.Discard, all); err != nil {

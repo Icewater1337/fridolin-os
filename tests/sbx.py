@@ -139,6 +139,47 @@ def one_that_is_deaf():
     t = time.monotonic(); sbx("policy", "allow", "network", "--sandbox", "two", "a.b:1000"); sbx("policy", "ls", "--json"); need(state("two") == "running" and sh("one", "echo here") == "here\n"); need(time.monotonic() - t < 5, "the others wait", time.monotonic() - t)
     sbx("stop", "two"); need(time.monotonic() - t < 35, "it cannot be switched off", time.monotonic() - t); full.wait(20); need(sh("two", "cat ~/of-two") == "mine\n")
 @test
+def containers_in_one():
+    # A project with containers, as its agent starts it: an image made there, a folder of the project in it, the way out by the rules of the bucket, and a port that the bucket has.
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(s): s.send_response(200); s.send_header("Content-Length", "7"); s.end_headers(); s.wfile.write(b"outside")
+        def log_message(*a): pass
+    there = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); port = there.server_address[1]; threading.Thread(target=there.serve_forever, daemon=True).start(); sbx("policy", "allow", "network", "--sandbox", "one", f"localhost:{port}")
+    sh("one", """set -e; mkdir -p ~/p/out; cd ~/p; cat > serve.py <<'P'
+import os, socket
+open("/out/" + os.environ["NAME"], "a").write("started\\n"); s = socket.create_server(("", 80))
+while True: c, _ = s.accept(); c.recv(999); c.sendall(b"HTTP/1.0 200 OK\\r\\n\\r\\nfrom " + os.environ["NAME"].encode()); c.close()
+P
+        cat > Dockerfile <<'P'
+FROM scratch
+ADD base.tar /
+RUN mkdir -p /out && id -u >/made
+COPY serve.py /
+CMD ["python3.11", "/serve.py"]
+P
+        cat > compose.yaml <<'P'
+services:
+  web: {build: ., environment: {NAME: web}, ports: ["8090:80"], volumes: ["./out:/out"], restart: always, depends_on: [db]}
+  db: {build: ., environment: {NAME: db}, volumes: ["./out:/out", "kept:/kept"], restart: always}
+volumes: {kept: }
+P
+        L=$(echo /bin/sh; for p in sh id cat mkdir curl python3.11; do p=$(command -v $p); echo $p; ldd $p | grep -o '/[^ ]*'; done; python3.11 -c 'import socket, sys, encodings.idna
+for m in list(sys.modules.values()): print(getattr(m, "__file__", None) or "")'); tar chf base.tar -C / $(printf '%s\\n' $L | sort -u | sed 's,^/,,') 2>/dev/null""")
+    t = time.monotonic(); p = sbx("exec", "one", "sh", "-c", "cd ~/p && docker compose up -d 2>&1", ok=False); o = p.stdout.decode(errors="replace"); assert p.returncode == 0, o[-1500:]; print(f"     up, with making the image, in {time.monotonic() - t:.1f} s"); need("Container p-web-1  Started" in o, o); inside = lambda c: sh("one", f"cd ~/p; {c}")
+    def must(ok, *what): need(ok, *what, "" if ok else inside("docker compose ps -a; docker compose logs 2>&1 | tail -20; sudo tail -5 /run/log/containers.log; true"))
+    must(inside("while ! [ -s out/web -a -s out/db ]; do sleep .1; done; cat out/web; stat -c %U out/web; docker compose exec -T web cat /made; docker compose exec -T db sh -c 'echo x > /kept/x'") == "started\nagent\n0\n")
+    # Its containers get out as the bucket does, by the same rules and by no other way.
+    call = "docker compose exec -T web curl -sS -m 20 -w ' %{http_code}' "; must(inside(call + f"http://host.docker.internal:{port}/") == "outside 200"); must("403" in inside(call + f"http://host.docker.internal:{port + 1}/; true")); must(inside(call + "http://db/") == "from db 200", "each other")
+    o = inside(f"(python3 -m http.server 7799 >/dev/null 2>&1 & echo $! >/tmp/pid); sleep 2; curl -s -o /dev/null -w '%{{http_code}} ' --noproxy '*' http://127.0.0.1:7799/; {call} --noproxy '*' http://$(docker network inspect -f '{{{{(index .IPAM.Config 0).Gateway}}}}' p_default):7799/ 2>/dev/null; echo \" $?\"; {call} --noproxy '*' http://10.9.8.7/ 2>/dev/null; echo \" $?\"; kill $(cat /tmp/pid)"); must(o == "200  000 7\n 000 7\n", repr(o))
+    # Seen from outside, and after the bucket was off.
+    sbx("ports", "one", "--publish", "8090"); ask = lambda: subprocess.run(["curl", "-s", "-m", "20", f"http://127.0.0.1:{next(r['host_port'] for r in json.loads(sbx('ports', 'one', '--json')) if r['sandbox_port'] == 8090)}/"], capture_output=True, text=True).stdout
+    must(ask() == "from web"); t = time.monotonic(); sbx("stop", "one"); print(f"     switched off in {time.monotonic() - t:.1f} s"); sh("one", "true")
+    for _ in range(100):
+        if ask() == "from web": break
+        time.sleep(.2)
+    else: must(False, inside("docker compose ps -a; docker compose logs; sudo cat /run/log/containers.log"))
+    must(inside("cat out/web; docker compose exec -T db cat /kept/x") == "started\nstarted\nx\n"); inside("docker compose down -v --rmi all 2>&1"); must(inside("docker ps -aq; docker volume ls -q") == ""); must("docker" in inside("sbx 2>&1; command -v docker")); there.shutdown()
+@test
 def what_stays():
     sh("one", "echo kept > ~/kept; mkdir -p ~/d; head -c 30000000 /dev/zero > ~/d/big"); t = time.monotonic(); sbx("stop", "one"); a = time.monotonic(); need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["stopped", "running"])
     b = time.monotonic(); need(sh("one", "cat ~/kept ~/mine; stat -c %s ~/d/big; ls /tmp") == "kept\nsecret-of-one\n30000000\n"); need(sh("one", "cat /etc/of-root; /usr/bin/of-root") == "x\nI stay\n" and sh("two", "ls /etc/of-root 2>&1; true").count("No such") == 1, "what root installs"); print(f"     switched off in {a - t:.1f} s, on in {time.monotonic() - b:.1f} s")

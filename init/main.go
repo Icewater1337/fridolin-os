@@ -47,6 +47,10 @@ func main() {
 		os.Exit(sudoMain(os.Args[1:]))
 	case "images":
 		os.Exit(imagesMain(os.Args[1:]))
+	case "docker":
+		os.Exit(dockerMain(os.Args[1:]))
+	case "docker-compose":
+		os.Exit(composeMain(os.Args[1:]))
 	case "fridolin-update":
 		os.Exit(fridolinUpdateMain(os.Args[1:]))
 	case "install":

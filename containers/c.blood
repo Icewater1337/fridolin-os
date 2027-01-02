@@ -56,7 +56,7 @@ priv shareable extern service C {
     fn inotify_add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
     fn address(@ptr mut of: [u8], @ptr same: [u8], n: u64) -> u64 = "memmove"
     fn exit(code: i32) = "_exit"
-    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn execv(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execv"
 }
 
 const CLOEXEC: i32 = 524288
@@ -244,21 +244,25 @@ fn enter(spec: Vec<str>, program: str, argv: Vec<str>, env: Vec<str>) -> (u32, s
     }
 }
 
+/// From here on this is another program, with our environment. Comes back if that did not work.
+fn become(program: str, args: Vec<str>) needs { C } {
+    provide { std.mem.Arena } {
+        let a: Vec<u64> = []
+        for x in args { a.push((std.ffi.CStr.from_str(x) catch { _ => c"?" }).as_ptr()) }
+        a.push(0)
+        let _ = try C.execv(std.ffi.CStr.from_str(program) catch { _ => c"?" }, a)
+    }
+}
+
 /// Runs an ordinary program of the system with our output. How it ended; it ends with the
-/// caller who wanted it, too.
-fn run(args: Vec<str>, conn: i32) -> i32 needs { C } fails { Bad } {
+/// caller who wanted it, too. With `input` it reads what the caller gives.
+fn run(args: Vec<str>, conn: i32, input: bool) -> i32 needs { C } fails { Bad } {
     let sig = signals([SIGCHLD])?
     let p = fork()?
     if p == 0 {
-        let n = open("/dev/null", 0, 0) catch { _ => 0 }
+        let n = if input { 0 } else { open("/dev/null", 0, 0) catch { _ => 0 } }
         become_plain(n, 1, 2)
-        provide { std.mem.Arena } {
-            let a: Vec<u64> = []
-            for x in args { a.push((std.ffi.CStr.from_str(x) catch { _ => c"?" }).as_ptr()) }
-            a.push(0)
-            let none: Vec<u64> = [0]
-            let _ = try C.execve(std.ffi.CStr.from_str(args[0]) catch { _ => c"?" }, a, none)
-        }
+        become(args[0], args)
         C.exit(127)
     }
     let code: i32 = -1

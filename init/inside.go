@@ -68,7 +68,7 @@ func bucketInside() {
 		}
 		switch w.Do {
 		case "begin":
-			once.Do(func() { env = settle(w); close(known) })
+			once.Do(func() { env = settle(w); startInside(); close(known) })
 			io.WriteString(s, "ok")
 			s.CloseWrite()
 			io.Copy(io.Discard, s)
@@ -93,6 +93,9 @@ func bucketInside() {
 		say("%v", err)
 		off(125, false)
 	}
+	atDoor(l)
+	_, port, _ := net.SplitHostPort(proxyHere)
+	forServices = []string{"HTTP_PROXY=http://" + proxyHere, "HTTPS_PROXY=http://" + proxyHere, "CONTAINERS_PROXY=" + port}
 	go func() {
 		for {
 			c, err := l.Accept()
@@ -113,6 +116,32 @@ func bucketInside() {
 	}()
 	<-m.over
 	shutDown(0, false) // nobody is there any more
+}
+
+// atDoor lets containers reach a listener of ours, at the first address of their networks
+// (docs/CELLS.md). Else they see nothing of what listens here.
+func atDoor(l net.Listener) {
+	c, err := l.(*net.TCPListener).SyscallConn()
+	if err == nil {
+		err = errors.Join(c.Control(func(fd uintptr) { err = syscall.SetsockoptInt(int(fd), cellCall, 2, containersUser) }), err)
+	}
+	if err != nil {
+		say("containers have no way out: %v", err)
+	}
+}
+
+const containersUser = 10004
+
+// startInside gives the bucket its containers (docs/BUCKETS.md): the service that runs on
+// the system itself too, and the name that people know. If somebody has installed
+// something else under that name, it stays.
+func startInside() {
+	os.Mkdir("/data", 0o755)
+	for _, n := range []string{"docker", "docker-compose"} {
+		os.Symlink("/usr/lib/fridolin-os/"+n, "/usr/bin/"+n)
+	}
+	serviceFolders = []string{"/etc/system/inside"}
+	startServices()
 }
 
 // mountHome has the home folder on the disk, and one for things that nobody
@@ -147,10 +176,29 @@ func mountHome() {
 	os.Chown("/run/user/1000", agentID, agentID)
 	// Whoever is in here may be root: the wall is around the machine, not in it.
 	// That is so only here; the system outside has no such program.
+	// It is a file of its own: with the right to be root on /sbin/init itself, all that
+	// goes by another name of that one would have it too.
 	os.Remove("/usr/bin/sudo")
-	if err := os.Link("/sbin/init", "/usr/bin/sudo"); err == nil {
-		syscall.Chmod("/usr/bin/sudo", 0o4755) // os.Chmod leaves out the 4
+	f, err := os.OpenFile("/usr/bin/sudo", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o755)
+	if err == nil {
+		if lendTo(f, "/sbin/init") != nil { // in memory, or somebody has another one
+			err = copyInto(f, "/sbin/init")
+		}
+		err = errors.Join(err, syscall.Fchmod(int(f.Fd()), 0o4755), f.Close()) // os.Chmod leaves out the 4
 	}
+	if err != nil {
+		say("sudo: %v", err)
+	}
+}
+
+func copyInto(f *os.File, from string) error {
+	s, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	_, err = io.Copy(f, s)
+	return err
 }
 
 // settle makes the place what the service outside says, and returns the
@@ -356,10 +404,14 @@ func find(name string, env []string) (string, error) {
 
 // ---- sudo ----
 
-// sudoMain is "sudo" in a bucket: whoever asks may.
+// sudoMain is "sudo" in a bucket: its agent may, without more. Services there that run as
+// somebody else may not.
 func sudoMain(args []string) int {
 	if os.Geteuid() != 0 {
 		return complain("sudo: only in a bucket")
+	}
+	if u := os.Getuid(); u != 0 && u != agentID {
+		return complain("sudo: only for " + agentName)
 	}
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		if args[0] == "-u" && len(args) > 1 && args[1] == "root" {

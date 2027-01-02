@@ -454,11 +454,11 @@ fn cell(c: Config) -> Start needs { C, std.sys.Fs } fails { Bad } {
 }
 
 /// Later ones count.
-fn environment(c: Config, p: Person, more: Vec<str>) -> Vec<str> {
+fn environment(c: Config, p: Person, more: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let all: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=${c.host}"]
     if c.tty { all.push("TERM=xterm") }
     all.push("HOME=${p.home}")
-    for l in [c.env.clone(), more.clone()] {
+    for l in [proxies(c), c.env.clone(), more.clone()] {
         for e in l {
             let name = (e.split_once("=") catch { _ => std.text.Pair { before: e.clone(), after: "" } }).before
             let head = "$name="
@@ -466,6 +466,26 @@ fn environment(c: Config, p: Person, more: Vec<str>) -> Vec<str> {
             all.push(e.clone())
         }
     }
+    all
+}
+
+/// In a bucket the only way out is its proxy, which stands at the door of each network
+/// (init/inside.go). What containers have with each other goes straight.
+fn proxies(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let port = ""
+    for e in (read_file("/proc/self/environ") catch { _ => "" }).split("\0") { if e.starts_with("CONTAINERS_PROXY=") { port = e.strip_prefix("CONTAINERS_PROXY=") ?? "" } }
+    if port.is_empty() || c.links.is_empty() { return [] }
+    let near: Vec<str> = ["localhost", "127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12"]
+    for x in configs() {
+        if x.links.find_index({ k => c.links.find_index({ l => l.network == k.network }) is .Some(_) }) is .None { continue }
+        let names: Vec<str> = [x.name.clone()]
+        for k in x.links { add(mut names, k.names.clone()) }
+        for n in names { if !near.contains(n) { near.push(n.clone()) } }
+    }
+    let w = c.links[0].address.split(".")
+    let to = "http://${w[0]}.${w[1]}.0.1:$port"
+    let all: Vec<str> = ["NODE_USE_ENV_PROXY=1"]
+    for (name, v) in [("HTTP_PROXY", to.clone()), ("HTTPS_PROXY", to), ("NO_PROXY", joined(near, ","))] { add(mut all, ["$name=$v", "${std.text.ascii_lower_str(name)}=$v"]) }
     all
 }
 
@@ -743,12 +763,13 @@ fn joining(c: Config, pid: i32, user: str, dir: str, env: Vec<str>, move args: V
     Start { words: w, args, env: environment(c, p, env), tty: false, input: false, uid: p.uid, size: 0 }
 }
 
-/// Takes away all that is left of a container. Needs the lock.
+/// Takes away all that is left of a container. Needs the lock. If an image was made of it
+/// whose files build on its own, those go later (clean in init/images.go).
 fn remove_container(c: Config, own_volumes: bool) needs { C, std.sys.Fs } fails { Bad } {
     let at = place_of(c.id)
     let _ = store("unmount $at/root")?
     let code = store("delete ${root_volume(c.id)?}")?
-    if code != 0 && code != std.os.ENOENT { fail said("its files", std.os.Errno { code }) }
+    if code != 0 && code != std.os.ENOENT && code != std.os.EBUSY { fail said("its files", std.os.Errno { code }) }
     let _ = try std.sys.Fs.remove("$at/config.json")
     delete_tree(at)?
     if own_volumes { for p in c.places { if p.own && !p.volume.is_empty() { delete_tree(volume_path(p.volume))? } } }

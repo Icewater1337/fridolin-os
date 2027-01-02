@@ -53,6 +53,9 @@ c-logs          90   disk python3 /tests/containers.py logs
 c-places        90   disk python3 /tests/containers.py places
 c-nets          90   disk python3 /tests/containers.py nets
 c-staying       90   cpus=4 disk python3 /tests/containers.py staying
+c-building      90   disk mem=3G python3 /tests/docker.py building
+c-moving        90   disk mem=3G python3 /tests/docker.py moving
+c-composing     90   disk mem=3G python3 /tests/docker.py composing
 deep           120   python3 /tests/deep.py
 deep-disk      150   disk /tests/on-disk.sh python3 /tests/deep.py
 full           150   cutdisk /tests/on-disk.sh python3 /tests/full.py

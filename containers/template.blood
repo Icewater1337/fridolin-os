@@ -1,0 +1,319 @@
+/// The templates of Go, which Docker takes with --format, as far as scripts use them:
+/// {{.Names}}, {{range .Mounts}}…{{end}}, {{if eq .State.Status "running"}}…,
+/// {{(index .NetworkSettings.Ports "80/tcp" 0).HostPort}}, {{json .State}}.
+namespace containers
+
+/// Text that is printed, or something to do between the double brackets, as its words.
+struct Piece { text: str, words: Vec<str>, doing: bool }
+
+/// Where one is, and what is known there. The first name is "$", the whole document.
+struct Scene { dot: std.json.Value, names: Vec<(str, std.json.Value)> }
+
+/// What came out, where it stopped, and at which word: "end", "else" or none.
+struct Played { text: str, at: u64, stop: str }
+
+fn no_sense(e: str) -> Bad { Bad { why: "this is not understood in a template: {{$e}}" } }
+
+/// A template, filled in from a document.
+fn fill(template: str, doc: str) -> str fails { Bad } {
+    let v = std.json.decode<std.json.Value>(doc) catch { _ => fail Bad { why: "a document that is none" } }
+    let l = pieces(template.replace("\\t", "\t").replace("\\n", "\n"))?
+    let p = play(l, 0, Scene { dot: v.clone(), names: [("$$", v.clone())] }, true)?
+    if !p.stop.is_empty() { fail Bad { why: "template parsing error: unexpected {{${p.stop}}}" } }
+    p.text
+}
+
+fn pieces(t: str) -> Vec<Piece> fails { Bad } {
+    let l: Vec<Piece> = []
+    let at: u64 = 0
+    let bare = false
+    while at < t.len() {
+        let a = t.find_from("{{", at) catch { _ => t.len() }
+        let text = t[at..a].clone()
+        if bare { text = text.trim_start().clone() }
+        bare = false
+        if a == t.len() {
+            l.push(Piece { text, words: [], doing: false })
+            break
+        }
+        let b = t.find_from("}}", a) catch { _ => fail Bad { why: "template parsing error: unclosed action" } }
+        let e = t[a + 2..b].clone()
+        if e.starts_with("- ") {
+            text = text.trim_end().clone()
+            e = e[2..e.len()].clone()
+        }
+        if e.ends_with(" -") {
+            bare = true
+            e = e[0..e.len() - 2].clone()
+        }
+        l.push(Piece { text, words: [], doing: false })
+        if !e.trim().starts_with("/*") { l.push(Piece { text: e.trim().clone(), words: words_of(e)?, doing: true }) }
+        at = b + 2
+    }
+    l
+}
+
+/// Words, brackets, and texts, which begin with a quote. What is taken out of a bracket
+/// stays with the closing one: ").Name".
+fn words_of(e: str) -> Vec<str> fails { Bad } {
+    let l: Vec<str> = []
+    let b = std.bytes.of_str(e)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' {
+            i += 1
+            continue
+        }
+        let from = i
+        if c == '"' || c == '`' {
+            i += 1
+            while i < b.len() && b[i] != c { i += if b[i] == '\\' && c == '"' { 2 } else { 1 } }
+            if i >= b.len() { fail no_sense(e) }
+            i += 1
+            let s = e[from + 1..i - 1].clone()
+            l.push("\"${if c == '"' { std.json.decode<str>("\"$s\"") catch { _ => fail no_sense(e) } } else { s }}")
+            continue
+        }
+        i += 1
+        if c == '(' || c == '|' || c == ',' || c == ')' && (i >= b.len() || b[i] != '.') {
+            l.push(e[from..i].clone())
+            continue
+        }
+        while i < b.len() && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '(' && b[i] != ')' && b[i] != '|' && b[i] != ',' && b[i] != '"' { i += 1 }
+        l.push(e[from..i].clone())
+    }
+    l
+}
+
+/// Plays from here to the word that ends it. Not `live`: only looks for that word.
+fn play(l: Vec<Piece>, from: u64, move s: Scene, live: bool) -> Played fails { Bad } {
+    let out = ""
+    let at = from
+    while at < l.len() {
+        let p = l[at].clone()
+        at += 1
+        if !p.doing {
+            if live { out.push(p.text) }
+            continue
+        }
+        if p.words.is_empty() { fail no_sense(p.text) }
+        let w = p.words.clone()
+        if w[0] == "end" || w[0] == "else" { return Played { text: out, at, stop: p.text.clone() } }
+        if w[0] == "if" || w[0] == "with" || w[0] == "range" {
+            let r = choose(l, at, w[1..w.len()].to_vec(), w[0], s, live)?
+            out.push(r.text)
+            at = r.at
+            continue
+        }
+        if !live { continue }
+        if w.len() > 2 && w[1] == ":=" || w.len() > 2 && w[1] == "=" {
+            let v = all_of(w[2..w.len()].to_vec(), s)?
+            s.names.push((w[0].clone(), v))
+            continue
+        }
+        out.push(plain(all_of(w, s)?))
+    }
+    Played { text: out, at, stop: "" }
+}
+
+/// if, with and range, up to their end.
+fn choose(l: Vec<Piece>, from: u64, move w: Vec<str>, kind: str, s: Scene, live: bool) -> Played fails { Bad } {
+    let names: Vec<str> = []
+    let set: u64 = 0
+    while set < w.len() && w[set] != ":=" { set += 1 }
+    if set < w.len() {
+        names = [x.clone() for x in w[0..set].to_vec() if x != ","]
+        w = w[set + 1..w.len()].to_vec()
+    }
+    let v = if live { all_of(w, s)? } else { std.json.Value.Null }
+    let yes = live && truth(v)
+    let out = ""
+    let body = Played { text: "", at: from, stop: "" }
+    if yes && kind == "range" {
+        let all = entries(v)
+        for (k, x) in all {
+            let inner = Scene { dot: x.clone(), names: s.names.clone() }
+            if names.len() == 1 { inner.names.push((names[0].clone(), x.clone())) }
+            if names.len() == 2 {
+                inner.names.push((names[0].clone(), k.clone()))
+                inner.names.push((names[1].clone(), x.clone()))
+            }
+            body = play(l, from, move inner, true)?
+            out.push(body.text)
+        }
+    } else {
+        let inner = Scene { dot: if yes && kind == "with" { v.clone() } else { s.dot.clone() }, names: s.names.clone() }
+        if yes && names.len() == 1 { inner.names.push((names[0].clone(), v.clone())) }
+        body = play(l, from, move inner, yes)?
+        out.push(body.text)
+    }
+    if body.stop == "else" {
+        let other = play(l, body.at, s.clone(), live && !yes)?
+        if other.stop != "end" { fail Bad { why: "template parsing error: unexpected EOF" } }
+        out.push(other.text)
+        return Played { text: out, at: other.at, stop: "" }
+    }
+    if body.stop.starts_with("else if ") {
+        let other = choose(l, body.at, words_of(body.stop[8..body.stop.len()])?, "if", s, live && !yes)?
+        out.push(other.text)
+        return Played { text: out, at: other.at, stop: "" }
+    }
+    if body.stop != "end" { fail Bad { why: "template parsing error: unexpected EOF" } }
+    Played { text: out, at: body.at, stop: "" }
+}
+
+/// What is in a list or an object, with its number or name, in Go's order.
+fn entries(v: std.json.Value) -> Vec<(std.json.Value, std.json.Value)> {
+    let l: Vec<(std.json.Value, std.json.Value)> = []
+    match v {
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            for i in 0..keys.len() { names.push(keys[i].clone()) }
+            names.sort()
+            for n in names { l.push((std.json.Value.Str(n.clone()), v.get(n) catch { _ => std.json.Value.Null })) }
+        }
+        .List { items } => { for i in 0..items.len() { l.push((std.json.Value.from_u64(i), items[i].clone())) } }
+        _ => {}
+    }
+    l
+}
+
+fn truth(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { .. } => (v.as_f64() ?? 1.0) != 0.0
+        .Str { value } => !value.is_empty()
+        _ => v.len() > 0
+    }
+}
+
+/// A whole expression.
+fn all_of(w: Vec<str>, s: Scene) -> std.json.Value fails { Bad } {
+    let (v, at) = piped(w, 0, s)?
+    if at < w.len() { fail no_sense(joined(w, " ")) }
+    v
+}
+
+/// Calls, each of which gets what the one before it gave: up to a closing bracket.
+fn piped(w: Vec<str>, from: u64, s: Scene) -> (std.json.Value, u64) fails { Bad } {
+    let at = from
+    let last: Option<std.json.Value> = .None
+    while true {
+        if at >= w.len() { fail no_sense(joined(w, " ")) }
+        let name = w[at].clone()
+        let call = name == ".Label" || name.byte(0) >= 'a' && name.byte(0) <= 'z' && name != "true" && name != "false" && name != "nil"
+        if call { at += 1 }
+        let given: Vec<std.json.Value> = []
+        while at < w.len() && w[at] != "|" && !w[at].starts_with(")") {
+            let (v, next) = operand(w, at, s)?
+            given.push(v)
+            at = next
+        }
+        if last is .Some(v) { given.push(v.clone()) }
+        if call { last = .Some(called(name, given, s)?) } else if given.len() == 1 { last = .Some(given[0].clone()) } else { fail no_sense(joined(w, " ")) }
+        if at >= w.len() || w[at] != "|" { break }
+        at += 1
+    }
+    (last ?? std.json.Value.Null, at)
+}
+
+fn operand(w: Vec<str>, from: u64, s: Scene) -> (std.json.Value, u64) fails { Bad } {
+    let x = w[from].clone()
+    if x == "(" {
+        let (v, at) = piped(w, from + 1, s)?
+        if at >= w.len() || !w[at].starts_with(")") { fail no_sense(joined(w, " ")) }
+        return (reach(v, w[at][1..w[at].len()]) ?? std.json.Value.Null, at + 1)
+    }
+    if x.starts_with("\"") { return (std.json.Value.Str(x[1..x.len()].clone()), from + 1) }
+    if x.starts_with(".") { return (reach(s.dot, x) ?? std.json.Value.Null, from + 1) }
+    if x.starts_with("$$") {
+        let p = x.split_once(".") catch { _ => std.text.Pair { before: x.clone(), after: "" } }
+        let found: Option<std.json.Value> = .None
+        for (n, v) in s.names { if n == p.before { found = .Some(v.clone()) } }
+        if found is .Some(v) { return (reach(v, p.after) ?? std.json.Value.Null, from + 1) }
+        fail Bad { why: "template parsing error: undefined variable \"${p.before}\"" }
+    }
+    if x == "nil" { return (std.json.Value.Null, from + 1) }
+    (std.json.decode<std.json.Value>(x) catch { _ => fail no_sense(x) }, from + 1)
+}
+
+fn as_text(t: str) -> std.json.Value { std.json.Value.Str(t.clone()) }
+fn as_yes(b: bool) -> std.json.Value { std.json.Value.Bool(b) }
+
+fn called(name: str, l: Vec<std.json.Value>, s: Scene) -> std.json.Value fails { Bad } {
+    if name == "print" || name == "println" { return as_text("${joined([plain(x) for x in l], " ")}${if name == "println" { "\n" } else { "" }}") }
+    if l.is_empty() { fail no_sense(name) }
+    let first = plain(l[0])
+    if name == ".Label" {
+        for x in plain(reach(s.dot, ".Labels") ?? std.json.Value.Null).split(",") { if x.starts_with("$first=") { return as_text(x[first.len() + 1..x.len()].clone()) } }
+        return as_text("")
+    }
+    if name == "json" { return as_text(std.json.encode(l[0])) }
+    if name == "len" { return std.json.Value.from_u64(if l[0].is_str() { first.len() } else { l[0].len() }) }
+    if name == "upper" { return as_text(first.upper()) }
+    if name == "lower" { return as_text(first.lower()) }
+    if name == "not" { return as_yes(!truth(l[0])) }
+    if name == "and" || name == "or" {
+        for x in l { if truth(x) == (name == "or") { return x.clone() } }
+        return l[l.len() - 1].clone()
+    }
+    if name == "index" {
+        let v = l[0].clone()
+        for k in l[1..l.len()].to_vec() {
+            if k.is_number() {
+                v = v.at(k.as_u64() ?? 0) catch { _ => fail Bad { why: "template: error calling index: index out of range: ${plain(k)}" } }
+            } else {
+                v = v.get(plain(k)) catch { _ => std.json.Value.Null }
+            }
+        }
+        return v
+    }
+    if l.len() < 2 { fail no_sense(name) }
+    if name == "eq" {
+        for x in l[1..l.len()].to_vec() { if plain(x) == first { return as_yes(true) } }
+        return as_yes(false)
+    }
+    if name == "ne" { return as_yes(plain(l[1]) != first) }
+    if name == "gt" || name == "lt" || name == "ge" || name == "le" {
+        let (a, b) = (l[0].as_f64() ?? 0.0, l[1].as_f64() ?? 0.0)
+        return as_yes(if name == "gt" { a > b } else if name == "lt" { a < b } else if name == "ge" { a >= b } else { a <= b })
+    }
+    if name == "join" { return as_text(joined([plain(x.1) for x in entries(l[0])], plain(l[1]))) }
+    if name == "printf" {
+        let t = first
+        for x in l[1..l.len()].to_vec() {
+            let (v, m) = (plain(x), t.find("%") catch { _ => t.len() })
+            if m + 1 >= t.len() { break }
+            t = "${t[0..m]}$v${t[m + 2..t.len()]}"
+        }
+        return as_text(t)
+    }
+    fail Bad { why: "template parsing error: function \"$name\" not defined" }
+}
+
+fn reach(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let at = v.clone()
+    for p in path.split(".") {
+        if p.is_empty() { continue }
+        at = at.get(p) catch { _ => return .None }
+    }
+    .Some(at)
+}
+
+fn plain(v: std.json.Value) -> str {
+    if v is .Str(s) { return s.clone() }
+    if v.is_null() { "" } else { std.json.encode(v) }
+}
+
+test "templates" {
+    let d = "{\"Names\":\"web\",\"Labels\":\"a=1,com.x=y z\",\"State\":{\"Running\":true,\"Env\":[\"A=b\",\"C=d\"],\"Code\":0},\"Config\":{\"Labels\":{\"k.l\":\"v\",\"a\":\"w\"}},\"Ports\":{\"80/tcp\":[{\"HostPort\":\"8080\"}],\"90/tcp\":null}}"
+    assert fill("{{.Names}}\\t{{.Label \"com.x\"}}|{{.Label \"no\"}}|", d)? == "web\ty z||"
+    assert fill("{{json .State.Env}} {{.State.Running}} {{index .Config.Labels \"k.l\"}} {{ .Nope }}", d)? == "[\"A=b\",\"C=d\"] true v "
+    assert fill("{{range .State.Env}}<{{.}}>{{end}} {{range $$i, $$e := .State.Env}}{{if $$i}}, {{end}}{{$$e}}{{end}}", d)? == "<A=b><C=d> A=b, C=d"
+    assert fill("{{(index (index .Ports \"80/tcp\") 0).HostPort}} {{range $$p, $$c := .Ports}}{{$$p}}={{if $$c}}{{(index $$c 0).HostPort}}{{else}}none{{end}} {{end}}", d)? == "8080 80/tcp=8080 90/tcp=none "
+    assert fill("{{if .State.Code}}bad{{else if eq .Names \"x\" \"web\"}}good{{else}}other{{end}}{{range $$k, $$v := .Config.Labels}} {{$$k}}:{{$$v}}{{end}}", d)? == "good a:w k.l:v"
+    assert fill("{{with .Config}}{{.Labels.a}}{{$$.Names}}{{end}} {{range .None}}x{{else}}empty{{end}} {{- /* no */ -}}  {{.Names | upper}} {{join .State.Env \";\"}} {{len .State.Env}} {{printf \"%s-%d\" .Names 5}}", d)? == "wweb emptyWEB A=b;C=d 2 web-5"
+    for bad in ["{{.X", "{{if .X}}", "{{end}}", "{{nope .X}}", "{{$$x}}", "{{\"x}}", "{{(.X}}", "{{index .State.Env 5}}", "{{}}"] { assert try { let _ = fill(bad, d)?; false } catch { _ => true } }
+}
