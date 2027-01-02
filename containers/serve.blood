@@ -1,0 +1,934 @@
+/// The commands. Each call of a client is served by a process of its own, which has the
+/// client's output as its output.
+namespace containers
+
+/// What a client asks, with its files 0, 1 and 2 beside it.
+@derive(std.Json)
+struct Ask { args: Vec<str>, dir: str, terminal: bool, size: u32 }
+
+/// A process that serves one call. Ends with it.
+fn serve(conn: i32) needs { C, std.sys.Fs, std.sys.Clock } {
+    let files: Vec<i32> = []
+    let b = receive(conn, 65536, mut files)
+    if b.len() < 4 || files.len() < 3 { return }
+    let most = 4 + value_of(framed(b)).to_u64()
+    while b.len() < most && most < 4000000 {
+        let more = receive(conn, 65536, mut files)
+        if more.is_empty() { return }
+        b.push_bytes(more.view_of())
+    }
+    for i in 0..3u64 {
+        let _ = try C.dup2(files[i], i.to_i32())
+        close(files[i])
+    }
+    let code = try {
+        let a = std.json.decode<Ask>(b.to_str_range(4, most)?)?
+        command(a, conn)?
+    } catch {
+        Bad { why } => { complain("Error: $why"); 125i32 }
+        _ => { complain("Error: this was not understood"); 125i32 }
+    }
+    if code >= 0 { let _ = tell(conn, 'x', code.to_u32()) }
+}
+
+/// The length in front of a question, as the number of a short message.
+fn framed(b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.zeroed(1)
+    m.push_bytes(b.view_range(0, 4))
+    m
+}
+
+/// Does what is asked. The number that the client ends with, or -1 if that comes from elsewhere.
+fn command(a: Ask, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let what = if a.args.is_empty() { "help" } else { a.args[0].clone() }
+    let rest = [a.args[i].clone() for i in 1..std.num.max(a.args.len(), 1)]
+    if what == "container" && !rest.is_empty() {
+        what = if rest[0] == "ls" || rest[0] == "list" { "ps" } else { rest[0].clone() }
+        rest = [rest[i].clone() for i in 1..rest.len()]
+    }
+    if what == "image" && !rest.is_empty() {
+        what = match rest[0] { "ls" | "list" => "images", "rm" => "rmi", "inspect" | "pull" | "tag" => rest[0].clone(), _ => "image ${rest[0]}" }
+        rest = [rest[i].clone() for i in 1..rest.len()]
+    }
+    match what {
+        "run" => run_container(a, rest, conn)?
+        "create" => {
+            let (c, _) = create(a, rest, conn)?
+            say(c.id)
+            0
+        }
+        "start" => start(a, rest, conn)?
+        "stop" | "restart" => stop(rest, what == "restart")?
+        "kill" => kill_containers(rest)?
+        "rm" | "remove" => remove(rest)?
+        "ps" => list_containers(rest)?
+        "logs" => logs(rest, conn)?
+        "exec" => exec(a, rest, conn)?
+        "attach" => attach(a, rest, conn)?
+        "wait" => wait_containers(rest)?
+        "port" => list_ports(rest)?
+        "top" => top(rest)?
+        "rename" => rename(rest)?
+        "pull" => {
+            let o = options(rest, "q|quiet platform= a|all-tags", false)?
+            let n = one(o, "an image")?
+            run_go(["pull", n], conn)?
+        }
+        "images" => list_images(rest)?
+        "rmi" => remove_images(rest, conn)?
+        "tag" => {
+            if rest.len() != 2 { fail Bad { why: "tag needs an image and its new name" } }
+            run_go(["tag", rest[0].clone(), rest[1].clone()], conn)?
+        }
+        "inspect" => inspect(rest)?
+        "volume" | "volumes" => volume_command(rest)?
+        "network" | "networks" => network_command(rest)?
+        "system" => if rest == ["prune"] || rest == ["prune", "-f"] { prune(conn)? } else { fail Bad { why: "only \"system prune\" exists here" } }
+        "version" | "--version" | "-v" => { say("containers of fridolin-os, commands as in Docker"); 0 }
+        "info" => info(rest)?
+        "help" | "--help" | "-h" => { help(); 0 }
+        _ => fail Bad { why: "there is no command \"$what\" here. \"help\" lists them" }
+    }
+}
+
+fn help() needs { C } {
+    say("Containers of fridolin-os. The commands are Docker's (docs/CONTAINERS.md):
+
+  run, create, start, stop, restart, kill, rm     make them, start them, end them
+  ps, logs, port, top, inspect, wait              look at them
+  exec, attach, rename                            go into them
+  pull, images, tag, rmi                          images
+  volume ls|create|rm|inspect|prune               what stays when a container goes
+  network ls|create|rm|inspect|prune              which of them find each other
+  system prune                                    take away what nobody uses")
+}
+
+/// The only word that must be there.
+fn one(o: Options, what: str) -> str fails { Bad } {
+    if o.rest.len() != 1 { fail Bad { why: "this needs $what, and nothing else" } }
+    o.rest[0].clone()
+}
+
+fn some(o: Options) -> Vec<str> fails { Bad } {
+    if o.rest.is_empty() { fail Bad { why: "this needs at least one name" } }
+    o.rest.clone()
+}
+
+/// The part in Go (init/images.go): images.
+fn run_go(move words: Vec<str>, conn: i32) -> i32 needs { C } fails { Bad } {
+    let w: Vec<str> = ["/usr/lib/fridolin-os/images"]
+    add(mut w, move words)
+    run(w, conn)?
+}
+
+/// One of several names is done, or why not. The others go on.
+fn told(name: str, r: Result<(), Bad>) -> i32 needs { C } {
+    match r {
+        .Ok(_) => { say(name); 0 }
+        .Err(e) => { complain("Error: ${e.why}"); 1 }
+    }
+}
+
+// ---- making one ----
+
+const OF_RUN: str = "a|attach= add-host= cap-add= cap-drop= cpus= c|cpu-shares= cpuset-cpus= d|detach detach-keys= device= dns= dns-option= dns-search= entrypoint= e|env= expose= gpus= group-add= health-cmd= health-interval= health-retries= health-start-period= health-timeout= h|hostname= init i|interactive ip= ipc= l|label= link= log-driver= log-opt= m|memory= memory-reservation= memory-swap= mount= name= net|network= net-alias|network-alias= no-healthcheck oom-score-adj= pid= pids-limit= platform= privileged p|publish= P|publish-all pull= q|quiet read-only restart= rm security-opt= shm-size= sig-proxy stop-signal= stop-timeout= t|tty tmpfs= ulimit= u|user= userns= v|volume= volumes-from= w|workdir="
+
+/// Makes a container, and the image comes if it is not here. Also the options it was made with.
+fn create(a: Ask, words: Vec<str>, conn: i32) -> (Config, Options) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, OF_RUN, true)?
+    if o.rest.is_empty() { fail Bad { why: "this needs an image" } }
+    for n in ["privileged", "device", "gpus", "ipc", "pid", "userns", "volumes-from", "link", "ip"] {
+        if o.get(n, "false") != "false" { fail Bad { why: "--$n does not exist here (docs/CONTAINERS.md)" } }
+    }
+    for n in ["cpus", "cpu-shares", "cpuset-cpus"] { if !o.get(n, "").is_empty() { complain("--$n has no effect here") } }
+    let name = o.rest[0].clone()
+    let found = find_image(name)?
+    if found is .None || o.get("pull", "missing") == "always" {
+        if o.get("pull", "missing") == "never" { fail Bad { why: "No such image: $name" } }
+        // What is asked for is on the standard output, and this is not.
+        let keep_out = C.fcntl(1, 1030, 3) catch { e => fail said("a file", e) }
+        let _ = try C.dup2(2, 1)
+        let code = run_go(["pull", name.clone()], conn)?
+        let _ = try C.dup2(keep_out, 1)
+        close(keep_out)
+        if code != 0 { fail Bad { why: "no image, no container" } }
+        found = find_image(name)?
+    }
+    let .Some(i) = found else { fail Bad { why: "No such image: $name" } }
+    let c = planned(a, o, i)?
+    let l = lock()?
+    defer close(l)
+    for x in configs() { if x.name == c.name { fail Bad { why: "Conflict. The container name \"/${c.name}\" is already in use by container \"${short(x.id)}\". You have to remove (or rename) that container to be able to reuse that name." } } }
+    let nets = o.all("network")
+    if nets.is_empty() { nets.push("bridge") }
+    for n in nets {
+        if n == "none" { c.no_net = true; continue }
+        if n == "host" { continue }
+        if n.contains(":") { fail Bad { why: "--network $n does not exist here" } }
+        let net = find_network(n)?
+        c.links.push(Link { network: net.name.clone(), address: free_address(net)?, names: o.all("network-alias") })
+    }
+    let at = place_of(c.id)
+    make_dir("$at/root")?
+    let (on, _) = disk()?
+    ask_store("copy $on:10004.l-${c.layer}@0 ${root_volume(c.id)?}")?
+    try { fill_volumes(mut c)? } catch {
+        Bad { why } => {
+            let _ = try remove_container(c, true)
+            fail Bad { why }
+        }
+    }
+    save_state(c.id, State.new())?
+    save_config(c)?
+    write_hosts()?
+    (c, o)
+}
+
+/// Everything about it that needs no lock.
+fn planned(a: Ask, o: Options, i: Image) -> Config needs { C, std.sys.Clock } fails { Bad } {
+    let id = hex(random(32)?)
+    let name = o.get("name", "")
+    if name.is_empty() { name = some_name()? } else if !good_name(name) { fail Bad { why: "Invalid container name ($name), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed" } }
+    let cmd = [o.rest[k].clone() for k in 1..o.rest.len()]
+    let entrypoint = i.entrypoint.clone()
+    if o.given.find_index({ g => g.0 == "entrypoint" }) is .Some(_) {
+        let e = o.get("entrypoint", "")
+        entrypoint = if e.is_empty() { [] } else { [e] }
+    } else if cmd.is_empty() { cmd = i.cmd.clone() }
+    let env = i.env.clone()
+    add(mut env, o.all("env"))
+    let restart = o.get("restart", "no")
+    let r = restart.split_once(":") catch { _ => std.text.Pair { before: restart.clone(), after: "0" } }
+    if !["no", "always", "unless-stopped", "on-failure"].to_vec().contains(r.before) { fail Bad { why: "invalid restart policy: $restart" } }
+    if o.has("rm") && r.before != "no" { fail Bad { why: "conflicting options: cannot specify both --restart and --rm" } }
+    let places: Vec<Place> = []
+    let temporary = [(t.split_once(":") catch { _ => std.text.Pair { before: t.clone(), after: "" } }).before.clone() for t in o.all("tmpfs")]
+    for v in o.all("volume") { places.push(place(v, a.dir)?) }
+    for m in o.all("mount") {
+        let (p, t) = mount(m, a.dir)?
+        if t { temporary.push(p.inside) } else { places.push(p) }
+    }
+    for v in i.volumes {
+        let inside = path_from("/", v)
+        if places.find_index({ p => p.inside == inside }) is .None && !temporary.contains(inside) && inside != "/" { places.push(Place { volume: "", outside: "", inside, readonly: false, own: true }) }
+    }
+    let ports: Vec<Port> = []
+    for p in o.all("publish") { add_ports(mut ports, ports_of(p)?) }
+    if o.has("publish-all") {
+        for p in i.ports { if p.ends_with("/tcp") { add_ports(mut ports, ports_of(p)?) } }
+        for p in o.all("expose") { add_ports(mut ports, ports_of(p)?) }
+    }
+    let hosts: Vec<str> = []
+    for h in o.all("add-host") {
+        let p = h.split_once(":") catch { _ => h.split_once("=") catch { _ => fail Bad { why: "bad format for add-host: \"$h\"" } } }
+        hosts.push("${if p.after == "host-gateway" { "172.17.0.1" } else { p.after.clone() }}\t${p.before}")
+    }
+    let health = i.health.clone()
+    if o.has("no-healthcheck") { health = .None } else if !o.get("health-cmd", "").is_empty() {
+        health = .Some(Health {
+            probe: ["CMD-SHELL", o.get("health-cmd", "")], interval: time_of(o.get("health-interval", "30s"))?, timeout: time_of(o.get("health-timeout", "30s"))?,
+            start: time_of(o.get("health-start-period", "0s"))?, retries: o.get("health-retries", "3").parse_u64() ?? 3,
+        })
+    }
+    if health is .Some(h) { if h.probe.len() < 2 || h.probe[0] == "NONE" { health = .None } }
+    let labels = i.labels.clone()
+    add(mut labels, o.all("label"))
+    let memory = o.get("memory", "")
+    let tasks = o.get("pids-limit", "0")
+    let host = o.get("hostname", short(id))
+    if host.len() > 63 || !good_name(host) { fail Bad { why: "invalid hostname: $host" } }
+    Config {
+        image: full_name(name_or_id(o.rest[0], i)), image_id: i.id.clone(), layer: i.layers[i.layers.len() - 1].clone(), created: now(), entrypoint: move entrypoint, cmd: move cmd,
+        env: move env, dir: path_from("/", o.get("workdir", i.dir)), user: o.get("user", i.user), groups: o.all("group-add"), host, tty: o.has("tty"), input: o.has("interactive"),
+        stop: signal_of(o.get("stop-signal", if i.stop.is_empty() { "TERM" } else { i.stop.clone() }))?, grace: o.get("stop-timeout", "10").parse_u64() ?? 10, restart: r.before.clone(),
+        tries: r.after.parse_u64() ?? 0, places: move places, temporary: move temporary, ports: move ports, links: [], no_net: false, hosts: move hosts, dns: o.all("dns"),
+        memory: if memory.is_empty() { 0 } else { bytes_of(memory)? }, tasks: tasks.parse_u64() ?? 0, shared: 0, readonly: o.has("read-only"),
+        rights: rights(o.all("cap-drop"), o.all("cap-add")), labels: move labels, remove: o.has("rm"), health: move health, id, name,
+    }
+}
+
+fn name_or_id(asked: str, i: Image) -> str {
+    if i.names.contains(full_name(asked)) || i.names.is_empty() { asked.clone() } else { i.names[0].clone() }
+}
+
+fn add_ports(mut to: Vec<Port>, move more: Vec<Port>) { for p in move more { if to.find_index({ q => q.inside == p.inside && q.outside == p.outside && q.ip == p.ip }) is .None { to.push(p) } } }
+
+/// Volumes that are new begin with what the image has at their place.
+fn fill_volumes(mut c: Config) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let at = place_of(c.id)
+    let mounted = false
+    for i in 0..c.places.len() {
+        if !c.places[i].outside.is_empty() {
+            let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(c.places[i].outside)) catch { e => fail said_io("${c.places[i].outside} (the user \"containers\" must be able to reach it)", e) }
+            continue
+        }
+        if c.places[i].volume.is_empty() { c.places[i].volume = hex(random(32)?) }
+        let name = c.places[i].volume.clone()
+        let _ = make_volume(name, [], c.places[i].own)?
+        if !list("${volume_path(name)}/data").is_empty() { continue }
+        if !mounted { ask_store("mount ${root_volume(c.id)?} $at/root")? }
+        mounted = true
+        let code = run(["/usr/lib/fridolin-os/images", "fill", "$at/root", c.places[i].inside.clone(), "${volume_path(name)}/data"], -1)?
+        if code != 0 { fail Bad { why: "the volume $name could not be filled" } }
+    }
+    if mounted { ask_store("unmount $at/root")? }
+}
+
+fn some_name() -> str needs { C } fails { Bad } {
+    let a = "brave calm clever eager fair gentle happy jolly kind lively lucky merry mild neat proud quick quiet sharp shy silent sunny swift warm wise".split(" ")
+    let b = "badger beaver bee crane deer dolphin eagle falcon finch fox hare heron lynx marten mole otter owl raven robin seal stork swan trout wren".split(" ")
+    let r = random(4)?
+    "${a[r.byte(0).to_u64() % a.len()]}_${b[r.byte(1).to_u64() % b.len()]}_${(r.byte(2).to_u64() * 256 + r.byte(3).to_u64()) % 1000}"
+}
+
+// ---- starting and ending ----
+
+fn run_container(a: Ask, words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let (c, o) = create(a, words, conn)?
+    let k = start_keeper(c) catch {
+        Bad { why } => {
+            if c.remove { let _ = try remove_container(c, true) }
+            fail Bad { why }
+        }
+    }
+    if o.has("detach") {
+        let code = begin(c, k)
+        if code == 0 { say(c.id) }
+        return code
+    }
+    let _ = hand_over(a, c, k, conn, c.input)
+    let _ = tell(k, 'g', 0)
+    -1
+}
+
+/// Tells a keeper to go, and waits until it did. What went wrong is said.
+fn begin(c: Config, k: i32) -> i32 needs { C, std.sys.Fs } {
+    let _ = send(k, attached(4), [2])
+    let _ = tell(k, 'g', 0)
+    let r = answer(k)
+    close(k)
+    if r is .Some(m) && m.0 == 'x' { std.num.max(m.1, 1).to_i32() } else { 0 }
+}
+
+fn attached(bits: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('a')
+    b.push_u32_le(bits)
+    b
+}
+
+/// The next short message.
+fn answer(k: i32) -> Option<(u8, u32)> needs { C } {
+    let none: Vec<i32> = []
+    let m = receive(k, 5, mut none)
+    if m.len() < 5 { .None } else { .Some((m.byte(0), value_of(m))) }
+}
+
+/// Connects the client with the keeper. From then on they talk to each other.
+fn hand_over(a: Ask, c: Config, k: i32, conn: i32, input: bool) -> bool needs { C } {
+    let _ = tell(k, 'w', a.size)
+    if input { let _ = send(k, attached(7), [0, 1, 2]) } else { let _ = send(k, attached(6), [1, 2]) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('k')
+    b.push_u32_le(if c.tty && a.terminal { 1 } else { 0 })
+    send(conn, b.view_of(), [k])
+}
+
+fn keeper_of(c: Config) -> i32 needs { C } { connect_to("${place_of(c.id)}/keeper") catch { _ => -1 } }
+
+fn start(a: Ask, words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "a|attach i|interactive detach-keys=", false)?
+    if o.has("attach") || o.has("interactive") {
+        let c = find(one(o, "one container")?)?
+        if state(c.id).status == "running" { return attach(a, [c.name.clone()], conn)? }
+        let k = start_keeper(c)?
+        let _ = hand_over(a, c, k, conn, o.has("interactive"))
+        let _ = tell(k, 'g', 0)
+        return -1
+    }
+    let code: i32 = 0
+    for n in some(o)? {
+        try {
+            let c = find(n)?
+            if keeper_of_running(c) { say(n); continue }
+            let r = begin(c, start_keeper(c)?)
+            if r == 0 { say(n) } else { code = 1 }
+        } catch { Bad { why } => { complain("Error: $why"); code = 1 } }
+    }
+    code
+}
+
+fn keeper_of_running(c: Config) -> bool needs { C } {
+    let k = keeper_of(c)
+    close(k)
+    k >= 0
+}
+
+fn stop(words: Vec<str>, again: bool) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "t|time|timeout= s|signal=", false)?
+    let code: i32 = 0
+    // All at once, and then one after the other is waited for.
+    let waiting: Vec<(str, Config, i32)> = []
+    for n in some(o)? {
+        try {
+            let c = find(n)?
+            let k = keeper_of(c)
+            if k >= 0 { let _ = tell(k, 'q', (o.get("timeout", "${c.grace}").parse_u64() ?? 10).to_u32()) }
+            waiting.push((n.clone(), c, k))
+        } catch { Bad { why } => { complain("Error: $why"); code = 1 } }
+    }
+    for (n, c, k) in move waiting {
+        gone(k)
+        if again {
+            try { if begin(c, start_keeper(c)?) != 0 { code = 1; continue } } catch { Bad { why } => { complain("Error: $why"); code = 1; continue } }
+        }
+        say(n)
+    }
+    code
+}
+
+/// Waits until a keeper says how it ended. Its number, or 137.
+fn gone(k: i32) -> i32 needs { C } {
+    if k < 0 { return 137 }
+    let code: i32 = 137
+    loop () {
+        match answer(k) { .Some(m) => if m.0 == 'x' { code = m.1.to_i32() }, .None => { break } }
+        continue()
+    }
+    close(k)
+    code
+}
+
+fn kill_containers(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "s|signal=", false)?
+    let sig = signal_of(o.get("signal", "KILL"))?
+    let code: i32 = 0
+    for n in some(o)? { code |= told(n, try kill_one(n, sig)) }
+    code
+}
+
+fn kill_one(n: str, sig: u32) needs { C, std.sys.Fs } fails { Bad } {
+    let c = find(n)?
+    let k = keeper_of(c)
+    if k < 0 { fail Bad { why: "container ${c.name} is not running" } }
+    let _ = tell(k, if sig == 9 { 'k' } else { 's' }, sig)
+    if sig == 9 { let _ = gone(k) } else { close(k) }
+}
+
+fn remove(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "f|force v|volumes l|link", false)?
+    let code: i32 = 0
+    for n in some(o)? { code |= told(n, try remove_one(n, o.has("force"), o.has("volumes"))) }
+    code
+}
+
+fn remove_one(n: str, force: bool, own_volumes: bool) needs { C, std.sys.Fs } fails { Bad } {
+    let c = find(n)?
+    let k = keeper_of(c)
+    if k >= 0 {
+        if !force {
+            close(k)
+            fail Bad { why: "cannot remove container \"${c.name}\": container is running: stop the container before removing or force remove" }
+        }
+        let _ = tell(k, 'q', 0)
+        let _ = gone(k)
+        if c.remove { return }
+    }
+    let l = lock()?
+    defer close(l)
+    remove_container(c, own_volumes)?
+}
+
+fn wait_containers(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    for n in some(options(words, "", false)?)? {
+        let c = find(n)?
+        let k = keeper_of(c)
+        say("${if k >= 0 { gone(k) } else { state(c.id).code }}")
+    }
+    0
+}
+
+fn rename(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    if words.len() != 2 { fail Bad { why: "rename needs a container and its new name" } }
+    let l = lock()?
+    defer close(l)
+    let c = find(words[0])?
+    if !good_name(words[1]) { fail Bad { why: "Invalid container name (${words[1]})" } }
+    for x in configs() { if x.name == words[1] { fail Bad { why: "the name ${words[1]} is already in use" } } }
+    c.name = words[1].clone()
+    save_config(c)?
+    write_hosts()?
+    0
+}
+
+// ---- going in ----
+
+fn attach(a: Ask, words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "no-stdin detach-keys= sig-proxy", false)?
+    let c = find(one(o, "one container")?)?
+    let k = keeper_of(c)
+    if k < 0 { fail Bad { why: "You cannot attach to a stopped container, start it first" } }
+    let _ = hand_over(a, c, k, conn, c.input && !o.has("no-stdin"))
+    -1
+}
+
+fn exec(a: Ask, words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "d|detach e|env= i|interactive privileged t|tty u|user= w|workdir= detach-keys=", true)?
+    if o.rest.len() < 2 { fail Bad { why: "exec needs a container and a command" } }
+    if o.has("privileged") { fail Bad { why: "--privileged does not exist here" } }
+    let c = find(o.rest[0])?
+    let s = state(c.id)
+    if s.status != "running" { fail Bad { why: "container ${c.name} is not running" } }
+    let args = [o.rest[i].clone() for i in 1..o.rest.len()]
+    let w = joining(c, s.pid, o.get("user", c.user), o.get("workdir", c.dir), o.all("env"), move args)?
+    w.tty = o.has("tty")
+    w.input = o.has("interactive")
+    w.size = a.size
+    if w.tty { w.env.push("TERM=xterm") }
+    if o.has("detach") {
+        let n = open("/dev/null", 2, 0)?
+        let (r, e) = pipe()?
+        let p = fork()?
+        if p == 0 {
+            let _ = C.setsid()
+            let _ = try C.dup2(e, 103)
+            let _ = try C.fcntl(103, 2, 1)
+            become_plain(n, n, n)
+            let (code, why) = go_in(w)
+            let _ = write_all(103, why)
+            C.exit(code)
+        }
+        close(e)
+        let b = std.bytes.Bytes.new()
+        while !(read_some(r, mut b, 4096) is .End) {}
+        if b.len() > 0 { fail Bad { why: b.into_str_lossy() } }
+        return 0
+    }
+    let j = Job.new(signals([SIGCHLD])?, w.tty)
+    j.keep_input = w.tty
+    if launch(mut j, w)? is .Some(x) {
+        complain("containers: ${x.1}")
+        return x.0
+    }
+    if w.tty && a.terminal { let _ = tell(conn, 'r', 1) }
+    let me = Caller.new(conn)
+    if w.input { me.input = 0 }
+    me.output = 1
+    me.errors = 2
+    j.callers.push(me)
+    let code: i32 = -1
+    while code < 0 {
+        turn(mut j, -1)
+        let _ = signal_from(j.signals)
+        for x in move take_orders(mut j) { match x.kind { 's' => { let _ = kill(j.pid, x.value.to_i32()) }, 'w' => resize(j.input, x.value), _ => {} } }
+        // Nobody is there any more: then it is not needed either.
+        if j.callers.is_empty() { let _ = kill(j.pid, SIGHUP) }
+        let (p, how) = ended(j.pid, j.callers.is_empty())
+        if p == j.pid { code = if how is .Code(x) { x } else { 1 } }
+    }
+    finish(mut j)
+    tell_all(mut j, 'x', code.to_u32())
+    -1
+}
+
+// ---- looking ----
+
+fn list_containers(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "a|all q|quiet no-trunc f|filter= format= n|last= l|latest s|size", false)?
+    let all = configs()
+    all.sort_by { a, b => b.created.cmp(a.created) }
+    let rows: Vec<Vec<str>> = [["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES"]]
+    let most = o.get("last", if o.has("latest") { "1" } else { "1000000" }).parse_u64() ?? 1000000
+    let n: u64 = 0
+    for c in all {
+        let s = state(c.id)
+        if !(o.has("all") || most < 1000000 || s.status == "running" || s.status == "restarting" || o.all("filter").find_index({ f => f.starts_with("status=") }) is .Some(_)) { continue }
+        let wanted = true
+        for f in o.all("filter") { if !fits(c, s, f)? { wanted = false } }
+        if !wanted || n >= most { continue }
+        n += 1
+        let id = if o.has("no-trunc") { c.id.clone() } else { short(c.id) }
+        let format = o.get("format", "")
+        if o.has("quiet") { say(id) } else if format == "json" || format == "{{json .}}" { say(row(c, s, o.has("no-trunc"))) } else if !format.is_empty() && !format.starts_with("table") { say(fill(format, row(c, s, o.has("no-trunc")))?) } else {
+            let command = command_line(c)
+            rows.push([id, short_name(c.image), "\"${if o.has("no-trunc") { command } else { cut(command, 20) }}\"", "${since(c.created)} ago", status(s), port_list(c, s), c.name.clone()])
+        }
+    }
+    if !o.has("quiet") && (o.get("format", "").is_empty() || o.get("format", "").starts_with("table")) { table(rows) }
+    0
+}
+
+fn fits(c: Config, s: State, filter: str) -> bool fails { Bad } {
+    let f = filter.split_once("=") catch { _ => fail Bad { why: "invalid filter: $filter" } }
+    match f.before {
+        "name" => c.name.contains(f.after)
+        "id" => c.id.starts_with(f.after)
+        "status" => s.status == f.after
+        "health" => s.health == f.after
+        "label" => has_label(c.labels, f.after)
+        "ancestor" => c.image == full_name(f.after) || c.image_id.starts_with(f.after)
+        "network" => c.links.find_index({ l => l.network == f.after }) is .Some(_)
+        "volume" => c.places.find_index({ p => p.volume == f.after || p.inside == f.after }) is .Some(_)
+        "exited" => s.status == "exited" && "${s.code}" == f.after
+        _ => fail Bad { why: "invalid filter: $filter" }
+    }
+}
+
+fn has_label(labels: Vec<str>, what: str) -> bool { for l in labels { if l == what || !what.contains("=") && l.starts_with("$what=") { return true } }; false }
+
+fn list_ports(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    if words.is_empty() { fail Bad { why: "port needs a container" } }
+    let s = state(find(words[0])?.id)
+    let found = false
+    for p in s.ports {
+        if s.status != "running" { continue }
+        if words.len() > 1 {
+            if words[1] == "${p.inside}" || words[1] == "${p.inside}/tcp" { say("${p.ip}:${p.outside}"); found = true }
+        } else { say("${p.inside}/tcp -> ${p.ip}:${p.outside}") }
+    }
+    if words.len() > 1 && !found { fail Bad { why: "no public port '${words[1]}' published for ${words[0]}" } }
+    0
+}
+
+/// What runs in a container: it looks itself.
+fn top(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    if words.is_empty() { fail Bad { why: "top needs a container" } }
+    let c = find(words[0])?
+    let s = state(c.id)
+    if s.status != "running" { fail Bad { why: "container ${c.name} is not running" } }
+    let cell = cell_of(c, s.pid)?
+    let rows: Vec<Vec<str>> = [["PID", "COMMAND"]]
+    for n in list("/proc") {
+        if !std.text.is_ascii_digit(n.byte(0)) { continue }
+        let t = read_file("/proc/$n/status") catch { _ => "" }
+        if !t.contains("\nCell:\t$cell\n") { continue }
+        rows.push([n.clone(), (read_file("/proc/$n/cmdline") catch { _ => "" }).replace("\0", " ")])
+    }
+    table(rows)
+    0
+}
+
+fn inspect(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "f|format= s|size type=", false)?
+    let all: Vec<str> = []
+    for n in some(o)? {
+        let kind = o.get("type", "")
+        let c = try find(n)
+        if c is .Ok(c) && (kind.is_empty() || kind == "container") { all.push(described(c, state(c.id))); continue }
+        let i = find_image(n)?
+        if i is .Some(i) && (kind.is_empty() || kind == "image") { all.push(described_image(i)); continue }
+        fail Bad { why: "No such object: $n" }
+    }
+    show_all(all, o.get("format", ""))?
+}
+
+fn show_all(all: Vec<str>, format: str) -> i32 needs { C } fails { Bad } {
+    if format.is_empty() { say(pretty(array(all))) } else { for d in all { say(if format == "json" { d.clone() } else { fill(format, d)? }) } }
+    0
+}
+
+/// What it said, and with -f what it says from now on.
+fn logs(words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "f|follow since= until= n|tail= t|timestamps details", false)?
+    let c = find(one(o, "one container")?)?
+    let path = "${place_of(c.id)}/log"
+    let after: u64 = 0
+    let s = o.get("since", "")
+    if !s.is_empty() {
+        let t = try std.time.parse_rfc3339(s)
+        after = if t is .Ok(t) { t.ns.to_u64() } else if (s.parse_u64() ?? 0) > 1000000000 { (s.parse_u64() ?? 0) * 1000000000 } else { now() - std.num.min(time_of(s)?, now()) }
+    }
+    let tail = o.get("tail", "all")
+    let skip: u64 = 0
+    if tail != "all" {
+        let n = tail.parse_u64() catch { _ => fail Bad { why: "invalid value for --tail: $tail" } }
+        let lines: u64 = 0
+        for p in ["$path.1", path.clone()] { lines += count_lines(p, after) }
+        skip = if lines > n { lines - n } else { 0 }
+    }
+    let v = Shown { after, skip, stamps: o.has("timestamps"), tty: c.tty, begun: true }
+    // Watched from before the first look, so that nothing is missed.
+    let bell = C.inotify_init1(CLOEXEC | NONBLOCK) catch { e => fail said("watching", e) }
+    if o.has("follow") {
+        provide { std.mem.Arena } { let _ = try C.inotify_add_watch(bell, std.ffi.CStr.from_str(place_of(c.id)) catch { _ => c"/" }, 2 | 128 | 256) }
+    }
+    let k = if o.has("follow") { keeper_of(c) } else { -1 }
+    let old = open("$path.1", 0, 0) catch { _ => -1 }
+    if old >= 0 { show_log(old, mut v) }
+    close(old)
+    let f = open(path, 0, 0) catch { _ => return 0 }
+    show_log(f, mut v)
+    while k >= 0 {
+        let l: Vec<Look> = [Look { fd: bell, want: READABLE, there: 0 }, Look { fd: conn, want: READABLE, there: 0 }, Look { fd: k, want: READABLE, there: 0 }]
+        wait_for(mut l, -1)
+        if l[1].there != 0 { return 0 }
+        let b = std.bytes.Bytes.new()
+        let _ = read_some(bell, mut b, 4096)
+        if l[2].there != 0 {
+            let m = answer(k)
+            if m is .None || m is .Some(x) && x.0 == 'x' { close(k); k = -1 }
+        }
+        show_log(f, mut v)
+        // It was full, and a new one was begun.
+        if (std.sys.Fs.read_link("/proc/self/fd/$f") catch { _ => "" }).ends_with(".1") {
+            let g = open(path, 0, 0) catch { _ => -1 }
+            if g < 0 { continue }
+            close(f)
+            f = g
+            show_log(f, mut v)
+        }
+    }
+    0
+}
+
+struct Shown { after: u64, skip: u64, stamps: bool, tty: bool, begun: bool }
+
+/// Prints the records from where the file stands to its end. An unfinished one waits.
+fn show_log(f: i32, mut v: Shown) needs { C } {
+    let b = std.bytes.Bytes.new()
+    let o = std.bytes.Bytes.new()
+    let e = std.bytes.Bytes.new()
+    loop () {
+        let end = !(read_some(f, mut b, 262144) is .Some(_))
+        let at: u64 = 0
+        while b.len() - at >= 13 {
+            let r = std.bytes.Reader.new(b.view_range(at, at + 13))
+            let which = r.u8() ?? 1
+            let when = r.u64_le() ?? 0
+            let n = (r.u32_le() ?? 0).to_u64()
+            if b.len() - at - 13 < n { break }
+            if when >= v.after { if which == 2 { show_record(b.view_range(at + 13, at + 13 + n), when, mut v, mut e) } else { show_record(b.view_range(at + 13, at + 13 + n), when, mut v, mut o) } }
+            at += 13 + n
+        }
+        b.consume(at)
+        if o.len() > 0 { let _ = write_all(1, o.view_of()); o.clear() }
+        if e.len() > 0 { let _ = write_all(2, e.view_of()); e.clear() }
+        if end { break }
+        continue()
+    }
+    if b.len() > 0 { let _ = C.lseek(f, -(b.len().to_i64()), 1) catch { _ => 0 } }
+}
+
+fn show_record(d: [u8], when: u64, mut v: Shown, mut to: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let whole = end < d.len()
+        if v.skip == 0 {
+            if v.stamps && v.begun { to.push_str("${moment(when)} ") }
+            to.push_bytes(d[at..if whole { end + 1 } else { end }])
+        }
+        v.begun = whole
+        if whole && v.skip > 0 { v.skip -= 1 }
+        at = end + 1
+    }
+}
+
+fn count_lines(path: str, after: u64) -> u64 needs { C } {
+    let f = open(path, 0, 0) catch { _ => return 0 }
+    let b = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let open_line = false
+    while read_some(f, mut b, 262144) is .Some(_) {
+        let at: u64 = 0
+        while b.len() - at >= 13 {
+            let r = std.bytes.Reader.new(b.view_range(at, at + 13))
+            let _ = r.u8()
+            let when = r.u64_le() ?? 0
+            let len = (r.u32_le() ?? 0).to_u64()
+            if b.len() - at - 13 < len { break }
+            if when >= after { for x in b.view_range(at + 13, at + 13 + len) { open_line = x != '\n'; if x == '\n' { n += 1 } } }
+            at += 13 + len
+        }
+        b.consume(at)
+    }
+    close(f)
+    if open_line { n + 1 } else { n }
+}
+
+// ---- images, volumes, networks ----
+
+fn list_images(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let o = options(words, "a|all q|quiet no-trunc f|filter= format= digests", false)?
+    let rows: Vec<Vec<str>> = [["REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"]]
+    for i in images()? {
+        let id = if o.has("no-trunc") { "sha256:${i.id}" } else { short(i.id) }
+        let names = if i.names.is_empty() { ["<none>:<none>"].to_vec() } else { i.names.clone() }
+        let made = (std.time.parse_rfc3339(i.created) catch { _ => std.time.Timestamp { ns: 0 } }).ns.to_u64()
+        for n in names {
+            let s = short_name(n)
+            let at = s.rfind(":") ?? s.len()
+            let (name, tag) = if s.contains("@") { ((s.split_once("@") ?? std.text.Pair { before: "", after: "" }).before, "<none>") } else { (s[0..at].clone(), s[std.num.min(at + 1, s.len())..s.len()].clone()) }
+            if !o.rest.is_empty() && o.rest[0] != name && o.rest[0] != s { continue }
+            let format = o.get("format", "")
+            if o.has("quiet") { say(id); break }
+            if format.is_empty() || format.starts_with("table") { rows.push([name, tag, id.clone(), if made == 0 { "N/A" } else { "${since(made)} ago" }, size(i.size)]); continue }
+            let doc = object([("Repository", quoted(name)), ("Tag", quoted(tag)), ("ID", quoted(id)), ("CreatedSince", quoted("${since(made)} ago")), ("CreatedAt", quoted(i.created)), ("Size", quoted(size(i.size)))])
+            say(if format == "json" { doc } else { fill(format, doc)? })
+        }
+    }
+    if !o.has("quiet") && (o.get("format", "").is_empty() || o.get("format", "").starts_with("table")) { table(rows) }
+    0
+}
+
+fn remove_images(words: Vec<str>, conn: i32) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "f|force no-prune", false)?
+    let code: i32 = 0
+    for n in some(o)? {
+        let .Some(i) = find_image(n)? else { complain("Error: No such image: $n"); code = 1; continue }
+        let user = ""
+        for c in configs() { if c.image_id == i.id { user = c.name.clone() } }
+        if !user.is_empty() && i.names.len() < 2 && !o.has("force") {
+            complain("Error: conflict: unable to remove $n: container $user is using it (rmi -f takes its name away, its files stay while they are needed)")
+            code = 1
+            continue
+        }
+        if run_go(["rm", n.clone()], conn)? != 0 { code = 1 } else { say("Untagged: $n") }
+    }
+    code
+}
+
+fn volume_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let what = if words.is_empty() { "ls" } else { words[0].clone() }
+    let o = options([words[i].clone() for i in 1..std.num.max(words.len(), 1)], "q|quiet ${if what == "ls" || what == "list" { "f|filter=" } else { "f|force filter=" }} label= d|driver= o|opt= format= a|all", false)?
+    match what {
+        "ls" | "list" => {
+            let rows: Vec<Vec<str>> = [["DRIVER", "VOLUME NAME"]]
+            for v in volumes() { if o.has("quiet") { say(v.name) } else { rows.push(["local", v.name.clone()]) } }
+            if !o.has("quiet") { table(rows) }
+            0
+        }
+        "create" => {
+            let name = if o.rest.is_empty() { hex(random(32)?) } else { o.rest[0].clone() }
+            let _ = make_volume(name, o.all("label"), o.rest.is_empty())?
+            say(name)
+            0
+        }
+        "rm" | "remove" => {
+            let l = lock()?
+            defer close(l)
+            let code: i32 = 0
+            for n in some(o)? { code |= told(n, try remove_volume(n)) }
+            code
+        }
+        "prune" => { prune_volumes(o.has("all"))?; 0 }
+        "inspect" => {
+            let all: Vec<str> = []
+            for n in some(o)? {
+                if !good_name(n) { fail Bad { why: "get $n: no such volume" } }
+                let v = parsed<About>("${volume_path(n)}/about.json") catch { _ => fail Bad { why: "get $n: no such volume" } }
+                all.push(object([("Name", quoted(v.name)), ("Driver", quoted("local")), ("Mountpoint", quoted("${volume_path(n)}/data")), ("CreatedAt", quoted(moment(v.created))), ("Labels", labels_json(v.labels)), ("Scope", quoted("local"))]))
+            }
+            show_all(all, o.get("format", ""))?
+        }
+        _ => fail Bad { why: "there is no command \"volume $what\" here" }
+    }
+}
+
+fn remove_volume(n: str) needs { std.sys.Fs } fails { Bad } {
+    if !good_name(n) || !exists("${volume_path(n)}/about.json") { fail Bad { why: "get $n: no such volume" } }
+    for c in configs() { if c.places.find_index({ p => p.volume == n }) is .Some(_) { fail Bad { why: "remove $n: volume is in use - [${short(c.id)}]" } } }
+    delete_tree(volume_path(n))?
+}
+
+/// Volumes without a name that no container has, or all such.
+fn prune_volumes(all: bool) needs { C, std.sys.Fs } fails { Bad } {
+    let l = lock()?
+    defer close(l)
+    let used: Vec<str> = []
+    for c in configs() { for p in c.places { used.push(p.volume.clone()) } }
+    for v in volumes() { if (all || v.own) && !used.contains(v.name) { delete_tree(volume_path(v.name))?; say(v.name) } }
+}
+
+fn network_command(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let what = if words.is_empty() { "ls" } else { words[0].clone() }
+    let o = options([words[i].clone() for i in 1..std.num.max(words.len(), 1)], "q|quiet ${if what == "ls" || what == "list" { "f|filter=" } else { "f|force filter=" }} label= d|driver= o|opt= subnet= internal attachable ipv6 format=", false)?
+    let l = lock()?
+    defer close(l)
+    let all = networks()?
+    match what {
+        "ls" | "list" => {
+            let rows: Vec<Vec<str>> = [["NETWORK ID", "NAME", "DRIVER", "SCOPE"]]
+            for n in all { if o.has("quiet") { say(n.name) } else { rows.push([n.base.clone(), n.name.clone(), "bridge", "local"]) } }
+            if !o.has("quiet") { table(rows) }
+            0
+        }
+        "create" => {
+            let name = one(o, "a name")?
+            if !good_name(name) || ["bridge", "host", "none", "default"].to_vec().contains(name) { fail Bad { why: "\"$name\" is no name for a network" } }
+            if all.find_index({ n => n.name == name }) is .Some(_) { fail Bad { why: "network with name $name already exists" } }
+            let d = o.get("driver", "bridge")
+            if d != "bridge" { fail Bad { why: "networks of type $d do not exist here" } }
+            let base = ""
+            for i in 18..32u64 { let b = "172.$i"; if base.is_empty() && all.find_index({ n => n.base == b }) is .None { base = b } }
+            for i in 200..255u64 { let b = "10.$i"; if base.is_empty() && all.find_index({ n => n.base == b }) is .None { base = b } }
+            if base.is_empty() { fail Bad { why: "there are too many networks" } }
+            all.push(Network { name: name.clone(), base, labels: o.all("label") })
+            save_networks(all)?
+            say(name)
+            0
+        }
+        "rm" | "remove" => {
+            let code: i32 = 0
+            for n in some(o)? { code |= told(n, try remove_network(n)) }
+            code
+        }
+        "prune" => {
+            let used: Vec<str> = ["bridge"]
+            for c in configs() { for k in c.links { used.push(k.network.clone()) } }
+            for n in all { if !used.contains(n.name) { say(n.name) } }
+            all.retain { n => used.contains(n.name) }
+            save_networks(all)?
+            0
+        }
+        "inspect" => {
+            let docs: Vec<str> = []
+            for name in some(o)? {
+                let n = find_network(name)?
+                let inside: Vec<(str, str)> = []
+                for c in configs() { for k in c.links { if k.network == n.name { inside.push((c.id.clone(), object([("Name", quoted(c.name)), ("IPv4Address", quoted("${k.address}/16"))]))) } } }
+                docs.push(object([("Name", quoted(n.name)), ("Id", quoted(n.base)), ("Driver", quoted("bridge")), ("IPAM", object([("Config", array([object([("Subnet", quoted("${n.base}.0.0/16")), ("Gateway", quoted("${n.base}.0.1"))])]))])), ("Containers", object(inside)), ("Labels", labels_json(n.labels))]))
+            }
+            show_all(docs, o.get("format", ""))?
+        }
+        _ => fail Bad { why: "there is no command \"network $what\" here" }
+    }
+}
+
+fn remove_network(name: str) needs { std.sys.Fs } fails { Bad } {
+    if name == "bridge" { fail Bad { why: "bridge is a pre-defined network and cannot be removed" } }
+    let all = networks()?
+    if all.find_index({ n => n.name == name }) is .None { fail Bad { why: "network $name not found" } }
+    for c in configs() { if c.links.find_index({ k => k.network == name }) is .Some(_) { fail Bad { why: "network $name has active endpoints: ${c.name}" } } }
+    all.retain { n => n.name != name }
+    save_networks(all)?
+}
+
+fn prune(conn: i32) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    for c in configs() {
+        if keeper_of_running(c) { continue }
+        let l = lock()?
+        let r = try remove_container(c, false)
+        close(l)
+        if r is .Ok(_) { say(short(c.id)) }
+    }
+    let _ = network_command(["prune"])?
+    for i in images()? { if i.names.is_empty() { let _ = run_go(["rm", i.id.clone()], conn)? } }
+    run_go(["clean"], conn)?
+}
+
+fn info(words: Vec<str>) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let o = options(words, "f|format=", false)?
+    let running: u64 = 0
+    let all = configs()
+    for c in all { if state(c.id).status == "running" { running += 1 } }
+    let memory: u64 = 0
+    for l in read_file("/proc/meminfo")?.split("\n") { if l.starts_with("MemTotal:") { memory = (l.split_whitespace()[1].parse_u64() ?? 0) * 1024 } }
+    let doc = object([
+        ("Containers", "${all.len()}"), ("ContainersRunning", "$running"), ("ContainersPaused", "0"), ("ContainersStopped", "${all.len() - running}"), ("Images", "${images()?.len()}"),
+        ("Driver", quoted("volumes")), ("MemTotal", "$memory"), ("OSType", quoted("linux")), ("OperatingSystem", quoted("fridolin-os")), ("DockerRootDir", quoted(HOME)),
+    ])
+    let f = o.get("format", "")
+    say(if f.is_empty() { pretty(doc) } else if f == "json" { doc } else { fill(f, doc)? })
+    0
+}

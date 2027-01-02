@@ -32,6 +32,7 @@ if [ "$2" = 1 ]; then
 	printf '# ends at once, each time\nrun /bin/sh -c "echo I am here; exit 3"\n' >$S/short
 	printf 'run /bin/sh -c "trap : TERM; while :; do sleep 1; done"\ngrace 2\n' >$S/stubborn
 	printf 'run /usr/lib/fridolin-os/pcs\nfolder /data/pc\nneeds data\ncall /data/pc/socket\n' >$S/pc
+	cp /tests/containers.service $S/containers
 	printf 'what is this\n' >$S/wrong
 	sys load 2>&1 | grep -q 'wrong: line 1: what is "what"' || fail "a wrong file is not told"
 	rm $S/wrong
@@ -56,6 +57,7 @@ if [ "$2" = 1 ]; then
 	pgrep -f fridolin-os/pcs && fail "it is still there"
 	pc ls >/dev/null || fail "it does not wake up"
 	has "^pc .*runs" || fail "it is not there after a call"
+	python3 /tests/containers.py whole 1 || fail "containers"
 	# The address is renewed, then refused, then there is another.
 	until_ok 60 has "eth0 10.8.0.51" || fail "no new address"
 	has "eth0 10.8.0.50" && fail "the old address is still there"
@@ -63,5 +65,6 @@ if [ "$2" = 1 ]; then
 else
 	until_ok 20 page second || fail "what was written before the restart is gone"
 	has "^short .*status 3" || fail "a service is gone"
+	python3 /tests/containers.py whole 2 || fail "containers after a restart"
 fi
 sys

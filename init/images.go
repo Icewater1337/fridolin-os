@@ -66,7 +66,7 @@ type ourImage struct {
 	Health     *health  `json:"health,omitempty"`
 }
 type health struct {
-	Test     []string `json:"test"`
+	Test     []string `json:"probe"`
 	Interval int64    `json:"interval"` // these in nanoseconds
 	Timeout  int64    `json:"timeout"`
 	Start    int64    `json:"start"`

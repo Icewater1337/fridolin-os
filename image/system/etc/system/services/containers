@@ -1,0 +1,10 @@
+# Containers, as with Docker (docs/CONTAINERS.md). The command "containers" talks to this
+# service: root, and who is in the group "containers". It is only there while a container
+# runs or somebody asks.
+run    /usr/bin/containers service
+user   containers
+folder /data/containers
+needs  data network time
+grace  60
+ports  low
+call   /run/containers.socket

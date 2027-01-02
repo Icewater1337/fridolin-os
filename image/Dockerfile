@@ -15,6 +15,8 @@ RUN set -e; case "$TARGETARCH" in amd64) a=x64;; arm64) a=arm64;; esac; \
  && cd / && rm -rf /tmp/c /root/.npm
 # The user in a bucket.
 RUN groupmod -n agent node && usermod -l agent -d /home/agent -c agent node && rm -rf /home/node && install -d -o agent -g agent /home/agent
+# Whoever is in this group may use containers.
+RUN groupadd --gid 10004 containers && useradd --uid 10004 --gid 10004 --home-dir /data/containers --shell /usr/sbin/nologin containers
 
 # ---- the system: what fridolin runs besides, and its user ----
 FROM programs AS system

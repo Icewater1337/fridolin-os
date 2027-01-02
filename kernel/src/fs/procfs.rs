@@ -410,13 +410,15 @@ fn status(p: &Arc<Process>, t: &Arc<Thread>) -> String {
         'T' => "stopped",
         _ => "zombie",
     };
+    // Only those outside hear that there are cells.
+    let inside = if cell::here() == 0 && p.cell_id() != 0 { format!("Cell:\t{}\n", p.cell_id()) } else { String::new() };
     let groups: Vec<String> = c.groups.iter().map(|g| format!("{} ", cell::gid(*g))).collect();
     format!(
-        "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n{}",
         String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, p.pid, t.tid.get(), p.parent_pid(),
         cell::uid(c.uid), cell::uid(c.euid), cell::uid(c.suid), cell::uid(c.fsuid), cell::gid(c.gid), cell::gid(c.egid), cell::gid(c.sgid), cell::gid(c.fsgid), groups.concat(), p.pid, t.tid.get(), p.pgid.get(), p.sid.get(),
         n.size / 1024, n.size / 1024, n.peak * 4, n.rss * 4, n.rss * 4, n.data / 1024, (n.l.code.1 - n.l.code.0) / 1024,
-        p.threads.lock().len(), own, shared, mask, ign, cat, c.inheritable, c.permitted, c.effective, c.bounding, c.ambient, t.no_new_privs.get() as u8, t.affinity.get() & smp::all_mask(), ranges(t.affinity.get() & smp::all_mask())
+        p.threads.lock().len(), own, shared, mask, ign, cat, c.inheritable, c.permitted, c.effective, c.bounding, c.ambient, t.no_new_privs.get() as u8, t.affinity.get() & smp::all_mask(), ranges(t.affinity.get() & smp::all_mask()), inside
     )
 }
 fn limits(p: &Arc<Process>) -> String {

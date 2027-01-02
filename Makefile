@@ -95,15 +95,20 @@ out/mkimage out/vm out/check: out/%: tools/%/main.go go.mod | out
 out/init-$(ARCH): $(wildcard init/*.go init/*.html parts/*.go pc/*.go) go.mod | out
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags=-s -o $@ ./init
 
+# The program for containers, in Blood (docs/CONTAINERS.md).
+out/containers-$(ARCH)/containers: $(wildcard containers/*) | out
+	docker build --quiet --platform linux/$(ARCH) --target program --output type=local,dest=$(@D) containers > /dev/null && touch $@
+CONTAINERS = out/containers-$(ARCH)/containers
+
 # Docker only fetches and unpacks the ordinary programs.
 out/root-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target tests --output type=tar,dest=$@ image
 
 DROP = .dockerenv,etc/mtab,usr/include,usr/share/i18n,opt/yarn-v1.22.22
-WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(FIRMWARE) $(KNOWN) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride
+WHOLE = -drop $(DROP) out/system-$(ARCH).tar image/files=/ image/system=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(FIRMWARE) $(KNOWN) out/fridolin-$(ARCH)=/opt/fridolin/fridolin $(FRIDOLIN)/tools=/opt/fridolin/tools out/fride-$(ARCH)=/opt/fride/fride $(CONTAINERS)=/usr/bin/containers
 comma := ,
-$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find tests image/files -type f -not -name '*.pyc')
-	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(INSIDE) $(FIRMWARE) tests=/tests
+$(IMAGE): out/root-$(ARCH).tar out/init-$(ARCH) $(CONTAINERS) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find tests image/files image/system -type f -not -name '*.pyc')
+	out/mkimage -o $@ -drop $(DROP) out/root-$(ARCH).tar image/files=/ out/init-$(ARCH)=/sbin/init $(CONTAINERS)=/usr/bin/containers $(INSIDE) $(FIRMWARE) tests=/tests image/system/etc/system/services/containers=/tests/containers.service
 
 # The system with fridolin, built from the checkout next to this one. That
 # one is only read. FRIDOLIN names another place.
@@ -127,7 +132,7 @@ $(FRIDE_SOURCE)/version: FORCE | out
 out/fride-$(ARCH): $(FRIDE_SOURCE)/version
 	cd $(FRIDE_SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$$(cat version)" -o $(CURDIR)/$@ .
 
-$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find image/files image/system -type f)
+$(SYSTEM): out/system-$(ARCH).tar out/init-$(ARCH) $(CONTAINERS) out/fridolin-$(ARCH) out/fride-$(ARCH) out/mkimage $(INNER) $(FIRMWARE_FILES) $(shell find image/files image/system -type f)
 	out/mkimage -o $@ $(WHOLE)
 
 system: out/kernel-$(ARCH) $(SYSTEM) out/vm

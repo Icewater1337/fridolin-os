@@ -30,7 +30,8 @@ A cell ends with its first process, everything else in it too, and gives back al
 had. At most 1,023 exist at once.
 
 `/proc/cells` lists them, outside: number, first process, processes, threads, memory
-and its limit, disk, processor time, name.
+and its limit, disk, processor time, name. And `/proc/PID/status` says there in which
+one a process is, as `Cell:`.
 
 ## How a program gets in
 

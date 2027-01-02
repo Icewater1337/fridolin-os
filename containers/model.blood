@@ -1,0 +1,339 @@
+/// What is stored about images, containers, networks and volumes, and where.
+///
+///   /data/containers/images/ID.json     an image (written by init/images.go)
+///   .../c/ID/config.json                what a container shall be
+///   .../c/ID/state.json                 how it is, written by its keeper
+///   .../c/ID/log                        what it said
+///   .../c/ID/keeper                     the socket of its keeper, if it has one
+///   .../c/ID/root                       its files, while it runs
+///   .../volumes/NAME/data               a volume
+///   .../networks.json
+namespace containers
+
+const HOME: str = "/data/containers"
+/// The first number of our people outside (docs/CELLS.md): 10004 * 65536.
+const FIRST: u32 = 655622144
+/// Root's rights among people (kernel/src/proc.rs).
+const RIGHTS: u64 = 263675
+
+@derive(std.Json)
+struct Health { probe: Vec<str>, interval: u64, timeout: u64, start: u64, retries: u64 }
+
+@derive(std.Json)
+struct Image {
+    id: str, names: Vec<str>, layers: Vec<str>, size: u64, created: str, env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, dir: str,
+    user: str, stop: str, volumes: Vec<str>, ports: Vec<str>, labels: Vec<str>, health: Option<Health>,
+}
+
+/// A place inside that is something from outside: a folder, or a volume by its name.
+@derive(std.Json)
+struct Place { volume: str, outside: str, inside: str, readonly: bool, own: bool }
+
+/// A port outside that leads to one inside. 0 outside: any.
+@derive(std.Json)
+struct Port { ip: str, outside: u32, inside: u32 }
+
+/// A network it is in, and how it is called there.
+@derive(std.Json)
+struct Link { network: str, address: str, names: Vec<str> }
+
+@derive(std.Json)
+struct Config {
+    id: str, name: str, image: str, image_id: str, layer: str, created: u64, entrypoint: Vec<str>, cmd: Vec<str>, env: Vec<str>, dir: str, user: str,
+    groups: Vec<str>, host: str, tty: bool, input: bool, stop: u32, grace: u64, restart: str, tries: u64, places: Vec<Place>, temporary: Vec<str>,
+    ports: Vec<Port>, links: Vec<Link>, no_net: bool, hosts: Vec<str>, dns: Vec<str>, memory: u64, tasks: u64, shared: u64, readonly: bool, rights: u64, labels: Vec<str>,
+    remove: bool, health: Option<Health>,
+}
+
+@derive(std.Json)
+struct State {
+    /// created, running, restarting, exited
+    status: str
+    pid: i32
+    started: u64
+    ended: u64
+    code: i32
+    why: str
+    restarts: u64
+    /// It shall run, also after the system started again.
+    wanted: bool
+    health: str
+    ports: Vec<Port>
+}
+
+fn State.new() -> State {
+    State { status: "created", pid: 0, started: 0, ended: 0, code: 0, why: "", restarts: 0, wanted: false, health: "", ports: [] }
+}
+
+@derive(std.Json)
+struct Network { name: str, base: str, labels: Vec<str> }
+
+@derive(std.Json)
+struct About { name: str, created: u64, labels: Vec<str>, own: bool }
+
+// ---- files ----
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { Bad } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail said_io(path, std.sys.IoError { path: p, kind })
+        std.Malformed { .. } => fail Bad { why: "$path: this is no text" }
+    }
+}
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Bad } { std.sys.Fs.write_atomic(path, text) catch { e => fail said_io(path, e) } }
+
+fn make_dir(path: str) needs { std.sys.Fs } fails { Bad } { std.sys.Fs.make_dir_all(path) catch { e => fail said_io(path, e) } }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+fn list(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let l = std.sys.Fs.list(path) catch { _ => [] }
+    [e.name.clone() for e in l]
+}
+
+fn parsed<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Bad } {
+    let text = read_file(path)?
+    std.json.decode<T>(text) catch { e => fail Bad { why: "$path: ${e.format()}" } }
+}
+
+/// Only one at a time changes something. Ends when the file is closed.
+fn lock() -> i32 needs { C } fails { Bad } {
+    let l = open("$HOME/lock", 66, 384)?
+    let _ = C.flock(l, 2) catch { e => fail said("the lock", e) }
+    l
+}
+
+fn now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() }
+
+// ---- the disk ----
+
+/// An order to the disk's store (docs/PLAN.md). 0, or why not.
+fn store(order: str) -> i32 needs { C } fails { Bad } {
+    let f = open("/dev/store", 1, 0)?
+    let r = try C.write(f, order)
+    close(f)
+    match r { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+fn ask_store(order: str) needs { C } fails { Bad } {
+    let code = store(order)?
+    if code != 0 { fail said(order, std.os.Errno { code }) }
+}
+
+/// The disk our volumes are on, and what there is.
+fn disk() -> (str, Vec<str>) needs { std.sys.Fs } fails { Bad } {
+    let all: Vec<str> = []
+    let on = ""
+    for l in read_file("/dev/store")?.split("\n") {
+        let w = l.split_whitespace()
+        if w.len() < 2 || w[0] != "volume" && w[0] != "snapshot" { continue }
+        if w[1].ends_with(":data") { on = w[1].strip_suffix(":data") ?? "" }
+        all.push(w[1].clone())
+    }
+    if on.is_empty() { fail Bad { why: "there is no disk for data" } }
+    (on, all)
+}
+
+fn root_volume(id: str) -> str needs { std.sys.Fs } fails { Bad } {
+    let (on, _) = disk()?
+    "$on:10004.c-${short(id)}"
+}
+
+// ---- images ----
+
+fn images() -> Vec<Image> needs { std.sys.Fs } fails { Bad } {
+    let all: Vec<Image> = []
+    for n in list("$HOME/images") { if n.ends_with(".json") { all.push(parsed<Image>("$HOME/images/$n")?) } }
+    all.sort_by { a, b => b.created.cmp(a.created) }
+    all
+}
+
+/// What somebody calls an image, in full: docker.io/library/alpine:latest.
+fn full_name(name: str) -> str {
+    let n = name.clone()
+    let first = (n.split_once("/") catch { _ => std.text.Pair { before: "", after: "" } }).before
+    if !(first.contains(".") || first.contains(":") || first == "localhost") {
+        n = if n.contains("/") { "docker.io/$n" } else { "docker.io/library/$n" }
+    }
+    let parts = n.split("/")
+    let last = parts.pop() ?? ""
+    if last.contains(":") || last.contains("@") { n } else { "$n:latest" }
+}
+
+/// As people want to read it.
+fn short_name(name: str) -> str {
+    let n = name.strip_prefix("docker.io/library/") ?? (name.strip_prefix("docker.io/") ?? name.clone())
+    n
+}
+
+fn find_image(what: str) -> Option<Image> needs { std.sys.Fs } fails { Bad } {
+    let name = full_name(what)
+    let id = what.strip_prefix("sha256:") ?? what.clone()
+    let found: Option<Image> = .None
+    for i in move images()? {
+        if i.names.contains(name) { return .Some(i) }
+        if id.len() >= 4 && i.id.starts_with(id) { found = .Some(i) }
+    }
+    found
+}
+
+// ---- containers ----
+
+fn short(id: str) -> str { if id.len() > 12 { id[0..12].clone() } else { id.clone() } }
+fn place_of(id: str) -> str { "$HOME/c/${short(id)}" }
+
+fn configs() -> Vec<Config> needs { std.sys.Fs } {
+    let all: Vec<Config> = []
+    for n in list("$HOME/c") {
+        // One that is just being made or taken away has no such file.
+        let r = try parsed<Config>("$HOME/c/$n/config.json")
+        match move r { .Ok(c) => all.push(c), .Err(_) => {} }
+    }
+    all
+}
+
+/// By its name, or the beginning of its number.
+fn find(what: str) -> Config needs { std.sys.Fs } fails { Bad } {
+    let found: Vec<Config> = []
+    for c in move configs() {
+        if c.name == what || c.id == what { return c }
+        if what.len() > 0 && c.id.starts_with(what) { found.push(c) }
+    }
+    if found.len() != 1 { fail Bad { why: if found.is_empty() { "No such container: $what" } else { "more than one container begins with $what" } } }
+    found.pop() catch { _ => fail Bad { why: "No such container: $what" } }
+}
+
+fn save_config(c: Config) needs { std.sys.Fs } fails { Bad } { write_file("${place_of(c.id)}/config.json", std.json.encode(c))? }
+fn save_state(id: str, s: State) needs { std.sys.Fs } fails { Bad } { write_file("${place_of(id)}/state.json", std.json.encode(s))? }
+
+/// How it is. What the last keeper wrote is not true any more if it did not end well.
+fn state(id: str) -> State needs { C, std.sys.Fs } {
+    let s = parsed<State>("${place_of(id)}/state.json") catch { _ => State.new() }
+    if s.status == "running" || s.status == "restarting" {
+        let k = connect_to("${place_of(id)}/keeper") catch { _ => -1 }
+        if k < 0 {
+            s.status = "exited"
+            s.code = 137
+            s.pid = 0
+        }
+        close(k)
+    }
+    s
+}
+
+// ---- networks ----
+
+fn networks() -> Vec<Network> needs { std.sys.Fs } fails { Bad } {
+    let all: Vec<Network> = [Network { name: "bridge", base: "172.17", labels: [] }]
+    if exists("$HOME/networks.json") { for n in move parsed<Vec<Network>>("$HOME/networks.json")? { all.push(n) } }
+    all
+}
+
+fn save_networks(all: Vec<Network>) needs { std.sys.Fs } fails { Bad } {
+    let own = [n.clone() for n in all if n.name != "bridge"]
+    write_file("$HOME/networks.json", std.json.encode(own))?
+}
+
+fn find_network(name: str) -> Network needs { std.sys.Fs } fails { Bad } {
+    for n in move networks()? { if n.name == name || name == "default" && n.name == "bridge" { return n } }
+    fail Bad { why: "network $name not found" }
+}
+
+/// The lowest address in a network that nobody has. 0.1 is ours.
+fn free_address(n: Network) -> str needs { std.sys.Fs } fails { Bad } {
+    let taken: Vec<str> = []
+    for c in configs() { for l in c.links { if l.network == n.name { taken.push(l.address.clone()) } } }
+    for i in 2..65000u64 {
+        let a = "${n.base}.${i / 256}.${i % 256}"
+        if i % 256 != 0 && i % 256 != 255 && !taken.contains(a) { return a }
+    }
+    fail Bad { why: "network ${n.name} is full" }
+}
+
+/// Containers that share a network find each other by name: each has a list of them, which
+/// is written anew when one comes or goes. It stays the same file, because it is mounted.
+fn write_hosts() needs { C, std.sys.Fs } fails { Bad } {
+    let all = configs()
+    for c in all {
+        let t = std.text.Builder.from_str("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")
+        for l in c.links {
+            if c.no_net { continue }
+            t.push_line("${l.address}\t${c.host} ${c.name}")
+            for o in all {
+                if o.id == c.id { continue }
+                for m in o.links {
+                    if m.network == l.network { t.push_line("${m.address}\t${o.name} ${short(o.id)} ${joined(m.names, " ")}") }
+                }
+            }
+        }
+        for h in c.hosts { t.push_line(h) }
+        give_file("${place_of(c.id)}/hosts", t.finish())?
+    }
+}
+
+/// A file for the container's root, always the same one.
+fn give_file(path: str, text: str) needs { C } fails { Bad } {
+    let f = open(path, 65, 420)?
+    defer close(f)
+    let old = C.lseek(f, 0, 2) catch { _ => 0 }
+    let _ = C.lseek(f, 0, 0) catch { _ => 0 }
+    if !write_all(f, text) { fail Bad { why: "$path: the disk is full" } }
+    if old.to_u64() > text.len() { let _ = try C.ftruncate(f, text.len().to_i64()) }
+    let _ = C.fchown(f, FIRST, FIRST) catch { e => fail said(path, e) }
+    // Whoever runs in there reads it.
+    let _ = C.fchmod(f, 420) catch { e => fail said(path, e) }
+}
+
+// ---- volumes ----
+
+fn volume_path(name: str) -> str { "$HOME/volumes/$name" }
+
+/// Names come from people and from images, and become folders.
+fn good_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for b in std.bytes.of_str(name).view_of() { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-') { return false } }
+    true
+}
+
+/// True if it is new.
+fn make_volume(name: str, labels: Vec<str>, own: bool) -> bool needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    if !good_name(name) { fail Bad { why: "\"$name\" is no name for a volume" } }
+    let at = volume_path(name)
+    if exists("$at/about.json") { return false }
+    make_dir("$at/data")?
+    let d = open("$at/data", 65536, 0)?
+    defer close(d)
+    let _ = C.fchmod(d, 493) catch { e => fail said("the volume $name", e) }
+    let _ = C.fchown(d, FIRST, FIRST) catch { e => fail said("the volume $name", e) }
+    write_file("$at/about.json", std.json.encode(About { name: name.clone(), created: now(), labels: labels.clone(), own }))?
+    true
+}
+
+fn volumes() -> Vec<About> needs { std.sys.Fs } {
+    let all: Vec<About> = []
+    for n in list("$HOME/volumes") {
+        let r = try parsed<About>("$HOME/volumes/$n/about.json")
+        match move r { .Ok(a) => all.push(a), .Err(_) => {} }
+    }
+    all
+}
+
+fn delete_tree(path: str) needs { std.sys.Fs } fails { Bad } { std.sys.Fs.remove_tree(path) catch { e => fail said_io(path, e) } }
+
+fn joined(l: Vec<str>, between: str) -> str {
+    let t = ""
+    for i in 0..l.len() {
+        if i > 0 { t.push(between) }
+        t.push(l[i])
+    }
+    t
+}
+
+fn add(mut to: Vec<str>, move more: Vec<str>) { for x in move more { to.push(x) } }
+
+/// The number of a short message (c.tell).
+fn value_of(m: std.bytes.Bytes) -> u32 {
+    let v: u32 = 0
+    for i in 1..5u64 { v = v * 256 + m.byte(5 - i).to_u32() }
+    v
+}

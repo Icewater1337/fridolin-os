@@ -1,0 +1,795 @@
+/// Running a program in a container and carrying what it says to those who listen.
+///
+/// Each container that runs has a keeper: a process of ours that started it, writes down
+/// what it says, starts it again if that is wanted, and cleans up after it. Whoever wants
+/// something from a container tells its keeper, by short messages (c.tell) on a socket:
+///
+///   a BITS + files   here are my input, output, errors (bits 1, 2, 4): connect me
+///   g                go: start it. Answer: o
+///   s SIGNAL         send it that
+///   k SIGNAL         the same, and do not start it again afterwards
+///   q SECONDS        end it, by force after so long
+///   Q SECONDS        the same because the system goes off: it starts again with it
+///   w ROWS*65536+COLUMNS   the size of the terminal
+///   x CODE           (from the keeper) it ended
+///   d                (from the keeper) you let go of it with ctrl-p ctrl-q
+namespace containers
+
+/// How much may wait for somebody who does not read before the program has to wait, too.
+const MOST_WAITING: u64 = 65536
+const LOG_MOST: u64 = 10485760
+
+/// Somebody who is connected to a program.
+struct Caller {
+    conn: i32, input: i32, output: i32, errors: i32, for_output: std.bytes.Bytes, for_errors: std.bytes.Bytes, half: bool, told: bool,
+}
+
+struct Order { kind: u8, value: u32, from_conn: i32 }
+
+/// A program that runs, and those who listen.
+struct Job {
+    pid: i32, tty: bool, input: i32, output: i32, errors: i32, to_input: std.bytes.Bytes, no_more_input: bool, keep_input: bool,
+    signals: i32, door: i32, callers: Vec<Caller>, orders: Vec<Order>, log: i32, log_size: u64, log_path: str,
+}
+
+fn Job.new(signals: i32, tty: bool) -> Job {
+    Job {
+        pid: 0, tty, input: -1, output: -1, errors: -1, to_input: std.bytes.Bytes.new(), no_more_input: false, keep_input: false, signals, door: -1, callers: [],
+        orders: [], log: -1, log_size: 0, log_path: "",
+    }
+}
+
+fn Caller.new(conn: i32) -> Caller {
+    Caller { conn, input: -1, output: -1, errors: -1, for_output: std.bytes.Bytes.new(), for_errors: std.bytes.Bytes.new(), half: false, told: false }
+}
+
+/// What is to be started, and where.
+struct Start { words: Vec<str>, args: Vec<str>, env: Vec<str>, tty: bool, input: bool, uid: u32, size: u32 }
+
+fn env_of(env: Vec<str>, name: str) -> str {
+    let head = "$name="
+    for e in env { if e.starts_with(head) { return e[head.len()..e.len()].clone() } }
+    ""
+}
+
+/// Puts the caller, a new child, into its cell. Comes back only with the reason why not.
+fn go_in(s: Start) -> (i32, str) needs { C } {
+    let name = s.args[0].clone()
+    let tries: Vec<str> = []
+    let _ = C.umask(18)
+    if name.contains("/") { tries.push(name.clone()) } else {
+        for d in env_of(s.env, "PATH").split(":") { if !d.is_empty() { tries.push("$d/$name") } }
+    }
+    let why = (127i32, "$name: there is no such program in the container")
+    for t in tries {
+        let (word, e) = enter(s.words, t, s.args, s.env)
+        if word != std.u32.MAX {
+            let w = if word.to_u64() < s.words.len() { s.words[word.to_u64()].clone() } else { "?" }
+            return (125, "$w: ${e.message()}")
+        }
+        if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { continue }
+        why = (126, "$name: ${e.message()}")
+    }
+    why
+}
+
+/// Starts it and connects the job to it. Fails with why not, and with the number that a
+/// shell would say.
+fn launch(mut j: Job, s: Start) -> Option<(i32, str)> needs { C } fails { Bad } {
+    let (say_r, say_w) = pipe()?
+    let theirs: Vec<i32> = [-1, -1, -1]
+    if s.tty {
+        let m = open("/dev/ptmx", 2 | 256, 0)?
+        let zero = std.bytes.Bytes.zeroed(4)
+        let _ = C.ioctl_bytes(m, 1074025521, mut zero.slice_mut(0, 4)) catch { e => fail said("a terminal", e) }
+        let n = std.bytes.Bytes.zeroed(4)
+        let _ = C.ioctl_bytes(m, 2147767344, mut n.slice_mut(0, 4)) catch { e => fail said("a terminal", e) }
+        let t = open("/dev/pts/${n.byte(0).to_u32() + n.byte(1).to_u32() * 256}", 2 | 256, 0)?
+        resize(m, s.size)
+        let _ = C.fchown(t, FIRST + s.uid, FIRST + s.uid) catch { e => fail said("the terminal", e) }
+        theirs = [t, t, t]
+        j.input = m
+        j.output = m
+        j.errors = -1
+    } else {
+        let (or, ow) = pipe()?
+        let (er, ew) = pipe()?
+        let input = -1
+        if s.input {
+            let (ir, iw) = pipe()?
+            input = ir
+            j.input = iw
+            let _ = C.ioctl_value(iw, 21537, 0) catch { _ => 0 }
+        } else { input = open("/dev/null", 0, 0)? }
+        theirs = [input, ow, ew]
+        for f in theirs { let _ = try C.fchown(f, FIRST + s.uid, FIRST + s.uid) }
+        j.output = or
+        j.errors = er
+    }
+    let p = fork()?
+    if p == 0 {
+        let _ = C.setsid()
+        if s.tty { let _ = try C.ioctl_value(theirs[0], 21518, 0) }
+        let _ = try C.dup2(say_w, 103)
+        let _ = try C.fcntl(103, 2, 1)
+        become_plain(theirs[0], theirs[1], theirs[2])
+        let (code, why) = go_in(s)
+        let _ = write_all(103, "$code $why")
+        C.exit(code)
+    }
+    close(say_w)
+    close(theirs[0])
+    if !s.tty {
+        close(theirs[1])
+        close(theirs[2])
+    }
+    let b = std.bytes.Bytes.new()
+    while !(read_some(say_r, mut b, 4096) is .End) {}
+    close(say_r)
+    if b.len() > 0 {
+        let _ = ended(p, true)
+        let t = (b.to_str() ?? "?").split_once(" ") catch { _ => std.text.Pair { before: "125", after: "?" } }
+        hang_up(mut j)
+        return .Some(((t.before.parse_i64() ?? 125).to_i32(), t.after))
+    }
+    j.pid = p
+    j.no_more_input = false
+    .None
+}
+
+fn resize(tty: i32, size: u32) needs { C } {
+    if size == 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le((size >> 16).to_u16())
+    b.push_u16_le((size & 65535).to_u16())
+    b.push_u32_le(0)
+    let _ = try C.ioctl_bytes(tty, 21524, mut b.slice_mut(0, 8))
+}
+
+/// Lets go of the program's ends.
+fn hang_up(mut j: Job) needs { C } {
+    close(j.input)
+    if j.output != j.input { close(j.output) }
+    close(j.errors)
+    j.input = -1
+    j.output = -1
+    j.errors = -1
+    j.to_input.clear()
+}
+
+fn let_go(c: Caller) needs { C } {
+    close(c.input)
+    close(c.output)
+    close(c.errors)
+    close(c.conn)
+}
+
+/// Writes down what it said: who (1, 2), when, how much, what.
+fn write_log(mut j: Job, which: u8, what: [u8], at: u64) needs { C, std.sys.Fs } {
+    if j.log < 0 { return }
+    if j.log_size > LOG_MOST {
+        close(j.log)
+        let _ = try std.sys.Fs.rename(j.log_path, "${j.log_path}.1")
+        open_log(mut j)
+    }
+    let b = std.bytes.Bytes.with_capacity(what.len() + 13)
+    b.push_byte(which)
+    b.push_u64_le(at)
+    b.push_u32_le(what.len().to_u32())
+    b.push_bytes(what)
+    let _ = write_all(j.log, b.view_of())
+    j.log_size += b.len()
+}
+
+fn open_log(mut j: Job) needs { C } {
+    j.log = open(j.log_path, 1 | 64 | 1024, 384) catch { _ => -1 }
+    j.log_size = (C.lseek(j.log, 0, 2) catch { _ => 0 }).to_u64()
+}
+
+/// Gives a caller's file what waits for it. False if nobody reads there any more.
+fn flow(fd: i32, mut b: std.bytes.Bytes) -> bool needs { C } {
+    let n = std.num.min(b.len(), 4096)
+    let r = try C.write(fd, b.view_range(0, n))
+    match r {
+        .Ok(w) => { b.consume(w.to_u64()); true }
+        .Err(e) => e.code == std.os.EINTR || e.code == std.os.EAGAIN
+    }
+}
+
+/// One round: waits until something happens, and carries what there is. What somebody
+/// wants is in `orders` afterwards.
+fn turn(mut j: Job, ms: i64) needs { C, std.sys.Fs, std.sys.Clock } {
+    let behind = false
+    for c in j.callers { if c.for_output.len() > MOST_WAITING || c.for_errors.len() > MOST_WAITING { behind = true } }
+    let r = READABLE
+    let l: Vec<Look> = [
+        Look { fd: j.signals, want: r, there: 0 }, Look { fd: j.door, want: r, there: 0 }, Look { fd: if behind { -1 } else { j.output }, want: r, there: 0 },
+        Look { fd: if behind { -1 } else { j.errors }, want: r, there: 0 }, Look { fd: if j.to_input.is_empty() { -1 } else { j.input }, want: WRITABLE, there: 0 },
+    ]
+    let full = j.to_input.len() > MOST_WAITING
+    for c in j.callers {
+        l.push(Look { fd: c.conn, want: r, there: 0 })
+        l.push(Look { fd: if full || j.input < 0 { -1 } else { c.input }, want: r, there: 0 })
+        l.push(Look { fd: if c.for_output.is_empty() { -1 } else { c.output }, want: WRITABLE, there: 0 })
+        l.push(Look { fd: if c.for_errors.is_empty() { -1 } else { c.errors }, want: WRITABLE, there: 0 })
+    }
+    wait_for(mut l, ms)
+    // What the program says.
+    for i in 0..2u64 {
+        if l[2 + i].there == 0 { continue }
+        let b = std.bytes.Bytes.new()
+        let fd = if i == 0 { j.output } else { j.errors }
+        match read_some(fd, mut b, 32768) {
+            .Some(_) => {
+                write_log(mut j, (i + 1).to_u8(), b.view_of(), now())
+                for c in mut j.callers {
+                    if i == 0 { if c.output >= 0 { c.for_output.push_bytes(b.view_of()) } } else if c.errors >= 0 { c.for_errors.push_bytes(b.view_of()) }
+                }
+            }
+            .Nothing => {}
+            .End => if i == 0 {
+                if j.output != j.input { close(j.output) }
+                j.output = -1
+            } else {
+                close(j.errors)
+                j.errors = -1
+            }
+        }
+    }
+    if l[4].there != 0 && !flow(j.input, mut j.to_input) { j.to_input.clear() }
+    // The callers.
+    let gone: Vec<i32> = []
+    for i in 0..j.callers.len() {
+        let at = 5 + i * 4
+        if l[at + 2].there != 0 && !flow(j.callers[i].output, mut j.callers[i].for_output) {
+            close(j.callers[i].output)
+            j.callers[i].output = -1
+            j.callers[i].for_output.clear()
+        }
+        if l[at + 3].there != 0 && !flow(j.callers[i].errors, mut j.callers[i].for_errors) {
+            close(j.callers[i].errors)
+            j.callers[i].errors = -1
+            j.callers[i].for_errors.clear()
+        }
+        if l[at + 1].there != 0 && from_caller(mut j, i) {
+            let _ = tell(j.callers[i].conn, 'd', 0)
+            gone.push(j.callers[i].conn)
+        }
+        if l[at].there != 0 {
+            let files: Vec<i32> = []
+            let m = receive(j.callers[i].conn, 5, mut files)
+            if m.len() < 5 { gone.push(j.callers[i].conn) } else {
+                let v = value_of(m)
+                if m.byte(0) == 'a' { connected(mut j, i, v, files) } else { j.orders.push(Order { kind: m.byte(0), value: v, from_conn: j.callers[i].conn }) }
+            }
+        }
+    }
+    for g in gone { forget(mut j, g) }
+    if l[1].there != 0 {
+        let c = accept(j.door)
+        if c >= 0 { j.callers.push(Caller.new(c)) }
+    }
+    // Input that came to its end is passed on as such.
+    if j.no_more_input && j.to_input.is_empty() && !j.tty && j.input >= 0 {
+        close(j.input)
+        j.input = -1
+    }
+}
+
+fn forget(mut j: Job, conn: i32) needs { C } {
+    let left: Vec<Caller> = []
+    for c in move std.mem.take(mut j.callers) { if c.conn == conn { let_go(c) } else { left.push(c) } }
+    j.callers = left
+}
+
+fn connected(mut j: Job, i: u64, bits: u32, files: Vec<i32>) needs { C } {
+    let at: u64 = 0
+    if bits & 1 != 0 && at < files.len() { j.callers[i].input = files[at]; at += 1 }
+    if bits & 2 != 0 && at < files.len() { j.callers[i].output = files[at]; at += 1 }
+    if bits & 4 != 0 && at < files.len() { j.callers[i].errors = files[at]; at += 1 }
+}
+
+/// Takes what a caller types. True if it was ctrl-p ctrl-q.
+fn from_caller(mut j: Job, i: u64) -> bool needs { C } {
+    let b = std.bytes.Bytes.new()
+    match read_some(j.callers[i].input, mut b, 4096) {
+        .Some(_) => {
+            if !j.tty { j.to_input.push_bytes(b.view_of()); return false }
+            for x in b.view_of() {
+                if j.callers[i].half {
+                    j.callers[i].half = false
+                    if x == 17 { return true }
+                    j.to_input.push_byte(16)
+                }
+                if x == 16 { j.callers[i].half = true } else { j.to_input.push_byte(x) }
+            }
+        }
+        .Nothing => {}
+        .End => {
+            close(j.callers[i].input)
+            j.callers[i].input = -1
+            if !j.keep_input { j.no_more_input = true }
+        }
+    }
+    false
+}
+
+/// After its end: what it said last, and to everybody. Gives up on those who do not read.
+fn finish(mut j: Job) needs { C, std.sys.Fs, std.sys.Clock } {
+    let until = now() + 2000000000
+    while (j.output >= 0 || j.errors >= 0) && now() < until { turn(mut j, 200) }
+    hang_up(mut j)
+}
+
+fn tell_all(mut j: Job, kind: u8, value: u32) needs { C, std.sys.Fs, std.sys.Clock } {
+    // Those who do not read yet may do so as long as they like, but for nobody else.
+    loop () {
+        let waiting = false
+        for c in mut j.callers {
+            if c.for_output.is_empty() && c.for_errors.is_empty() {
+                if !c.told { let _ = tell(c.conn, kind, value) }
+                c.told = true
+            } else { waiting = true }
+        }
+        if !waiting { break }
+        turn(mut j, 1000)
+        continue()
+    }
+    for c in move std.mem.take(mut j.callers) { let_go(c) }
+}
+
+// ---- a container ----
+
+/// The people's number of a user that is meant by name or number, its group, further ones,
+/// and its home.
+struct Person { uid: u32, gid: u32, groups: Vec<u32>, home: str }
+
+/// A file of the container, which decides what is there. Never more than one of its own.
+fn from_root(id: str, name: str) -> str needs { C, std.sys.Fs } {
+    let at = "${place_of(id)}/root"
+    let s = std.sys.Fs.lstat("$at/etc") catch { _ => return "" }
+    if !(s.kind is .Dir) { return "" }
+    let f = open("$at/etc/$name", std.os.o_nofollow() | NONBLOCK, 0) catch { _ => return "" }
+    let b = std.bytes.Bytes.new()
+    while b.len() < 1000000 && read_some(f, mut b, 65536) is .Some(_) {}
+    close(f)
+    b.into_str_lossy()
+}
+
+fn person(id: str, user: str, more: Vec<str>) -> Person needs { C, std.sys.Fs } fails { Bad } {
+    let passwd = from_root(id, "passwd")
+    let group = from_root(id, "group")
+    let t = user.split_once(":") catch { _ => std.text.Pair { before: user.clone(), after: "" } }
+    let p = Person { uid: 0, gid: 0, groups: [], home: "/" }
+    let name = ""
+    if !t.before.is_empty() {
+        let number = t.before.parse_u64() catch { _ => 70000 }
+        let found = number < 65536
+        if found { p.uid = number.to_u32() }
+        for l in passwd.split("\n") {
+            let w = l.split(":")
+            if w.len() < 6 || w[0] != t.before && !(number < 65536 && w[2] == t.before) { continue }
+            p.uid = number_of(w[2])?
+            p.gid = number_of(w[3])?
+            p.home = w[5].clone()
+            name = w[0].clone()
+            found = true
+            break
+        }
+        if !found { fail Bad { why: "unable to find user ${t.before}: no matching entries in passwd file" } }
+    } else {
+        for l in passwd.split("\n") {
+            let w = l.split(":")
+            if w.len() > 5 && w[2] == "0" { p.home = w[5].clone(); name = w[0].clone(); break }
+        }
+    }
+    if !t.after.is_empty() {
+        let .Some(g) = group_of(group, t.after) else { fail Bad { why: "unable to find group ${t.after}: no matching entries in group file" } }
+        p.gid = g
+    } else {
+        for l in group.split("\n") {
+            let w = l.split(":")
+            if w.len() > 3 && !name.is_empty() && w[3].split(",").contains(name) { p.groups.push(number_of(w[2])?) }
+        }
+    }
+    for g in more {
+        let .Some(n) = group_of(group, g) else { fail Bad { why: "unable to find group $g: no matching entries in group file" } }
+        p.groups.push(n)
+    }
+    p
+}
+
+fn group_of(all: str, g: str) -> Option<u32> {
+    let n = g.parse_u64() catch { _ => 70000 }
+    if n < 65536 { return .Some(n.to_u32()) }
+    for l in all.split("\n") {
+        let w = l.split(":")
+        if w.len() > 2 && w[0] == g { return .Some(number_of(w[2]) catch { _ => return .None }) }
+    }
+    .None
+}
+
+fn number_of(s: str) -> u32 fails { Bad } {
+    let n = s.parse_u64() catch { _ => 70000 }
+    if n > 65535 { fail Bad { why: "a strange user in the image: $s" } }
+    n.to_u32()
+}
+
+fn as_person(mut words: Vec<str>, p: Person, rights: u64) {
+    add(mut words, ["uid", "${p.uid}", "gid", "${p.gid}"])
+    for g in p.groups { add(mut words, ["group", "$g"]) }
+    add(mut words, ["rights", "$rights"])
+}
+
+/// The cell of a container, word by word (docs/CELLS.md).
+fn cell(c: Config) -> Start needs { C, std.sys.Fs } fails { Bad } {
+    let at = place_of(c.id)
+    let w: Vec<str> = ["users", "name", "c-${short(c.id)}", "with-parent", "host", c.host.clone()]
+    add(mut w, [if c.readonly { "ro-bind" } else { "bind" }, "$at/root", "/", "proc", "/proc", "dev", "/dev", "tmpfs", "/dev/shm"])
+    for f in ["hosts", "hostname", "resolv.conf"] { add(mut w, ["bind", "$at/$f", "/etc/$f"]) }
+    let places = [p.clone() for p in c.places]
+    let over: Vec<(str, Option<Place>)> = []
+    for p in move places { over.push((p.inside.clone(), .Some(p))) }
+    for t in c.temporary { over.push((t.clone(), .None)) }
+    over.sort_by { a, b => a.0.cmp(b.0) }
+    for (inside, p) in move over {
+        match p {
+            .Some(p) => add(mut w, [if p.readonly { "ro-bind" } else { "bind" }, if p.volume.is_empty() { p.outside.clone() } else { "${volume_path(p.volume)}/data" }, inside])
+            .None => add(mut w, ["tmpfs", inside])
+        }
+    }
+    if c.no_net { w.push("no-net") }
+    for l in c.links { add(mut w, ["network", l.network.clone(), l.address.clone()]) }
+    if c.memory > 0 { add(mut w, ["memory", "${c.memory}"]) }
+    if c.tasks > 0 { add(mut w, ["tasks", "${c.tasks}"]) }
+    let p = person(c.id, c.user, c.groups)?
+    as_person(mut w, p, c.rights)
+    let dir = if c.dir.is_empty() { "/" } else { c.dir.clone() }
+    if dir != "/" && !c.readonly { add(mut w, ["dir", dir.clone()]) }
+    add(mut w, ["chdir", dir])
+    let args = [a.clone() for a in c.entrypoint]
+    for a in c.cmd { args.push(a.clone()) }
+    if args.is_empty() { fail Bad { why: "no command specified" } }
+    Start { words: w, args, env: environment(c, p, []), tty: c.tty, input: c.input, uid: p.uid, size: 0 }
+}
+
+/// Later ones count.
+fn environment(c: Config, p: Person, more: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=${c.host}"]
+    if c.tty { all.push("TERM=xterm") }
+    all.push("HOME=${p.home}")
+    for l in [c.env.clone(), more.clone()] {
+        for e in l {
+            let name = (e.split_once("=") catch { _ => std.text.Pair { before: e.clone(), after: "" } }).before
+            let head = "$name="
+            all.retain { x => !x.starts_with(head) }
+            all.push(e.clone())
+        }
+    }
+    all
+}
+
+/// Who calls this port outside is led to the container.
+fn lead(p: Port, to: str) -> (i32, u32) needs { C } fails { Bad } {
+    let s = C.socket(2, 1 | CLOEXEC, 0) catch { e => fail said("a socket", e) }
+    let one = std.bytes.Bytes.new()
+    one.push_u32_le(1)
+    let _ = C.setsockopt(s, 1, 2, one.view_of(), 4) catch { e => fail said("a socket", e) }
+    let a = ip_address(p.ip, p.outside)?
+    let _ = C.bind(s, a.view_of(), 16) catch { e => fail said("port ${p.ip}:${p.outside}", e) }
+    let _ = C.listen(s, 1000) catch { e => fail said("port ${p.ip}:${p.outside}", e) }
+    let t = ip_address(to, p.inside)?
+    let _ = C.setsockopt(s, 20307, 1, t.view_of(), 16) catch { e => fail said("a port into the container", e) }
+    let at = p.outside
+    if at == 0 {
+        let b = std.bytes.Bytes.zeroed(16)
+        let n: u32 = 16
+        let _ = C.getsockname(s, mut b.slice_mut(0, 16), mut n) catch { e => fail said("a socket", e) }
+        at = b.byte(2).to_u32() * 256 + b.byte(3).to_u32()
+    }
+    (s, at)
+}
+
+fn ip_address(ip: str, port: u32) -> std.bytes.Bytes fails { Bad } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(2)
+    b.push_u16_be(port.to_u16())
+    let n: u64 = 0
+    for w in (if ip.is_empty() { "0.0.0.0" } else { ip }).split(".") {
+        let x = w.parse_u64() catch { _ => 256 }
+        if x > 255 { fail Bad { why: "$ip is no address" } }
+        b.push_byte(x.to_u8())
+        n += 1
+    }
+    if n != 4 { fail Bad { why: "$ip is no address" } }
+    b.push_u64_le(0)
+    b
+}
+
+/// Everything around a container that has to be there while it runs.
+fn prepare(c: Config, mut s: State) -> Vec<i32> needs { C, std.sys.Fs } fails { Bad } {
+    let at = place_of(c.id)
+    let _ = store("unmount $at/root")?
+    ask_store("mount ${root_volume(c.id)?} $at/root")?
+    give_file("$at/hostname", "${c.host}\n")?
+    let dns = std.text.Builder.new()
+    for d in c.dns { dns.push_line("nameserver $d") }
+    give_file("$at/resolv.conf", if c.dns.is_empty() { read_file("/etc/resolv.conf") catch { _ => "" } } else { dns.finish() })?
+    let open_ports: Vec<i32> = []
+    s.ports = []
+    for p in c.ports {
+        if c.links.is_empty() { fail Bad { why: "it has no address that port ${p.inside} could lead to" } }
+        let (f, n) = lead(p, c.links[0].address)?
+        open_ports.push(f)
+        s.ports.push(Port { ip: p.ip.clone(), outside: n, inside: p.inside })
+    }
+    open_ports
+}
+
+/// The keeper itself. `ready` gets a byte when it listens, or why that did not work.
+fn keeper(c: Config, ready: i32) needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let at = place_of(c.id)
+    let _ = C.signal(SIGPIPE, 1)
+    // Only one, and it goes with it.
+    let only = open("$at/lock", 65, 384)?
+    let _ = C.flock(only, 6) catch { _ => fail Bad { why: "container ${c.name} is already running, or about to" } }
+    let s = state(c.id)
+    s.restarts = 0
+    s.ended = 0
+    let j = Job.new(signals([SIGCHLD, SIGTERM])?, c.tty)
+    let _ = try std.sys.Fs.remove("$at/keeper")
+    j.door = listen_at("$at/keeper")?
+    j.keep_input = c.input && c.tty
+    j.log_path = "$at/log"
+    open_log(mut j)
+    let ports = prepare(c, mut s)?
+    let _ = write_all(ready, "!")
+    close(ready)
+    // Until somebody says go.
+    let size: u32 = 0
+    loop () {
+        turn(mut j, 20000)
+        let go = false
+        if j.orders.is_empty() && j.callers.is_empty() { break }
+        for o in move take_orders(mut j) { match o.kind { 'g' => { go = true }, 'w' => { size = o.value }, _ => {} } }
+        if go { break }
+        continue()
+    }
+    let by_user = false
+    let by_system = false
+    let wait_ms: i64 = 100
+    let code: i32 = 0
+    loop () {
+        let began = now()
+        match launched(mut j, c, size) catch { Bad { why } => .Some((125, why)) } {
+            .Some((number, why)) => {
+                code = number
+                s.why = why.clone()
+                for x in mut j.callers { if x.errors >= 0 { x.for_errors.push_str("containers: $why\n") } else if x.output >= 0 { x.for_output.push_str("containers: $why\r\n") } }
+                break
+            }
+            .None => {}
+        }
+        s.status = "running"
+        s.pid = j.pid
+        s.started = began
+        s.wanted = true
+        s.why = ""
+        save_state(c.id, s)?
+        for x in j.callers { let _ = tell(x.conn, 'o', 0) }
+        code = watch(mut j, c, mut s, mut by_user, mut by_system)
+        finish(mut j)
+        s.pid = 0
+        s.ended = now()
+        s.code = code
+        s.health = ""
+        if s.ended - began > 10000000000 { wait_ms = 100 }
+        let again = match c.restart { "always" | "unless-stopped" => true, "on-failure" => code != 0 && (c.tries == 0 || s.restarts < c.tries), _ => false }
+        if by_user || by_system || !again { break }
+        s.status = "restarting"
+        s.restarts += 1
+        save_state(c.id, s)?
+        let until = now() + wait_ms.to_u64() * 1000000
+        while now() < until && !by_user && !by_system {
+            turn(mut j, ((until - now()) / 1000000 + 1).to_i64())
+            obey(mut j, mut by_user, mut by_system)
+        }
+        if by_user || by_system { break }
+        wait_ms = std.num.min(wait_ms * 2, 60000)
+        continue()
+    }
+    for p in ports { close(p) }
+    close(j.door)
+    j.door = -1
+    s.status = "exited"
+    s.code = code
+    if s.ended == 0 { s.ended = now() }
+    if !by_system { s.wanted = false }
+    let _ = store("unmount $at/root")?
+    if c.remove && !by_system {
+        let l = lock()?
+        let _ = try remove_container(c, true)
+        close(l)
+    } else {
+        save_state(c.id, s)?
+        let _ = try std.sys.Fs.remove("$at/keeper")
+    }
+    // Whoever hears that it ended may start it again at once.
+    close(only)
+    tell_all(mut j, 'x', code.to_u32())
+}
+
+fn launched(mut j: Job, c: Config, size: u32) -> Option<(i32, str)> needs { C, std.sys.Fs } fails { Bad } {
+    let s = cell(c)?
+    s.size = size
+    launch(mut j, s)?
+}
+
+fn take_orders(mut j: Job) -> Vec<Order> { std.mem.replace(mut j.orders, []) }
+
+/// While it does not run: only whether it still shall.
+fn obey(mut j: Job, mut by_user: bool, mut by_system: bool) needs { C } {
+    for o in move take_orders(mut j) { match o.kind { 'q' | 'k' => { by_user = true }, 'Q' => { by_system = true }, _ => {} } }
+    if signal_from(j.signals) == SIGTERM { by_system = true }
+}
+
+/// Until the program ends. How it did.
+fn watch(mut j: Job, c: Config, mut s: State, mut by_user: bool, mut by_system: bool) -> i32 needs { C, std.sys.Fs, std.sys.Clock } {
+    let kill_at: u64 = 0
+    let asked: i32 = 0
+    let next = if c.health is .Some(h) { now() + std.num.max(h.interval, 1000000000) } else { 0u64 }
+    let failures: u64 = 0
+    if c.health is .Some(_) {
+        s.health = "starting"
+        let _ = try save_state(c.id, s)
+    }
+    loop () {
+        let t = now()
+        let until: u64 = 0
+        for x in [kill_at, next] { if x > 0 && (until == 0 || x < until) { until = x } }
+        if j.orders.is_empty() { turn(mut j, if until == 0 { -1 } else if until <= t { 0 } else { ((until - t) / 1000000 + 1).to_i64() }) }
+        let sig = signal_from(j.signals)
+        while sig != 0 {
+            if sig == SIGTERM { j.orders.push(Order { kind: 'Q', value: c.grace.to_u32(), from_conn: -1 }) }
+            sig = signal_from(j.signals)
+        }
+        // Children: the program itself, or a question about its health.
+        let (p, how) = ended(-1, false)
+        while p > 0 {
+            let code = if how is .Code(x) { x } else { 0 }
+            if p == j.pid { return code }
+            if p == asked {
+                asked = 0
+                if c.health is .Some(h) {
+                    let old = s.health.clone()
+                    if code == 0 { failures = 0; s.health = "healthy" } else {
+                        failures += 1
+                        if failures >= std.num.max(h.retries, 3 * if h.retries == 0 { 1 } else { 0 }) && now() > s.started + h.start { s.health = "unhealthy" }
+                    }
+                    if s.health != old { let _ = try save_state(c.id, s) }
+                    next = now() + if h.interval == 0 { 30000000000 } else { h.interval }
+                }
+            }
+            let (p2, how2) = ended(-1, false)
+            p = p2
+            how = how2
+        }
+        if next > 0 && now() >= next {
+            next = 0
+            if c.health is .Some(h) {
+                if asked > 0 { let _ = kill(asked, SIGKILL) } else {
+                    asked = ask_health(c, j.pid, h) catch { _ => 0 }
+                    next = now() + if h.timeout == 0 { 30000000000 } else { h.timeout }
+                }
+            }
+        }
+        for o in move take_orders(mut j) {
+            match o.kind {
+                's' => { let _ = kill(j.pid, o.value.to_i32()) }
+                'k' => {
+                    by_user = true
+                    let _ = kill(j.pid, o.value.to_i32())
+                }
+                'q' | 'Q' => {
+                    if o.kind == 'q' { by_user = true } else { by_system = true }
+                    if kill_at == 0 { let _ = kill(j.pid, c.stop.to_i32()) }
+                    let k = now() + o.value.to_u64() * 1000000000
+                    if kill_at == 0 || k < kill_at { kill_at = k }
+                }
+                'w' => if j.tty { resize(j.input, o.value) }
+                _ => {}
+            }
+        }
+        if kill_at > 0 && now() >= kill_at {
+            let _ = kill(j.pid, SIGKILL)
+            kill_at = now() + 1000000000
+        }
+        continue()
+    }
+}
+
+/// Starts the question whether it is well. Its answer is how it ends.
+fn ask_health(c: Config, pid: i32, h: Health) -> i32 needs { C, std.sys.Fs } fails { Bad } {
+    let args: Vec<str> = []
+    if h.probe[0] == "CMD-SHELL" { add(mut args, ["/bin/sh", "-c"]) }
+    for i in 1..h.probe.len() { args.push(h.probe[i].clone()) }
+    let s = joining(c, pid, c.user, c.dir, [], move args)?
+    let p = fork()?
+    if p == 0 {
+        let _ = C.setsid()
+        let n = open("/dev/null", 2, 0) catch { _ => 0 }
+        become_plain(n, n, n)
+        let (code, _) = go_in(s)
+        C.exit(code)
+    }
+    p
+}
+
+/// The number of the cell that the container's first program is in.
+fn cell_of(c: Config, pid: i32) -> str needs { std.sys.Fs } fails { Bad } {
+    for l in read_file("/proc/cells")?.split("\n") {
+        let w = l.split_whitespace()
+        if w.len() > 1 && w[1] == "$pid" && w[w.len() - 1] == "c-${short(c.id)}" { return w[0].clone() }
+    }
+    fail Bad { why: "container ${c.name} is not running" }
+}
+
+/// A further program in a container that runs.
+fn joining(c: Config, pid: i32, user: str, dir: str, env: Vec<str>, move args: Vec<str>) -> Start needs { C, std.sys.Fs } fails { Bad } {
+    let w: Vec<str> = ["join", cell_of(c, pid)?]
+    let p = person(c.id, user, c.groups)?
+    as_person(mut w, p, c.rights)
+    add(mut w, ["chdir", if dir.is_empty() { "/" } else { dir.clone() }])
+    Start { words: w, args, env: environment(c, p, env), tty: false, input: false, uid: p.uid, size: 0 }
+}
+
+/// Takes away all that is left of a container. Needs the lock.
+fn remove_container(c: Config, own_volumes: bool) needs { C, std.sys.Fs } fails { Bad } {
+    let at = place_of(c.id)
+    let _ = store("unmount $at/root")?
+    let code = store("delete ${root_volume(c.id)?}")?
+    if code != 0 && code != std.os.ENOENT { fail said("its files", std.os.Errno { code }) }
+    let _ = try std.sys.Fs.remove("$at/config.json")
+    delete_tree(at)?
+    if own_volumes { for p in c.places { if p.own && !p.volume.is_empty() { delete_tree(volume_path(p.volume))? } } }
+    write_hosts()?
+}
+
+/// Starts a keeper for a container and comes back with a connection to it. It is not told to go yet.
+fn start_keeper(c: Config) -> i32 needs { C, std.sys.Fs, std.sys.Clock } fails { Bad } {
+    let (r, w) = pipe()?
+    let p = fork()?
+    if p == 0 {
+        // Once more, so that it is nobody's child.
+        let q = fork() catch { _ => 1 }
+        if q != 0 { C.exit(0) }
+        let _ = C.setsid()
+        let n = open("/dev/null", 2, 0) catch { _ => 0 }
+        let log = open("${place_of(c.id)}/trouble", 1 | 64 | 1024, 384) catch { _ => n }
+        let _ = try C.dup2(w, 103)
+        become_plain(n, log, log)
+        let _ = try C.syscall3(436, 3, 102, 0)
+        let _ = try C.syscall3(436, 104, 4294967295, 0)
+        let code: i32 = 0
+        keeper(c, 103) catch {
+            Bad { why } => {
+                let _ = write_all(103, why)
+                complain(why)
+                let _ = try std.sys.Fs.remove("${place_of(c.id)}/keeper")
+                let _ = try store("unmount ${place_of(c.id)}/root")
+                code = 1
+            }
+        }
+        C.exit(code)
+    }
+    close(w)
+    let _ = ended(p, true)
+    let b = std.bytes.Bytes.new()
+    while !(read_some(r, mut b, 4096) is .End) {}
+    close(r)
+    let t = b.into_str_lossy()
+    if t != "!" { fail Bad { why: if t.is_empty() { "its keeper ended at once" } else { t } } }
+    let k = connect_to("${place_of(c.id)}/keeper")?
+    if k < 0 { fail Bad { why: "its keeper does not answer" } }
+    k
+}

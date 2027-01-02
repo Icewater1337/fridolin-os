@@ -32,7 +32,9 @@ import (
 //	grace  20                            seconds it gets to end by itself
 //	off    yes                           not started by itself
 //	call   /data/pc/socket               a socket, handed over as number 3 (CALLED=1 says so).
-//	                                     When it ends well it starts again only when called there
+//	                                     When it ends well it starts again only when called there.
+//	                                     Its user and its group may call
+//	ports  low                           it may use the ports below 1024, which are root's
 var serviceFolders = []string{"/etc/system/services", "/data/system/services"}
 
 type service struct {
@@ -53,6 +55,7 @@ type service struct {
 type plan struct {
 	user, folder    string
 	call            string
+	low             bool
 	run, set, needs []string
 	grace           time.Duration
 	manual          bool
@@ -142,6 +145,8 @@ func read(name, file string) (*service, error) {
 			p.manual = rest == "yes"
 		case "call":
 			p.call = rest
+		case "ports":
+			p.low = rest == "low"
 		default:
 			return nil, fmt.Errorf("line %d: what is %q?", i+1, key)
 		}
@@ -268,6 +273,9 @@ func (s *service) begin() (chan int, error) {
 		uid, _ = strconv.Atoi(u.Uid)
 		gid, _ = strconv.Atoi(u.Gid)
 		attr.Credential = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+		if p.low {
+			attr.AmbientCaps = []uintptr{10} // CAP_NET_BIND_SERVICE
+		}
 	}
 	if _, err := os.Stat(p.folder); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(p.folder, 0o700); err != nil {
@@ -326,6 +334,9 @@ func doorAt(name string, uid, gid int) (*os.File, error) {
 	defer l.Close()
 	l.SetUnlinkOnClose(false)
 	if err := os.Lchown(name, uid, gid); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(name, 0o660); err != nil {
 		return nil, err
 	}
 	return l.File()

@@ -1,0 +1,244 @@
+/// Lists and descriptions, as Docker prints them.
+namespace containers
+
+/// Columns as wide as they have to be.
+fn table(rows: Vec<Vec<str>>) needs { C } {
+    let wide: Vec<u64> = []
+    for r in rows {
+        for i in 0..r.len() {
+            if i >= wide.len() { wide.push(0) }
+            wide[i] = std.num.max(wide[i], width(r[i]))
+        }
+    }
+    let t = ""
+    for r in rows {
+        for i in 0..r.len() {
+            t.push(r[i])
+            if i + 1 < r.len() { t.push(std.text.repeat(" ", wide[i] - width(r[i]) + 3)) }
+        }
+        t.push("\n")
+    }
+    out(1, t)
+}
+
+fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s).view_of() { if b & 192 != 128 { n += 1 } }
+    n
+}
+
+/// 3 minutes, About an hour.
+fn span(ns: u64) -> str {
+    let s = ns / 1000000000
+    if s < 1 { return "Less than a second" }
+    if s == 1 { return "1 second" }
+    if s < 60 { return "$s seconds" }
+    if s < 120 { return "About a minute" }
+    if s < 3600 { return "${s / 60} minutes" }
+    if s < 5400 { return "About an hour" }
+    if s < 172800 { return "${(s + 1800) / 3600} hours" }
+    if s < 1209600 { return "${s / 86400} days" }
+    if s < 5184000 { return "${s / 604800} weeks" }
+    if s < 63072000 { return "${s / 2592000} months" }
+    "${s / 31536000} years"
+}
+
+fn since(t: u64) -> str needs { std.sys.Clock } {
+    let n = now()
+    span(if n > t { n - t } else { 0 })
+}
+
+/// 13.3kB, 245MB.
+fn size(n: u64) -> str {
+    if n < 1000 { return "${n}B" }
+    let by: u64 = 1000
+    for u in ["kB", "MB", "GB"] {
+        if n < by * 1000 || u == "GB" {
+            let whole = n / by
+            return if whole >= 100 { "$whole$u" } else if whole >= 10 { "$whole.${n % by * 10 / by}$u" } else { "$whole.${n % by * 10 / by}${n % by * 100 / by % 10}$u" }
+        }
+        by *= 1000
+    }
+    "?"
+}
+
+fn moment(ns: u64) -> str {
+    if ns == 0 { return "0001-01-01T00:00:00Z" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() })
+}
+
+fn status(s: State) -> str needs { std.sys.Clock } {
+    if s.status == "running" { return "Up ${since(s.started)}${if s.health.is_empty() { "" } else if s.health == "starting" { " (health: starting)" } else { " (${s.health})" }}" }
+    if s.status == "created" { return "Created" }
+    "${if s.status == "restarting" { "Restarting" } else { "Exited" }} (${s.code}) ${since(s.ended)} ago"
+}
+
+fn port_list(c: Config, s: State) -> str {
+    let l: Vec<str> = []
+    if s.status == "running" { for p in s.ports { l.push("${p.ip}:${p.outside}->${p.inside}/tcp") } }
+    joined(l, ", ")
+}
+
+fn command_line(c: Config) -> str {
+    let l = c.entrypoint.clone()
+    add(mut l, c.cmd.clone())
+    joined(l, " ")
+}
+
+/// At most so long, as the lists show it.
+fn cut(s: str, most: u64) -> str {
+    if width(s) <= most { return s.clone() }
+    let at = most - 1
+    while !s.is_char_boundary(at) { at -= 1 }
+    "${s[0..at]}…"
+}
+
+// ---- JSON ----
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+fn object(l: Vec<(str, str)>) -> str {
+    let all = ["${quoted(x.0)}:${x.1}" for x in l]
+    "{${joined(all, ",")}}"
+}
+
+fn array(l: Vec<str>) -> str { "[${joined(l, ",")}]" }
+
+/// a=b, c=d as an object.
+fn labels_json(l: Vec<str>) -> str {
+    let all: Vec<(str, str)> = []
+    for x in l {
+        let p = x.split_once("=") catch { _ => std.text.Pair { before: x.clone(), after: "" } }
+        all.push((p.before, quoted(p.after)))
+    }
+    object(all)
+}
+
+/// A template like {{.Names}}\t{{.Label "x"}} or {{json .State}}, filled in from a document.
+fn fill(template: str, doc: str) -> str fails { Bad } {
+    let v = std.json.decode<std.json.Value>(doc) catch { _ => fail Bad { why: "a document that is none" } }
+    let t = template.replace("\\t", "\t").replace("\\n", "\n")
+    let r = ""
+    let at: u64 = 0
+    while at < t.len() {
+        let a = t.find_from("{{", at) catch { _ => t.len() }
+        r.push(t[at..a])
+        if a == t.len() { break }
+        let b = t.find_from("}}", a) catch { _ => fail Bad { why: "template parsing error: unclosed action" } }
+        r.push(term(t[a + 2..b].trim(), v)?)
+        at = b + 2
+    }
+    r
+}
+
+fn term(e: str, v: std.json.Value) -> str fails { Bad } {
+    let w = e.split_whitespace()
+    let unknown = Bad { why: "this is not understood in a template: {{$e}}" }
+    if w.len() == 2 && w[0] == "json" { return std.json.encode(reach(v, w[1]) ?? std.json.Value.Null) }
+    if w.len() == 1 && e.starts_with(".") { return plain(reach(v, e) ?? std.json.Value.Null) }
+    let name = (e.split_once("\"") catch { _ => fail unknown.clone() }).after.strip_suffix("\"") catch { _ => fail unknown.clone() }
+    if w[0] == ".Label" {
+        for l in plain(reach(v, ".Labels") ?? std.json.Value.Null).split(",") { if l.starts_with("$name=") { return l[name.len() + 1..l.len()].clone() } }
+        return ""
+    }
+    if w[0] == "index" && w.len() > 2 {
+        let o = reach(v, w[1]) ?? std.json.Value.Null
+        return plain(o.get(name) catch { _ => std.json.Value.Null })
+    }
+    fail unknown
+}
+
+fn reach(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let at = v.clone()
+    for p in path.split(".") {
+        if p.is_empty() { continue }
+        at = at.get(p) catch { _ => return .None }
+    }
+    .Some(at)
+}
+
+fn plain(v: std.json.Value) -> str {
+    let t = std.json.encode(v)
+    if t.starts_with("\"") { std.json.decode<str>(t) catch { _ => t } } else if t == "null" { "" } else { t }
+}
+
+fn row(c: Config, s: State, whole: bool) -> str needs { std.sys.Clock } {
+    let command = "\"${command_line(c)}\""
+    object([
+        ("ID", quoted(if whole { c.id.clone() } else { short(c.id) })), ("Image", quoted(short_name(c.image))), ("Command", quoted(if whole { command } else { cut(command, 20) })),
+        ("CreatedAt", quoted(moment(c.created))), ("RunningFor", quoted("${since(c.created)} ago")), ("State", quoted(s.status)), ("Status", quoted(status(s))),
+        ("Ports", quoted(port_list(c, s))), ("Names", quoted(c.name)), ("Labels", quoted(joined(c.labels, ","))), ("Mounts", quoted(joined([p.volume.clone() for p in c.places if !p.volume.is_empty()], ","))),
+        ("Networks", quoted(joined([l.network.clone() for l in c.links], ","))), ("LocalVolumes", quoted("${c.places.len()}")), ("Size", quoted("0B")),
+    ])
+}
+
+fn described(c: Config, s: State) -> str {
+    let args = c.entrypoint.clone()
+    add(mut args, c.cmd.clone())
+    let state: Vec<(str, str)> = [
+        ("Status", quoted(s.status)), ("Running", yes(s.status == "running")), ("Paused", "false"), ("Restarting", yes(s.status == "restarting")), ("Pid", "${s.pid}"),
+        ("ExitCode", "${s.code}"), ("Error", quoted(s.why)), ("StartedAt", quoted(moment(s.started))), ("FinishedAt", quoted(moment(s.ended))),
+    ]
+    if !s.health.is_empty() { state.push(("Health", object([("Status", quoted(s.health))]))) }
+    let ports: Vec<(str, str)> = []
+    for p in if s.status == "running" { s.ports.clone() } else { [] } { ports.push(("${p.inside}/tcp", array([object([("HostIp", quoted(p.ip)), ("HostPort", quoted("${p.outside}"))])]))) }
+    let bindings: Vec<(str, str)> = []
+    for p in c.ports { bindings.push(("${p.inside}/tcp", array([object([("HostIp", quoted(p.ip)), ("HostPort", quoted(if p.outside == 0 { "" } else { "${p.outside}" }))])]))) }
+    let mounts: Vec<str> = []
+    for p in c.places {
+        let v = !p.volume.is_empty()
+        mounts.push(object([
+            ("Type", quoted(if v { "volume" } else { "bind" })), ("Name", quoted(p.volume)), ("Source", quoted(if v { "${volume_path(p.volume)}/data" } else { p.outside.clone() })),
+            ("Destination", quoted(p.inside)), ("RW", yes(!p.readonly)),
+        ]))
+    }
+    let nets: Vec<(str, str)> = []
+    for l in c.links {
+        let w = l.address.split(".")
+        nets.push((l.network.clone(), object([("IPAddress", quoted(l.address)), ("Gateway", quoted("${w[0]}.${w[1]}.0.1")), ("Aliases", std.json.encode(l.names))])))
+    }
+    object([
+        ("Id", quoted(c.id)), ("Created", quoted(moment(c.created))), ("Path", quoted(if args.is_empty() { "" } else { args[0].clone() })), ("Args", std.json.encode([args[i].clone() for i in 1..args.len()])),
+        ("State", object(state)), ("Image", quoted("sha256:${c.image_id}")), ("Name", quoted("/${c.name}")), ("RestartCount", "${s.restarts}"), ("Platform", quoted("linux")),
+        ("HostConfig", object([
+            ("NetworkMode", quoted(if c.no_net { "none" } else if c.links.is_empty() { "host" } else { c.links[0].network.clone() })), ("PortBindings", object(bindings)),
+            ("RestartPolicy", object([("Name", quoted(c.restart)), ("MaximumRetryCount", "${c.tries}")])), ("AutoRemove", yes(c.remove)), ("Memory", "${c.memory}"), ("PidsLimit", "${c.tasks}"),
+            ("ReadonlyRootfs", yes(c.readonly)), ("Privileged", "false"),
+        ])),
+        ("Mounts", array(mounts)),
+        ("Config", object([
+            ("Hostname", quoted(c.host)), ("User", quoted(c.user)), ("Tty", yes(c.tty)), ("OpenStdin", yes(c.input)), ("Env", std.json.encode(c.env)), ("Cmd", std.json.encode(c.cmd)),
+            ("Image", quoted(short_name(c.image))), ("WorkingDir", quoted(c.dir)), ("Entrypoint", std.json.encode(c.entrypoint)), ("Labels", labels_json(c.labels)),
+        ])),
+        ("NetworkSettings", object([("IPAddress", quoted(if c.links.is_empty() { "" } else { c.links[0].address.clone() })), ("Ports", object(ports)), ("Networks", object(nets))])),
+    ])
+}
+
+fn described_image(i: Image) -> str {
+    object([
+        ("Id", quoted("sha256:${i.id}")), ("RepoTags", std.json.encode([short_name(n) for n in i.names])), ("Created", quoted(i.created)), ("Os", quoted("linux")), ("Size", "${i.size}"),
+        ("Config", object([
+            ("User", quoted(i.user)), ("Env", std.json.encode(i.env)), ("Cmd", std.json.encode(i.cmd)), ("WorkingDir", quoted(i.dir)), ("Entrypoint", std.json.encode(i.entrypoint)),
+            ("Labels", labels_json(i.labels)), ("ExposedPorts", object([(p.clone(), "{}") for p in i.ports])), ("Volumes", object([(v.clone(), "{}") for v in i.volumes])), ("StopSignal", quoted(i.stop)),
+        ])),
+        ("RootFS", object([("Type", quoted("layers")), ("Layers", std.json.encode(i.layers))])),
+    ])
+}
+
+/// Documents to look at: each part on a line of its own.
+fn pretty(doc: str) -> str { std.json.format_pretty(doc) ?? doc.clone() }
+
+fn yes(b: bool) -> str { if b { "true" } else { "false" } }
+
+test "templates" {
+    let d = "{\"Names\":\"web\",\"Labels\":\"a=1,com.x=y z\",\"State\":{\"Running\":true,\"Env\":[\"A=b\"]},\"Config\":{\"Labels\":{\"k.l\":\"v\"}}}"
+    assert fill("{{.Names}}\\t{{.Label \"com.x\"}}|{{.Label \"no\"}}|", d)? == "web\ty z||"
+    assert fill("{{json .State.Env}} {{.State.Running}} {{index .Config.Labels \"k.l\"}} {{ .Nope }}", d)? == "[\"A=b\"] true v "
+    assert (try { let _ = fill("{{range .X}}", d)?; false } catch { _ => true }) && (try { let _ = fill("{{.X", d)?; false } catch { _ => true })
+}
+
+test "spans and sizes" {
+    assert span(0) == "Less than a second" && span(59000000000) == "59 seconds" && span(180000000000) == "3 minutes" && span(86400000000000 * 3) == "3 days"
+    assert size(999) == "999B" && size(13300) == "13.3kB" && size(245000000) == "245MB" && size(1230000000) == "1.23GB" && size(4050000) == "4.05MB"
+    assert cut("abc", 3) == "abc" && cut("abcd", 3) == "ab…"
+}

@@ -1,0 +1,372 @@
+/// What the system offers, in our words. Everything here goes by plain numbers of open
+/// files: this program passes them on to others and to its own children, and it has one
+/// thread only.
+namespace containers
+
+/// Why something did not work, to be shown to whoever asked.
+pub struct Bad { why: str }
+
+@repr(C) @derive(Copy)
+pub struct Look { fd: i32, want: i16, there: i16 }
+
+@repr(C) @derive(Copy)
+pub struct Message { name: u64, name_len: u64, parts: u64, parts_len: u64, control: u64, control_len: u64, flags: u64 }
+
+priv shareable extern service C {
+    fn syscall3(nr: i64, ...a: u64, b: u64, c: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn enter(nr: i64, ...@ptr words: [u8], len: u64, program: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64], @ptr mut wrong: [u32]) -> i64 fails { std.os.Errno } = "syscall"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn dup2(a: i32, b: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn close(fd: i32) -> i32 = "close"
+    fn setsid() -> i32 = "setsid"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, what: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn poll(@ptr mut l: [Look], n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask"
+    fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    fn signal(n: i32, what: u64) -> u64 = "signal"
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, @ptr at: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, n: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn connect(fd: i32, @ptr at: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn accept4(fd: i32, at: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn sendmsg(fd: i32, m: Message, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, mut m: Message, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [u32], mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn fcntl(fd: i32, what: i32, ...value: u64) -> i32 fails { std.os.Errno } = "fcntl"
+    fn getsockname(fd: i32, @ptr mut at: [u8], mut len: u32) -> i32 fails { std.os.Errno } = "getsockname"
+    fn ioctl_value(fd: i32, what: u64, ...value: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_bytes(fd: i32, what: u64, ...@ptr mut value: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn lseek(fd: i32, at: i64, from_where: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn getrandom(mut into: [u8], flags: u32) -> i64 fails { std.os.Errno } = "getrandom"
+    fn prctl(what: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn getuid() -> u32 = "getuid"
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn address(@ptr mut of: [u8], @ptr same: [u8], n: u64) -> u64 = "memmove"
+    fn exit(code: i32) = "_exit"
+    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
+}
+
+const CLOEXEC: i32 = 524288
+const NONBLOCK: i32 = 2048
+const READABLE: i16 = 1
+const WRITABLE: i16 = 4
+const SIGHUP: i32 = 1
+const SIGINT: i32 = 2
+const SIGQUIT: i32 = 3
+const SIGKILL: i32 = 9
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIGCHLD: i32 = 17
+const SIGWINCH: i32 = 28
+
+priv fn keep<T>(_v: T) {}
+
+fn bad<T>(why: str) -> T fails { Bad } { fail Bad { why: why.clone() } }
+
+/// What was tried, and what the system says to it.
+fn said(what: str, e: std.os.Errno) -> Bad { Bad { why: "$what: ${e.message()}" } }
+
+fn said_io(what: str, e: std.sys.IoError) -> Bad {
+    match e.kind {
+        .NotFound => Bad { why: "$what: it is not there" }
+        .Denied => Bad { why: "$what: not allowed" }
+        .Exists => Bad { why: "$what: it is there already" }
+        .Other(code) => said(what, std.os.Errno { code })
+        _ => Bad { why: "$what: ${e.path}" }
+    }
+}
+
+fn say(text: str) needs { C } { out(1, "$text\n") }
+fn complain(text: str) needs { C } { out(2, "$text\n") }
+
+/// Writes all of it, or as much as anybody wants to have.
+fn out(fd: i32, text: str) needs { C } { let _ = write_all(fd, text) }
+
+fn write_all(fd: i32, what: [u8]) -> bool needs { C } {
+    let at: u64 = 0
+    while at < what.len() {
+        let n = C.write(fd, what[at..what.len()]) catch { e => { if e.code == std.os.EINTR { 0i64 } else { return false } } }
+        at += n.to_u64()
+    }
+    true
+}
+
+enum Got { Some { n: u64 }, Nothing, End }
+
+/// What is there now, added to the end of `into`.
+fn read_some(fd: i32, mut into: std.bytes.Bytes, most: u64) -> Got needs { C } {
+    let old = into.len()
+    into.resize(old + most, 0)
+    let r = try C.read(fd, mut into.slice_mut(old, old + most))
+    let n = match r {
+        .Ok(n) => n.to_u64()
+        .Err(_) => 0u64
+    }
+    into.truncate(old + n)
+    match r {
+        .Ok(_) => if n == 0 { .End } else { .Some(n) }
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .Nothing } else { .End }
+    }
+}
+
+fn close(fd: i32) needs { C } { if fd >= 0 { let _ = C.close(fd) } }
+
+fn open(path: str, flags: i32, mode: u32) -> i32 needs { C } fails { Bad } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { why: "a strange name" } }
+        C.open(p, flags | CLOEXEC, mode) catch { e => fail said(path, e) }
+    }
+}
+
+fn chown(path: str, uid: u32, gid: u32) needs { C } fails { Bad } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { why: "a strange name" } }
+        let _ = C.lchown(p, uid, gid) catch { e => fail said(path, e) }
+    }
+}
+
+fn pipe() -> (i32, i32) needs { C } fails { Bad } {
+    let ends: Vec<i32> = [-1, -1]
+    let _ = C.pipe2(mut ends, CLOEXEC) catch { e => fail said("a pipe", e) }
+    (ends[0], ends[1])
+}
+
+fn random(n: u64) -> std.bytes.Bytes needs { C } fails { Bad } {
+    let b = std.bytes.Bytes.zeroed(n)
+    let _ = C.getrandom(mut b.slice_mut(0, n), 0) catch { e => fail said("random numbers", e) }
+    b
+}
+
+fn hex(b: std.bytes.Bytes) -> str {
+    let t = std.text.Builder.new()
+    for x in b.view_of() { t.push_hex(x.to_u64(), 2, .Lower) }
+    t.finish()
+}
+
+// ---- waiting ----
+
+/// Waits until one of them has something, at most so many milliseconds (-1: for ever).
+fn wait_for(mut l: Vec<Look>, ms: i64) needs { C } {
+    let many = l.len()
+    let n = C.poll(mut l, many, ms.to_i32()) catch { _ => 0 }
+    if n == 0 { for i in 0..l.len() { l[i].there = 0 } }
+}
+
+/// Signals arrive at a file from now on, and nowhere else.
+fn signals(which: Vec<i32>) -> i32 needs { C } fails { Bad } {
+    let set: Vec<u64> = [0, 0]
+    for s in which { set[0] |= 1u64 << (s - 1).to_u64() }
+    let _ = C.sigprocmask(0, set, 0)
+    C.signalfd(-1, set, CLOEXEC | NONBLOCK) catch { e => fail said("signals", e) }
+}
+
+/// Which one came, or 0.
+fn signal_from(fd: i32) -> i32 needs { C } {
+    let b = std.bytes.Bytes.new()
+    if read_some(fd, mut b, 128) is .Some(_) { b.byte(0).to_i32() } else { 0 }
+}
+
+// ---- programs ----
+
+fn fork() -> i32 needs { C } fails { Bad } { C.fork() catch { e => fail said("a new process", e) } }
+
+fn kill(pid: i32, sig: i32) -> bool needs { C } { let r = try C.kill(pid, sig); r is .Ok(_) }
+
+enum Ended { Not, Code { code: i32 }, Gone }
+
+/// Whether a child ended (pid -1: any), and how: as a shell says it.
+fn ended(pid: i32, wait: bool) -> (i32, Ended) needs { C } {
+    let status: i32 = 0
+    let r = try C.waitpid(pid, mut status, if wait { 0 } else { 1 })
+    match r {
+        .Ok(p) => if p == 0 { (0, .Not) } else { (p, .Code(if status & 127 == 0 { (status >> 8) & 255 } else { 128 + (status & 127) })) }
+        .Err(e) => if e.code == std.os.EINTR { (0, .Not) } else { (0, .Gone) }
+    }
+}
+
+/// In a new child: nothing of ours stays but these three files, and signals do what they
+/// always do.
+fn become_plain(input: i32, output: i32, errors: i32) needs { C } {
+    // First out of the way of 0, 1 and 2.
+    let l: Vec<i32> = [input, output, errors]
+    for i in 0..3 {
+        let _ = try C.dup2(l[i], 100 + i.to_i32())
+    }
+    for i in 0..3 { let _ = try C.dup2(100 + i.to_i32(), i.to_i32()) }
+    close_others()
+    let none: Vec<u64> = [0, 0]
+    let _ = C.sigprocmask(2, none, 0)
+    let _ = C.signal(SIGPIPE, 0)
+}
+
+/// Everything from 3 on goes when another program takes over. Nothing is closed before:
+/// what went wrong has still to be told.
+fn close_others() needs { C } { let _ = try C.syscall3(436, 3, 4294967295, 4) }
+
+/// The system's call that makes the caller a program in a cell (kernel/src/cell.rs). Comes
+/// back only if it did not work: which word was wrong, and why.
+fn enter(spec: Vec<str>, program: str, argv: Vec<str>, env: Vec<str>) -> (u32, std.os.Errno) needs { C } {
+    provide { std.mem.Arena } {
+        let words = std.bytes.Bytes.new()
+        for s in spec {
+            words.push_str(s)
+            words.push_byte(0)
+        }
+        let wrong: Vec<u32> = [std.u32.MAX]
+        let why = try {
+            let args: Vec<u64> = []
+            for a in argv { args.push(std.ffi.CStr.from_str(a)?.as_ptr()) }
+            args.push(0)
+            let vars: Vec<u64> = []
+            for v in env { vars.push(std.ffi.CStr.from_str(v)?.as_ptr()) }
+            vars.push(0)
+            let p = std.ffi.CStr.from_str(program)?
+            let _ = C.enter(20307, words.view_of(), words.len(), p, args, vars, mut wrong)?
+            std.os.Errno { code: 0 }
+        } catch {
+            std.Malformed { .. } => std.os.Errno { code: std.os.EINVAL }
+            std.os.Errno { code } => std.os.Errno { code }
+        }
+        (wrong[0], why)
+    }
+}
+
+/// Runs an ordinary program of the system with our output. How it ended; it ends with the
+/// caller who wanted it, too.
+fn run(args: Vec<str>, conn: i32) -> i32 needs { C } fails { Bad } {
+    let sig = signals([SIGCHLD])?
+    let p = fork()?
+    if p == 0 {
+        let n = open("/dev/null", 0, 0) catch { _ => 0 }
+        become_plain(n, 1, 2)
+        provide { std.mem.Arena } {
+            let a: Vec<u64> = []
+            for x in args { a.push((std.ffi.CStr.from_str(x) catch { _ => c"?" }).as_ptr()) }
+            a.push(0)
+            let none: Vec<u64> = [0]
+            let _ = try C.execve(std.ffi.CStr.from_str(args[0]) catch { _ => c"?" }, a, none)
+        }
+        C.exit(127)
+    }
+    let code: i32 = -1
+    while code < 0 {
+        let l: Vec<Look> = [Look { fd: sig, want: READABLE, there: 0 }, Look { fd: conn, want: READABLE, there: 0 }]
+        wait_for(mut l, -1)
+        if l[1].there != 0 { let _ = kill(p, SIGTERM) }
+        let _ = signal_from(sig)
+        let (q, how) = ended(p, l[1].there != 0)
+        if q == p { code = if how is .Code(x) { x } else { 1 } }
+    }
+    close(sig)
+    code
+}
+
+// ---- sockets ----
+
+fn unix_address(path: str) -> std.bytes.Bytes fails { Bad } {
+    if path.len() > 107 { fail Bad { why: "too long for a socket: $path" } }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(1)
+    b.push_str(path)
+    b.push_byte(0)
+    b
+}
+
+fn listen_at(path: str) -> i32 needs { C } fails { Bad } {
+    let a = unix_address(path)?
+    let s = C.socket(1, 1 | CLOEXEC | NONBLOCK, 0) catch { e => fail said("a socket", e) }
+    let _ = C.bind(s, a.view_of(), a.len().to_u32()) catch { e => fail said(path, e) }
+    let _ = C.listen(s, 100) catch { e => fail said(path, e) }
+    s
+}
+
+/// -1 if nobody is there.
+fn connect_to(path: str) -> i32 needs { C } fails { Bad } {
+    let a = unix_address(path)?
+    let s = C.socket(1, 1 | CLOEXEC, 0) catch { e => fail said("a socket", e) }
+    let r = try C.connect(s, a.view_of(), a.len().to_u32())
+    if r is .Ok(_) { s } else { close(s); -1 }
+}
+
+fn accept(s: i32) -> i32 needs { C } { C.accept4(s, 0, 0, CLOEXEC) catch { _ => -1 } }
+
+/// Who is at the other end of a socket.
+fn who(s: i32) -> u32 needs { C } {
+    let v: Vec<u32> = [0, std.u32.MAX, std.u32.MAX]
+    let n: u32 = 12
+    let r = try C.getsockopt(s, 1, 17, mut v, mut n)
+    if r is .Ok(_) { v[1] } else { std.u32.MAX }
+}
+
+/// Sends bytes and, with them, open files.
+fn send(s: i32, what: [u8], files: Vec<i32>) -> bool needs { C } {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(what)
+    let n = data.len()
+    let part = std.bytes.Bytes.new()
+    part.push_u64_le(C.address(mut data.slice_mut(0, n), b"", 0))
+    part.push_u64_le(n)
+    let c = std.bytes.Bytes.new()
+    if files.len() > 0 {
+        c.push_u64_le(16 + 4 * files.len())
+        c.push_u32_le(1)
+        c.push_u32_le(1)
+        for f in files { c.push_u32_le(f.to_u32()) }
+        while c.len() % 8 != 0 { c.push_byte(0) }
+    }
+    let clen = c.len()
+    let m = Message {
+        name: 0, name_len: 0, parts: C.address(mut part.slice_mut(0, 16), b"", 0), parts_len: 1,
+        control: if clen == 0 { 0 } else { C.address(mut c.slice_mut(0, clen), b"", 0) }, control_len: clen, flags: 0,
+    }
+    let r = try C.sendmsg(s, m, 16384)
+    keep(part)
+    keep(c)
+    keep(data)
+    if r is .Ok(sent) { sent.to_u64() == n || write_all(s, what[sent.to_u64()..what.len()]) } else { false }
+}
+
+/// Up to so many bytes, and the files that came with them. Nothing: the other one is gone.
+fn receive(s: i32, most: u64, mut files: Vec<i32>) -> std.bytes.Bytes needs { C } {
+    let data = std.bytes.Bytes.zeroed(most)
+    let part = std.bytes.Bytes.new()
+    part.push_u64_le(C.address(mut data.slice_mut(0, most), b"", 0))
+    part.push_u64_le(most)
+    let c = std.bytes.Bytes.zeroed(128)
+    let m = Message { name: 0, name_len: 0, parts: C.address(mut part.slice_mut(0, 16), b"", 0), parts_len: 1, control: C.address(mut c.slice_mut(0, 128), b"", 0), control_len: 128, flags: 0 }
+    let r = try C.recvmsg(s, mut m, CLOEXEC * 2048)
+    keep(part)
+    let n = if r is .Ok(n) { n.to_u64() } else { 0u64 }
+    if m.control_len >= 16 {
+        let head = std.bytes.Reader.new(c.view_of())
+        let len = head.u64_le() ?? 0
+        let _ = head.u64_le()
+        for _ in 0..(std.num.max(len, 16) - 16) / 4 { files.push((head.u32_le() ?? 0).to_i32()) }
+    }
+    data.truncate(n)
+    data
+}
+
+/// One of the short messages that a connection carries after its first one: a letter and a
+/// number.
+fn tell(s: i32, kind: u8, value: u32) -> bool needs { C } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    b.push_u32_le(value)
+    send(s, b.view_of(), [])
+}
+
+fn sleep(ms: i64) needs { C } { let none: Vec<Look> = []; wait_for(mut none, ms) }

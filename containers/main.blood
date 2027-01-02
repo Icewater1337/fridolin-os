@@ -1,0 +1,240 @@
+/// Containers for fridolin-os (docs/CONTAINERS.md): one program, which is
+///
+///   the client     the command "containers": passes on what is asked, and the terminal
+///   the service    "containers service": listens, and starts a process for each call
+///   the keepers    one for each container that runs (keeper.blood)
+///
+/// It is written in Blood. What meets the world is in Go (init/images.go): registries and
+/// archives. What holds containers in is the kernel's (docs/CELLS.md).
+namespace containers
+
+const DOOR: str = "/run/containers.socket"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, C } {
+        let args = std.os.args()
+        try {
+            if args == ["service"] { service()?; 0 } else { client(args)? }
+        } catch { Bad { why } => { complain("containers: $why"); 125 } }
+    }
+}
+
+// ---- the service ----
+
+/// It is there while something runs or somebody asks. The system starts it again when
+/// somebody calls at its door (init/services.go).
+fn service() needs { C, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Bad } {
+    let _ = C.umask(63)
+    let _ = C.signal(SIGPIPE, 1)
+    make_dir("$HOME/c")?
+    make_dir("$HOME/volumes")?
+    let called = std.sys.Env.var("CALLED") is .Some(_)
+    let door = if called { 3 } else { listen_at(DOOR)? }
+    let sig = signals([SIGCHLD, SIGTERM])?
+    // Keepers are nobody's children: then they are ours.
+    let _ = C.prctl(36, 1, 0, 0, 0) catch { e => fail said("the keepers", e) }
+    tidy()
+    wake()
+    let quiet = true
+    loop () {
+        let l: Vec<Look> = [Look { fd: door, want: READABLE, there: 0 }, Look { fd: sig, want: READABLE, there: 0 }]
+        wait_for(mut l, if quiet { 3000 } else { -1 })
+        if l[0].there != 0 {
+            let conn = accept(door)
+            if conn >= 0 {
+                let p = fork() catch { _ => -1 }
+                if p == 0 {
+                    close(door)
+                    close(sig)
+                    serve(conn)
+                    C.exit(0)
+                }
+                close(conn)
+            }
+        }
+        if l[1].there != 0 && signal_from(sig) == SIGTERM { end_all(); break }
+        let (p, how) = ended(-1, false)
+        while p > 0 {
+            let (p2, how2) = ended(-1, false)
+            p = p2
+            how = how2
+        }
+        // Nobody is left. After a while nobody is needed.
+        let none = how is .Gone
+        if none && quiet && l[0].there == 0 && l[1].there == 0 && called { break }
+        quiet = none
+        continue()
+    }
+}
+
+/// What was being made or taken away when the power went.
+fn tidy() needs { C, std.sys.Fs } {
+    let r = try {
+        let l = lock()?
+        defer close(l)
+        let (on, all) = disk()?
+        for n in list("$HOME/c") {
+            if exists("$HOME/c/$n/config.json") { continue }
+            let _ = store("unmount $HOME/c/$n/root")?
+            let _ = store("delete $on:10004.c-$n")?
+            delete_tree("$HOME/c/$n")?
+        }
+        for v in all {
+            let n = v.strip_prefix("$on:10004.c-") catch { _ => continue }
+            if !n.contains("@") && !exists("$HOME/c/$n") { let _ = store("delete $v")? }
+        }
+    }
+    if r is .Err(e) { complain(e.why) }
+}
+
+/// Those that shall run and do not: the system was off.
+fn wake() needs { C, std.sys.Fs, std.sys.Clock } {
+    for c in configs() {
+        let s = parsed<State>("${place_of(c.id)}/state.json") catch { _ => continue }
+        if !s.wanted || keeper_of_running(c) { continue }
+        if c.remove {
+            let r = try {
+                let l = lock()?
+                defer close(l)
+                remove_container(c, true)?
+            }
+            if r is .Err(e) { complain("${c.name}: ${e.why}") }
+            continue
+        }
+        if c.restart != "always" && c.restart != "unless-stopped" { continue }
+        let r = try {
+            let k = start_keeper(c)?
+            let _ = tell(k, 'g', 0)
+            close(k)
+        }
+        if r is .Err(e) { complain("${c.name}: ${e.why}") } else { complain("${c.name} starts again") }
+    }
+}
+
+/// The system goes off: all at once, each with its time.
+fn end_all() needs { C, std.sys.Fs } {
+    let l: Vec<i32> = []
+    for c in configs() {
+        let k = keeper_of(c)
+        if k < 0 { continue }
+        let _ = tell(k, 'Q', c.grace.to_u32())
+        l.push(k)
+    }
+    for k in l { let _ = gone(k) }
+}
+
+// ---- the client ----
+
+fn client(args: Vec<str>) -> u8 needs { C, std.sys.Fs, std.sys.Env } fails { Bad } {
+    let conn = connect_to(DOOR)?
+    if conn < 0 { fail Bad { why: "the service does not answer, or you are not one of those who may use it (the group \"containers\")" } }
+    let terminal = is_terminal(0)
+    let a = Ask { args: with_own(args)?, dir: std.sys.Fs.resolve(".") catch { _ => "/" }, terminal, size: size_of_terminal() }
+    let text = std.json.encode(a)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(text.len().to_u32())
+    b.push_str(text)
+    if !send(conn, b.view_of(), [0, 1, 2]) { fail Bad { why: "the service went away" } }
+    let sig: i32 = -1
+    let was = std.bytes.Bytes.new()
+    let code: u8 = 125
+    loop () {
+        let l: Vec<Look> = [Look { fd: conn, want: READABLE, there: 0 }, Look { fd: sig, want: READABLE, there: 0 }]
+        wait_for(mut l, -1)
+        let s = if l[1].there != 0 { signal_from(sig) } else { 0 }
+        if s == SIGWINCH { let _ = tell(conn, 'w', size_of_terminal()) } else if s != 0 { let _ = tell(conn, 's', s.to_u32()) }
+        if l[0].there == 0 { continue() }
+        let files: Vec<i32> = []
+        let m = receive(conn, 5, mut files)
+        // Whoever was there is gone.
+        if m.len() < 5 { complain("containers: the connection ended"); break }
+        let v = value_of(m)
+        match m.byte(0) {
+            'x' => { code = (v & 255).to_u8(); break }
+            'd' => { code = 0; break }
+            'k' | 'r' => {
+                if m.byte(0) == 'k' && files.len() > 0 {
+                    close(conn)
+                    conn = files[0]
+                }
+                if sig < 0 { sig = signals([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH])? }
+                if v == 1 && was.is_empty() { was = raw() }
+                if v == 1 { let _ = tell(conn, 'w', size_of_terminal()) }
+            }
+            _ => {}
+        }
+        continue()
+    }
+    if !was.is_empty() { let _ = try C.ioctl_bytes(0, 21506, mut was.slice_mut(0, was.len())) }
+    code
+}
+
+fn is_terminal(fd: i32) -> bool needs { C } {
+    let b = std.bytes.Bytes.zeroed(64)
+    let r = try C.ioctl_bytes(fd, 21505, mut b.slice_mut(0, 64))
+    r is .Ok(_)
+}
+
+fn size_of_terminal() -> u32 needs { C } {
+    let b = std.bytes.Bytes.zeroed(8)
+    for fd in [0i32, 1, 2] {
+        let r = try C.ioctl_bytes(fd, 21523, mut b.slice_mut(0, 8))
+        if r is .Ok(_) { return (b.byte(0).to_u32() + b.byte(1).to_u32() * 256) << 16 | b.byte(2).to_u32() + b.byte(3).to_u32() * 256 }
+    }
+    0
+}
+
+/// Every key goes to the container as it is. How the terminal was before.
+fn raw() -> std.bytes.Bytes needs { C } {
+    let b = std.bytes.Bytes.zeroed(64)
+    let r = try C.ioctl_bytes(0, 21505, mut b.slice_mut(0, 64))
+    if r is .Err(_) { return std.bytes.Bytes.new() }
+    let was = b.clone()
+    let flags: Vec<u32> = [0, 0, 0, 0]
+    for i in 0..4u64 { for k in 0..4u64 { flags[i] |= b.byte(i * 4 + k).to_u32() << (k * 8).to_u32() } }
+    flags[0] &= ~1515u32
+    flags[1] &= ~1u32
+    flags[2] = flags[2] & ~304u32 | 48
+    flags[3] &= ~32843u32
+    for i in 0..4u64 { b.put_u32_le(i * 4, flags[i]) }
+    b.set(17 + 6, 1)
+    b.set(17 + 5, 0)
+    let _ = try C.ioctl_bytes(0, 21506, mut b.slice_mut(0, 64))
+    was
+}
+
+/// What only the client has: its environment, for -e NAME, and its files with such. Only
+/// the options are looked at, and not what belongs to the command in the container.
+fn with_own(args: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Bad } {
+    let at: u64 = if args.len() > 1 && args[0] == "container" { 1 } else { 0 }
+    if args.len() <= at || !["run", "create", "exec"].to_vec().contains(args[at]) { return args.clone() }
+    let o = options([args[i].clone() for i in at + 1..args.len()], "$OF_RUN env-file=", true)?
+    let all: Vec<str> = [args[at].clone()]
+    for g in o.given {
+        let (name, value) = (g.0.clone(), g.1.clone())
+        if name == "env-file" {
+            for l in read_file(value)?.split("\n") {
+                let t = l.trim()
+                if t.is_empty() || t.starts_with("#") { continue }
+                if with_value(t) is .Some(x) { all.push("--env=$x") }
+            }
+        } else if name == "env" {
+            if with_value(value) is .Some(x) { all.push("--env=$x") }
+        } else { all.push("--$name=$value") }
+    }
+    add(mut all, o.rest.clone())
+    all
+}
+
+fn with_value(e: str) -> Option<str> needs { std.sys.Env } {
+    if e.contains("=") { return .Some(e.clone()) }
+    if std.sys.Env.var(e) is .Some(v) { .Some("$e=$v") } else { .None }
+}
+
+test "what the client adds" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HERE", "a b")
+        assert with_own(["run", "-ite", "HERE", "-e", "X=1", "-eNOT", "--rm", "alpine", "sh", "-e", "HERE"])? == ["run", "--interactive=true", "--tty=true", "--env=HERE=a b", "--env=X=1", "--rm=true", "alpine", "sh", "-e", "HERE"]
+        assert with_own(["ps", "-a"])? == ["ps", "-a"] && with_own([])?.is_empty()
+    }
+}

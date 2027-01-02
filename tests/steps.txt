@@ -43,7 +43,13 @@ odd             60   python3 /tests/odd.py
 single          40   amd64 python3 /tests/single.py
 cells          120   python3 /tests/cells.py
 people          60   cpus=4 far disk python3 /tests/people.py
-containers      90   cpus=4 disk python3 /tests/containers.py
+containers      90   cpus=4 disk python3 /tests/containers.py fetching
+c-running       90   disk python3 /tests/containers.py running
+c-terminals     90   disk python3 /tests/containers.py terminals
+c-logs          90   disk python3 /tests/containers.py logs
+c-places        90   disk python3 /tests/containers.py places
+c-nets          90   disk python3 /tests/containers.py nets
+c-staying       90   cpus=4 disk python3 /tests/containers.py staying
 deep           120   python3 /tests/deep.py
 deep-disk      150   disk /tests/on-disk.sh python3 /tests/deep.py
 full           150   cutdisk /tests/on-disk.sh python3 /tests/full.py

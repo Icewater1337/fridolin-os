@@ -1,0 +1,278 @@
+/// The words of a command, as Docker understands them.
+namespace containers
+
+struct Options { given: Vec<(str, str)>, rest: Vec<str> }
+
+/// Takes the options of a command apart. `known` names them all: "e|env=" has a value,
+/// "d|detach" has none. With `first`, everything after the first other word belongs to that.
+fn options(words: Vec<str>, known: str, first: bool) -> Options fails { Bad } {
+    let o = Options { given: [], rest: [] }
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w == "--" || !w.starts_with("-") || w == "-" || first && !o.rest.is_empty() {
+            if w != "--" || first && !o.rest.is_empty() { o.rest.push(w) }
+            if first || words[i - 1] == "--" {
+                while i < words.len() { o.rest.push(words[i].clone()); i += 1 }
+            }
+            continue
+        }
+        if w.starts_with("--") {
+            let t = w[2..w.len()].clone()
+            let p = t.split_once("=") catch { _ => std.text.Pair { before: t.clone(), after: "" } }
+            let (name, takes) = known_as(known, p.before)?
+            if t.contains("=") { o.given.push((name, p.after)) } else if takes {
+                if i >= words.len() { fail Bad { why: "flag needs an argument: --$name" } }
+                o.given.push((name, words[i].clone()))
+                i += 1
+            } else { o.given.push((name, "true")) }
+            continue
+        }
+        // Short ones can stand together: -it, -p8080:80.
+        let at: u64 = 1
+        while at < w.len() {
+            let (name, takes) = known_as(known, w[at..at + 1])?
+            at += 1
+            if !takes {
+                o.given.push((name, "true"))
+                continue
+            }
+            if at < w.len() { o.given.push((name, w[(if w.byte(at) == '=' { at + 1 } else { at })..w.len()].clone())) } else {
+                if i >= words.len() { fail Bad { why: "flag needs an argument: -$name" } }
+                o.given.push((name, words[i].clone()))
+                i += 1
+            }
+            break
+        }
+    }
+    o
+}
+
+/// The long name of an option, and whether it has a value.
+fn known_as(known: str, name: str) -> (str, bool) fails { Bad } {
+    for k in known.split_whitespace() {
+        let takes = k.ends_with("=")
+        let names = (if takes { k.strip_suffix("=") ?? "" } else { k.clone() }).split("|")
+        if names.contains(name.clone()) { return (names[names.len() - 1].clone(), takes) }
+    }
+    fail Bad { why: "unknown flag: ${if name.len() == 1 { "-" } else { "--" }}$name" }
+}
+
+fn Options.has(o: Options, name: str) -> bool { o.get(name, "false") == "true" }
+
+/// The last one counts.
+fn Options.get(o: Options, name: str, otherwise: str) -> str {
+    let v = otherwise.clone()
+    for g in o.given { if g.0 == name { v = g.1.clone() } }
+    v
+}
+fn Options.all(o: Options, name: str) -> Vec<str> { [g.1.clone() for g in o.given if g.0 == name] }
+
+/// 512m, 2g, 1024: in bytes.
+fn bytes_of(s: str) -> u64 fails { Bad } {
+    let t = std.text.ascii_lower_str(s)
+    if t.ends_with("b") { t = t.strip_suffix("b") ?? "" }
+    let by: u64 = 1
+    for (u, n) in [("k", 1024u64), ("m", 1048576), ("g", 1073741824), ("t", 1099511627776)] { if t.ends_with(u) { by = n } }
+    if by > 1 { t = t[0..t.len() - 1].clone() }
+    let n = t.parse_u64() catch { _ => fail Bad { why: "invalid size: '$s'" } }
+    if n > 1000000000000000 / by { fail Bad { why: "invalid size: '$s'" } }
+    n * by
+}
+
+/// 1m30s, 500ms, 10: in billionths of a second. A plain number is seconds.
+fn time_of(s: str) -> u64 fails { Bad } {
+    let all: u64 = 0
+    let n: u64 = 0
+    let digits = false
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b.byte(i)
+        i += 1
+        if std.text.is_ascii_digit(x) && n < 1000000000 { n = n * 10 + (x - '0').to_u64(); digits = true; continue }
+        if !digits { fail Bad { why: "invalid duration: '$s'" } }
+        let by: u64 = 0
+        if x == 'h' { by = 3600000000000 }
+        if x == 'm' { by = 60000000000 }
+        if x == 's' { by = 1000000000 }
+        if x == 'm' && i < b.len() && b.byte(i) == 's' { by = 1000000; i += 1 }
+        if by == 0 { fail Bad { why: "invalid duration: '$s'" } }
+        all += n * by
+        n = 0
+        digits = false
+    }
+    all + if digits { n * 1000000000 } else { 0 }
+}
+
+/// SIGTERM, TERM or 15.
+fn signal_of(s: str) -> u32 fails { Bad } {
+    let n = s.parse_u64() catch { _ => 0 }
+    if n > 0 && n < 65 { return n.to_u32() }
+    let t = std.text.ascii_upper_str(s)
+    if t.starts_with("SIG") { t = t.strip_prefix("SIG") ?? "" }
+    let i: u32 = 0
+    for x in "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS".split(" ") {
+        i += 1
+        if x == t { return i }
+    }
+    if t.starts_with("RTMIN") {
+        let more = if t == "RTMIN" { 0u64 } else { (t.strip_prefix("RTMIN+") ?? "99").parse_u64() catch { _ => 99 } }
+        if more < 31 { return 34 + more.to_u32() }
+    }
+    fail Bad { why: "invalid signal: $s" }
+}
+
+/// 8080:80, 127.0.0.1:8080:80, 80, 8000-8010:9000-9010, each with /tcp.
+fn ports_of(s: str) -> Vec<Port> fails { Bad } {
+    let wrong = Bad { why: "invalid published port: $s" }
+    let t = s.split_once("/") catch { _ => std.text.Pair { before: s.clone(), after: "tcp" } }
+    if t.after == "udp" { fail Bad { why: "$s: only ports for TCP can lead into a container so far" } }
+    if t.after != "tcp" { fail wrong }
+    let w = t.before.split(":")
+    if w.len() > 3 { fail wrong }
+    let inside = range_of(w[w.len() - 1]) ?? (0, 0)
+    let any = w.len() < 2 || w[w.len() - 2].is_empty() || w[w.len() - 2] == "0"
+    let outside = if !any { range_of(w[w.len() - 2]) ?? (0, 0) } else { (0u32, inside.1 - inside.0) }
+    if inside.0 == 0 || outside.1 - outside.0 != inside.1 - inside.0 || !any && outside.0 == 0 { fail wrong }
+    let ip = if w.len() == 3 { w[0].clone() } else { "0.0.0.0" }
+    let _ = ip_address(ip, 0)?
+    let l: Vec<Port> = []
+    for i in 0..inside.1 - inside.0 + 1 { l.push(Port { ip: ip.clone(), outside: if outside.0 == 0 { 0 } else { outside.0 + i }, inside: inside.0 + i }) }
+    l
+}
+
+fn range_of(s: str) -> Option<(u32, u32)> {
+    let t = s.split_once("-") catch { _ => std.text.Pair { before: s.clone(), after: s.clone() } }
+    let a = t.before.parse_u64() catch { _ => 0 }
+    let b = t.after.parse_u64() catch { _ => 0 }
+    if a == 0 || b < a || b > 65535 { .None } else { .Some((a.to_u32(), b.to_u32())) }
+}
+
+/// A folder by whatever somebody writes, from where they are.
+fn path_from(dir: str, p: str) -> str {
+    let all = if p.starts_with("/") { p.clone() } else { "$dir/$p" }
+    let l: Vec<str> = []
+    for w in all.split("/") {
+        if w == ".." { let _ = try l.pop() } else if w != "." && !w.is_empty() { l.push(w.clone()) }
+    }
+    "/${joined(l, "/")}"
+}
+
+/// name:/inside, /outside:/inside:ro, /inside.
+fn place(s: str, dir: str) -> Place fails { Bad } {
+    let w = s.split(":")
+    let wrong = Bad { why: "invalid volume specification: '$s'" }
+    if w.len() > 3 { fail wrong }
+    let inside = if w.len() == 1 { w[0].clone() } else { w[1].clone() }
+    if !inside.starts_with("/") { fail Bad { why: "invalid mount path: '$inside' mount path must be absolute" } }
+    inside = path_from("/", inside)
+    if inside == "/" { fail Bad { why: "invalid specification: destination can't be '/'" } }
+    let readonly = false
+    if w.len() == 3 { for m in w[2].split(",") { if m == "ro" { readonly = true } else if !"rw z Z cached delegated consistent nocopy".split(" ").contains(m) { fail wrong } } }
+    if w.len() == 1 { return Place { volume: "", outside: "", inside, readonly, own: true } }
+    if w[0].starts_with("/") || w[0].starts_with(".") || w[0].starts_with("~") { return Place { volume: "", outside: path_from(dir, w[0]), inside, readonly, own: false } }
+    if !good_name(w[0]) { fail wrong }
+    Place { volume: w[0].clone(), outside: "", inside, readonly, own: false }
+}
+
+/// type=volume,source=name,target=/inside,readonly
+fn mount(s: str, dir: str) -> (Place, bool) fails { Bad } {
+    let p = Place { volume: "", outside: "", inside: "", readonly: false, own: false }
+    let kind = "volume"
+    let from_where = ""
+    for w in s.split(",") {
+        let t = w.split_once("=") catch { _ => std.text.Pair { before: w.clone(), after: "true" } }
+        match t.before {
+            "type" => { kind = t.after },
+            "source" | "src" => { from_where = t.after },
+            "target" | "dst" | "destination" => { p.inside = path_from("/", t.after) },
+            "readonly" | "ro" => { p.readonly = t.after == "true" || t.after == "1" },
+            "consistency" | "bind-propagation" | "tmpfs-size" | "tmpfs-mode" | "volume-nocopy" => {},
+            _ => fail Bad { why: "invalid argument \"$s\" for \"--mount\" flag: unknown option ${t.before}" },
+        }
+    }
+    if p.inside.is_empty() || p.inside == "/" { fail Bad { why: "invalid argument \"$s\" for \"--mount\" flag: target is required" } }
+    if kind == "tmpfs" { return (p, true) }
+    if kind == "bind" {
+        if from_where.is_empty() { fail Bad { why: "invalid argument \"$s\" for \"--mount\" flag: source is required" } }
+        p.outside = path_from(dir, from_where)
+    } else if kind == "volume" {
+        p.own = from_where.is_empty()
+        if !p.own && !good_name(from_where) { fail Bad { why: "\"$from_where\" is no name for a volume" } }
+        p.volume = from_where
+    } else { fail Bad { why: "mounts of type $kind do not exist here" } }
+    (p, false)
+}
+
+const ALL_RIGHTS: str = "CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE NET_BIND_SERVICE NET_BROADCAST NET_ADMIN NET_RAW IPC_LOCK IPC_OWNER SYS_MODULE SYS_RAWIO SYS_CHROOT"
+
+/// Root's rights in there, with some taken away or given back. More than usual there are none.
+fn rights(dropped: Vec<str>, added: Vec<str>) -> u64 {
+    let r = RIGHTS
+    for d in dropped { if std.text.ascii_upper_str(d) == "ALL" { r = 0 } else { r &= ~right(d) } }
+    for a in added { r |= if std.text.ascii_upper_str(a) == "ALL" { RIGHTS } else { right(a) & RIGHTS } }
+    r
+}
+
+fn right(name: str) -> u64 {
+    let t = std.text.ascii_upper_str(name)
+    let n = t.strip_prefix("CAP_") ?? t.clone()
+    let i: u64 = 0
+    for x in ALL_RIGHTS.split(" ") {
+        if x == n { return 1u64 << i }
+        i += 1
+    }
+    0
+}
+
+test "options as docker takes them" {
+    let o = options(["-it", "--rm", "-p8080:80", "-e", "A=b c", "--name=x", "--env", "B", "alpine", "sh", "-c", "--rm"], "i|interactive t|tty rm p|publish= e|env= name= d|detach", true)?
+    assert o.has("interactive") && o.has("tty") && o.has("rm") && !o.has("detach")
+    assert o.get("publish", "") == "8080:80" && o.get("name", "") == "x" && o.all("env") == ["A=b c", "B"]
+    assert o.rest == ["alpine", "sh", "-c", "--rm"]
+    let p = options(["a", "-f", "b"], "f|force", false)?
+    assert p.has("force") && p.rest == ["a", "b"]
+    assert (try { let _ = options(["--nope"], "f|force", false)?; false } catch { _ => true })
+    assert (try { let _ = options(["--name"], "name=", false)?; false } catch { _ => true })
+    let q = options(["--rm=false", "x"], "rm", true)?
+    assert !q.has("rm")
+}
+
+test "numbers with units" {
+    assert bytes_of("512m")? == 536870912 && bytes_of("2GB")? == 2147483648 && bytes_of("10")? == 10
+    assert (try { let _ = bytes_of("x")?; false } catch { _ => true }) && (try { let _ = bytes_of("99999999t")?; false } catch { _ => true })
+    assert time_of("1m30s")? == 90000000000 && time_of("500ms")? == 500000000 && time_of("7")? == 7000000000
+    assert (try { let _ = time_of("3x")?; false } catch { _ => true }) && (try { let _ = time_of("s")?; false } catch { _ => true })
+    assert signal_of("SIGTERM")? == 15 && signal_of("kill")? == 9 && signal_of("3")? == 3 && signal_of("RTMIN+3")? == 37 && (try { let _ = signal_of("X")?; false } catch { _ => true })
+}
+
+test "ports outside and inside" {
+    let p = ports_of("127.0.0.1:8080:80/tcp")?
+    assert p.len() == 1 && p[0].ip == "127.0.0.1" && p[0].outside == 8080 && p[0].inside == 80
+    let q = ports_of("8000-8002:9000-9002")?
+    assert q.len() == 3 && q[2].outside == 8002 && q[2].inside == 9002 && q[0].ip == "0.0.0.0"
+    assert ports_of("80")?[0].outside == 0 && ports_of("1.2.3.4:0:80")?[0].outside == 0
+    for x in ["", "a", "1:2:3:4", "80:", "1-3:1-2", "70000:80", "300.1.1.1:1:1", "1:1/sctp", "1:1/udp"] { assert (try { let _ = ports_of(x)?; false } catch { _ => true }) }
+}
+
+test "places inside" {
+    let p = place("./a/../b:/x:ro", "/home/me")?
+    assert p.outside == "/home/me/b" && p.inside == "/x" && p.readonly && !p.own
+    assert place("data:/x/", "/")?.volume == "data" && place("data:/x/", "/")?.inside == "/x" && place("/x", "/")?.own
+    for x in ["a:b", "a:/", "../x:/y:zz", "a b:/x", "a:/b:/c:/d", ""] { assert (try { let _ = place(x, "/")?; false } catch { _ => true }) }
+    let (m, t) = mount("type=bind,src=/a,dst=/b,readonly", "/")?
+    assert !t && m.outside == "/a" && m.inside == "/b" && m.readonly
+    assert mount("type=tmpfs,target=/t", "/")?.1
+    for x in ["type=bind,dst=/b", "type=volume", "type=npipe,src=a,dst=/b", "a=b,dst=/x"] { assert (try { let _ = mount(x, "/")?; false } catch { _ => true }) }
+}
+
+test "what root may" {
+    assert rights([], []) == RIGHTS && rights(["ALL"], []) == 0 && rights(["all"], ["NET_BIND_SERVICE"]) == 1024 && rights(["CAP_CHOWN"], ["SYS_ADMIN"]) == RIGHTS - 1
+}
+
+test "names of images" {
+    assert full_name("alpine") == "docker.io/library/alpine:latest" && full_name("a/b:1") == "docker.io/a/b:1" && full_name("localhost:5000/a") == "localhost:5000/a:latest"
+    assert full_name("ghcr.io/a/b@sha256:12") == "ghcr.io/a/b@sha256:12" && short_name("docker.io/library/alpine:latest") == "alpine:latest" && short_name("docker.io/a/b:1") == "a/b:1" && short_name("x.y/a:1") == "x.y/a:1"
+}
