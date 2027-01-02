@@ -24,6 +24,7 @@ store           90   disk python3 /tests/store.py 30
 cuts           @CUTTIME@ cutdisk kernel:trim=0 python3 /tests/cuts.py @CUTS@
 ends            60   cpus=4 disk python3 /tests/ends.py
 volumes        150   cutdisk kernel:trim=0 python3 /tests/volumes.py 30
+shown           60   disk python3 /tests/shown.py
 pieces         150   disk kernel:trim=0 python3 /tests/pieces.py 30
 killed         150   cpus=4 disk python3 /tests/killed.py 30
 damage         150   cutdisk python3 /tests/damage.py 60

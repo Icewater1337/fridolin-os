@@ -232,7 +232,28 @@ impl Spot {
 /// The mounts everybody outside of cells sees.
 pub static MOUNTS: Mutex<Vec<Arc<Mount>>> = Mutex::new(Vec::new());
 pub fn mount(at: &Spot, root: Arc<Dentry>) {
-    let m = Mount::new(root, 0, false, true);
+    put(at, Mount::new(root, 0, false, true));
+}
+/// Shows something that is in the tree at a second place too, where it cannot be changed.
+pub fn show(from: &Spot, at: &Spot) -> Res<()> {
+    if from.is_dir() != at.is_dir() {
+        return Err(ENOTDIR);
+    }
+    if at.mnt.cell != 0 || from.d.place.lock().0.is_none() {
+        return Err(EINVAL); // whole file systems are mounted
+    }
+    put(at, Mount::new(from.d.clone(), 0, true, false));
+    Ok(())
+}
+/// And no longer. Files that are open stay usable, and the other place as it is.
+pub fn hide(at: &Spot) -> Res<()> {
+    if !at.is_root() || at.d.place.lock().0.is_none() || !at.mnt.detach() {
+        return Err(EINVAL);
+    }
+    take_out(&at.mnt);
+    Ok(())
+}
+fn put(at: &Spot, m: Arc<Mount>) {
     let (dir, name) = match (at.is_root(), at.mnt.on()) {
         (true, Some(on)) => on,
         _ => {
@@ -248,6 +269,11 @@ pub fn unmount(m: &Arc<Mount>) -> Res<()> {
     if !m.detach() {
         return Err(EINVAL);
     }
+    take_out(m);
+    forget_below(&m.root);
+    Ok(())
+}
+fn take_out(m: &Arc<Mount>) {
     let gone: Vec<_> = {
         let mut l = MOUNTS.lock();
         let (mine, rest) = core::mem::take(&mut *l).into_iter().partition(|x| Arc::ptr_eq(x, m));
@@ -255,8 +281,6 @@ pub fn unmount(m: &Arc<Mount>) -> Res<()> {
         mine
     };
     drop(gone);
-    forget_below(&m.root);
-    Ok(())
 }
 /// A file system is no longer seen anywhere. What is remembered below holds what
 /// is above it and the other way round, so it would stay in memory for ever.

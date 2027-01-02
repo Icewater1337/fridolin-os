@@ -10,6 +10,8 @@
 //!   delete vda:NAME
 //!   mount vda:NAME /place
 //!   unmount /place
+//!   show /folder /place     the folder is at the second place too, only to be read
+//!   hide /place
 //!   check vda [data]        compare everything with everything
 //!   unlock vda BLOCK KEY    what is encrypted from that block on becomes the disk
 //!                           vda-clear; the key are 64 bytes, as 128 letters
@@ -156,6 +158,8 @@ fn run(line: &str) -> Res<()> {
             vol.store.mounted.lock().retain(|m| !Arc::ptr_eq(m, &vol));
             Ok(())
         }
+        ["show", from, place] => show(&at(from)?, &at(place)?),
+        ["hide", place] => hide(&at(place)?),
         ["check", d] => store(d)?.check(false).map(|_| ()),
         ["check", d, "data"] => store(d)?.check(true).map(|_| ()),
         _ => Err(EINVAL),
