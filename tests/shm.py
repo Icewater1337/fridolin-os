@@ -55,13 +55,14 @@ def leaves(): at(j); ctl(j, 0); assert stat(j)["nattch"] == 1
 j = get(0, 1 << 20); assert child(leaves) == 0; no((errno.EINVAL, errno.EIDRM), stat, j); no(errno.EINVAL, ctl, 1 << 30, 2, None)
 # What /proc says about memory of one's own, which children share until somebody writes.
 import mmap
-m = mmap.mmap(-1, 3 * PAGE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS); m[:] = b"x" * 3 * PAGE; place = ctypes.addressof(ctypes.c_char.from_buffer(m))
+m = mmap.mmap(-1, 5 * PAGE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS); m[:] = b"x" * 5 * PAGE; place = ctypes.addressof(ctypes.c_char.from_buffer(m)) + PAGE
+for x in (place - PAGE, place + 3 * PAGE): assert C.mprotect(ctypes.c_void_p(x), ctypes.c_size_t(PAGE), 0) == 0 # so that Python's own memory beside it does not count
 def dirty():
     for part in open("/proc/self/smaps").read().split("VmFlags"):
         for l in part.split("\n"):
             if "-" in l[:20] and " " in l and all(c in "0123456789abcdef-" for c in l.split()[0]) and int(l.split("-")[0], 16) <= place < int(l.split("-")[1].split()[0], 16): return [int(part.split(f"{w}_Dirty:")[1].split()[0]) for w in ("Shared", "Private")]
-was = dirty(); assert was[1] >= 12, was
-def shares(): a = dirty(); m[0:1] = b"y"; b = dirty(); assert a[0] >= 12 and b[0] == a[0] - 4 and b[1] == a[1] + 4, (a, b)
+was = dirty(); assert was == [0, 12], was
+def shares(): a = dirty(); ctypes.memset(place, 1, 1); b = dirty(); assert (a, b) == ([12, 0], [8, 4]), (a, b)
 assert child(shares) == 0
 if os.path.exists("/proc/cells"):
     # Each cell has its own, and nothing of them stays.
