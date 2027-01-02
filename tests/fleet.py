@@ -1,7 +1,7 @@
 # What the tests with several machines share (node.py, move.py): a Tailscale network of
 # our own on the computer (tests/tailnet), the fake AI, and machines that are switched
 # on, stand still and lose their plug. Nothing of it goes to anybody outside.
-import http.client, http.server, os, re, signal, socket, subprocess, sys, threading, time
+import http.client, http.server, os, re, signal, socket, subprocess, sys, threading, time, traceback
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
 NAME = os.path.basename(sys.argv[0])[:-3]; arch = sys.argv[1]; slow = 1 if arch == "arm64" else 6 # emulated on the Mac
 folder = os.environ.get("FOLDER", f"out/{NAME}-{arch}"); image = os.environ.get("IMAGE", f"out/system-{arch}.img"); os.makedirs(folder, exist_ok=True)
@@ -23,6 +23,8 @@ def end(why=""):
         print(NAME.upper(), "FAIL", why)
     sys.stdout.flush(); os._exit(bool(why))
 signal.signal(signal.SIGTERM, lambda *_: end("stopped"))
+def broken(kind, e, where): traceback.print_exception(kind, e, where); end(repr(e)) # no machine stays behind
+sys.excepthook = broken
 
 # A machine gets its job on the kernel's command line, which is short. A long one it fetches.
 jobs = {}
@@ -43,6 +45,7 @@ class Said:
             # Somebody opens the link and signs in.
             for link in re.findall(r"http://10\.0\.2\.2:\d+(/auth/\S+)", l):
                 c = http.client.HTTPConnection("127.0.0.1", int(net), timeout=10); c.request("GET", "/yes" + link); c.getresponse().read()
+        self.said.append(f"(the machine has ended: {self.p.wait()})"); self.log.write(self.said[-1] + "\n"); self.log.flush()
     def wait_for(self, pattern, most=60, since=0):
         stop = time.time() + most * slow; n = since
         while time.time() < stop and (self.p.poll() is None or n < len(self.said)):
