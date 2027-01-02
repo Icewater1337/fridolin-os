@@ -175,7 +175,7 @@ impl Ops for SignalFd {
             let mut b = [0u8; 128];
             b[0..4].copy_from_slice(&i.signo.to_le_bytes());
             b[8..12].copy_from_slice(&i.code.to_le_bytes());
-            b[12..16].copy_from_slice(&i.pid.to_le_bytes());
+            b[12..16].copy_from_slice(&crate::cell::seen(i.pid).to_le_bytes());
             b[16..20].copy_from_slice(&i.uid.to_le_bytes());
             if i.signo == signal::SIGCHLD {
                 b[40..44].copy_from_slice(&(i.value as u32).to_le_bytes());

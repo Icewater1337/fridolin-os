@@ -50,7 +50,7 @@ impl Peer {
     /// pid, uid, gid, as the caller sees them.
     pub fn seen(&self) -> [u32; 3] {
         let here = cell::here();
-        let pid = if here == 0 || self.cell == here { self.pid } else { 0 };
+        let pid = if here == 0 || self.cell == here { cell::seen(self.pid) } else { 0 };
         [pid as u32, cell::uid(self.uid), cell::gid(self.gid)]
     }
 }

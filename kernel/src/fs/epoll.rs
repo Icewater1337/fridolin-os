@@ -59,11 +59,20 @@ impl Item {
         self.file.upgrade().map_or(0, |f| f.poll() & (want | POLLERR | POLLHUP) & !SPECIAL)
     }
     fn detach(&self, f: &File) {
+        self.leave(f);
+        self.events.set(0);
+    }
+    /// Hear of the file through the queues it has now.
+    fn attach(self: &Arc<Self>, f: &File) {
+        let w = Arc::new(Waiter::Epoll(Arc::downgrade(self)));
+        f.ops.queues(f, &mut |q| q.add(&w));
+        *self.waiter.lock() = Some(w);
+    }
+    fn leave(&self, f: &File) {
         let w = self.waiter.lock().take();
         if let Some(w) = w {
             f.ops.queues(f, &mut |q| q.remove(&w));
         }
-        self.events.set(0);
     }
 }
 impl Epoll {
@@ -167,6 +176,24 @@ fn contains(e: &Arc<Epoll>, target: &Arc<Epoll>) -> bool {
     }
     false
 }
+/// Does something that may give the file other queues, as connecting does: those
+/// who watch it hear of it through the new ones from then on.
+pub fn moving<T>(f: &File, change: impl FnOnce() -> T) -> T {
+    let watchers: Vec<Arc<Epoll>> = f.watchers.lock().iter().filter_map(|e| e.upgrade()).collect();
+    let of = |e: &Arc<Epoll>| -> Vec<Arc<Item>> { e.l.lock().items.range((f.id, i32::MIN)..=(f.id, i32::MAX)).map(|(_, i)| i.clone()).collect() };
+    watchers.iter().flat_map(of).for_each(|i| i.leave(f));
+    let r = change();
+    // Asked again: others may have come or gone while it slept.
+    let watchers: Vec<Arc<Epoll>> = f.watchers.lock().iter().filter_map(|e| e.upgrade()).collect();
+    for i in watchers.iter().flat_map(of) {
+        i.leave(f);
+        i.attach(f);
+        if i.now() != 0 {
+            i.ready();
+        }
+    }
+    r
+}
 pub fn control(ep: &Arc<File>, op: i32, fd: i32, f: &Arc<File>, event: Option<(u32, u64)>) -> Res {
     let e = get(ep)?;
     if Arc::ptr_eq(ep, f) {
@@ -196,9 +223,7 @@ pub fn control(ep: &Arc<File>, op: i32, fd: i32, f: &Arc<File>, event: Option<(u
                 listed: Var::new(false),
                 waiter: Mutex::new(None),
             });
-            let w = Arc::new(Waiter::Epoll(Arc::downgrade(&i)));
-            f.ops.queues(f, &mut |q| q.add(&w));
-            *i.waiter.lock() = Some(w);
+            i.attach(f);
             e.l.lock().items.insert(key, i.clone());
             {
                 let mut ws = f.watchers.lock();

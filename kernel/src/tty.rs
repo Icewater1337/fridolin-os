@@ -538,10 +538,10 @@ impl Tty {
                 let g = s.group;
                 drop(s);
                 let seen = proc::all().iter().any(|p| p.pgid.get() == g);
-                user::put(arg, if seen || cell::here() == 0 { g } else { 0 })?;
+                user::put(arg, if seen || cell::here() == 0 { cell::seen(g) } else { 0 })?;
             }
             0x5410 => {
-                let g: i32 = user::get(arg)?;
+                let g = cell::meant(user::get(arg)?);
                 let p = &sched::current().proc;
                 let mine = p.tty.lock().as_ref().is_some_and(|t| Arc::ptr_eq(t, self));
                 if !mine && !master {
@@ -597,7 +597,7 @@ impl Tty {
                 if sid == 0 {
                     return Err(ENOTTY);
                 }
-                user::put(arg, sid)?;
+                user::put(arg, cell::seen(sid))?;
             }
             _ if self.number < 0 => return Err(ENOTTY),
             0x5420 if master => self.s.lock().packet = user::get::<i32>(arg)? != 0,

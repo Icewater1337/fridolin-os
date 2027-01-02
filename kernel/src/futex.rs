@@ -168,7 +168,7 @@ pub fn wake_op(addr: usize, to: usize, private: bool, n1: usize, n2: usize, op: 
 /// A thread ends: locks it still holds are marked, and whoever waits for its
 /// end is woken.
 pub fn thread_ends(t: &Thread) {
-    let tid = t.tid.get() as u32;
+    let tid = crate::cell::seen(t.tid.get()) as u32;
     let head = t.robust.replace(0);
     if head != 0 {
         let release = |entry: usize, off: isize, pending: bool| -> Res<()> {

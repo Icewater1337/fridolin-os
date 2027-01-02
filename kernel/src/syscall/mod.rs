@@ -4,6 +4,7 @@ mod files;
 mod io;
 mod memory;
 mod process;
+pub mod shm;
 mod signals;
 mod sockets;
 
@@ -53,7 +54,7 @@ calls! {
     mkdirat mknodat fchownat futimesat newfstatat unlinkat renameat linkat symlinkat readlinkat fchmodat faccessat pselect6
     ppoll unshare set_robust_list get_robust_list splice utimensat epoll_pwait signalfd timerfd_create eventfd fallocate
     timerfd_settime timerfd_gettime accept4 signalfd4 eventfd2 epoll_create1 dup3 pipe2 inotify_init1 preadv pwritev
-    rt_tgsigqueueinfo recvmmsg prlimit64 syncfs sendmmsg getcpu renameat2 seccomp getrandom memfd_create execveat membarrier
+    rt_tgsigqueueinfo recvmmsg prlimit64 syncfs sendmmsg getcpu renameat2 seccomp getrandom memfd_create execveat shmget shmat shmdt shmctl membarrier
     mlock2 copy_file_range preadv2 pwritev2 statx rseq pidfd_send_signal io_uring_setup pidfd_open clone3 close_range openat2
     faccessat2 epoll_pwait2 fchmodat2
     cell
@@ -316,6 +317,10 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             }
         }
         mincore => memory::mincore(a[0], a[1], a[2]),
+        shmget => shm::get(a[0] as i32, a[1], a[2] as u32),
+        shmat => shm::attach(a[0] as i32, a[1], a[2] as u32),
+        shmdt => shm::detach(a[0]),
+        shmctl => shm::control(a[0] as i32, a[1] as u32, a[2]),
         mlock | munlock | mlockall | munlockall | mlock2 => Ok(0),
         membarrier => process::membarrier(a[0], a[1]),
         // ---- processes ----
@@ -333,7 +338,7 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
         futex => process::futex(a),
         set_tid_address => {
             t.clear_tid.set(a[0]);
-            Ok(t.tid.get() as usize)
+            Ok(crate::cell::seen(t.tid.get()) as usize)
         }
         set_robust_list => {
             if a[1] != 24 {
@@ -348,12 +353,12 @@ fn call(f: &mut TrapFrame, n: Nr, a: [usize; 6]) -> Res {
             Ok(0)
         }
         rseq => process::rseq(a[0], a[1] as u32, a[2] as u32, a[3] as u32),
-        getpid => Ok(t.proc.pid as usize),
-        gettid => Ok(t.tid.get() as usize),
-        getppid => Ok(t.proc.parent_pid() as usize),
-        getpgrp => Ok(t.proc.pgid.get() as usize),
-        getpgid => Ok(process::other(a[0] as i32)?.pgid.get() as usize),
-        getsid => Ok(process::other(a[0] as i32)?.sid.get() as usize),
+        getpid => Ok(crate::cell::seen(t.proc.pid) as usize),
+        gettid => Ok(crate::cell::seen(t.tid.get()) as usize),
+        getppid => Ok(crate::cell::seen(t.proc.parent_pid()) as usize),
+        getpgrp => Ok(crate::cell::seen(t.proc.pgid.get()) as usize),
+        getpgid => Ok(crate::cell::seen(process::other(a[0] as i32)?.pgid.get()) as usize),
+        getsid => Ok(crate::cell::seen(process::other(a[0] as i32)?.sid.get()) as usize),
         setpgid => process::setpgid(a[0] as i32, a[1] as i32),
         setsid => process::setsid(),
         getuid => Ok(crate::cell::uid(crate::proc::cred().uid) as usize),

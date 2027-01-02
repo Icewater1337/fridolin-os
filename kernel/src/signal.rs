@@ -123,7 +123,7 @@ impl Info {
             put(24, &self.value.to_le_bytes());
         } else {
             let known = self.pid == 0 || cell::here() == 0 || self.cell == cell::here();
-            put(16, &if known { self.pid } else { 0 }.to_le_bytes());
+            put(16, &if known { cell::seen(self.pid) } else { 0 }.to_le_bytes());
             put(20, &if self.pid == 0 { self.uid } else { cell::uid(self.uid) }.to_le_bytes());
             put(24, &self.value.to_le_bytes());
             put(32, &self.times.0.to_le_bytes());

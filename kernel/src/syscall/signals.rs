@@ -138,7 +138,7 @@ pub fn tgkill(pid: Option<i32>, tid: i32, s: i32) -> Res {
     if tid <= 0 || pid.is_some_and(|p| p <= 0) {
         return Err(EINVAL);
     }
-    let t = proc::thread(tid).filter(|t| pid.is_none_or(|p| t.proc.pid == p)).ok_or(ESRCH)?;
+    let t = proc::thread(tid).filter(|t| pid.is_none_or(|p| t.proc.pid == crate::cell::meant(p))).ok_or(ESRCH)?;
     if !may(&t.proc) {
         return Err(EPERM);
     }
@@ -151,17 +151,17 @@ pub fn queue(pid: i32, tid: Option<i32>, s: i32, at: usize) -> Res {
         return Err(EINVAL);
     }
     let w = user::get::<[u32; 8]>(at)?;
-    let mut i = Info::kill(s, w[4] as i32, w[2] as i32);
+    let mut i = Info::kill(s, crate::cell::meant(w[4] as i32), w[2] as i32);
     i.uid = crate::cell::real_uid(w[5]).unwrap_or(u32::MAX);
     i.value = w[6] as u64 | (w[7] as u64) << 32;
     let p = proc::process(pid).ok_or(ESRCH)?;
     // Only the kernel and `kill` may say that a signal is theirs.
     let code = w[2] as i32;
-    if !may(&p) || (code >= 0 || code == -6) && pid != sched::current().proc.pid {
+    if !may(&p) || (code >= 0 || code == -6) && p.pid != sched::current().proc.pid {
         return Err(EPERM);
     }
     match tid {
-        Some(t) => signal::to_thread(&proc::thread(t).filter(|t| t.proc.pid == pid).ok_or(ESRCH)?, i),
+        Some(t) => signal::to_thread(&proc::thread(t).filter(|t| Arc::ptr_eq(&t.proc, &p)).ok_or(ESRCH)?, i),
         None => signal::to_process(&p, i),
     }
     Ok(0)

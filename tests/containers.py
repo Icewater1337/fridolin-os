@@ -143,6 +143,7 @@ def running():
     for w, e in ((("-u", "nobody"), "unable to find user"), (("--privileged",), "does not exist here"), (("--nope",), "unknown flag"), (("-v", "x"), "must be absolute"), (("-p", "1:1/udp"), "only ports for TCP"), (("--network", "nowhere"), "not found"), (("-v", "/nowhere:/x"), "not there"), (("-v", "/data/root:/x"), "not"), (("-m", "x"), "invalid size"), (("--name", "a b"), "Invalid container name")):
         e2 = c("run", "--rm", *w, B, "true", code=125, err=True); assert e in e2, (w, e2)
     assert c("ps", "-aq") == "" and not [x for x in there() if ".c-" in x] and os.listdir(AT + "/c") == [] and os.listdir(AT + "/volumes") == [], (c("ps", "-a"), there())
+    assert c("run", "--rm", B, "sh", "-c", "echo $$") == "1"
     # In the background.
     i = c("run", "-d", "--name", "one", "-l", "a=b", "-l", "c.d=e f", B, "sh", "-c", "echo out; echo err >&2; sleep 1000"); assert len(i) == 64; until(lambda: c("logs", "one") == "out")
     assert "err" in c("logs", "one", err=True) and c("ps", "-q") == i[:12] and c("ps", "--format", "{{.Names}}|{{.State}}|{{.Label \"c.d\"}}|{{.Image}}") == f"one|running|e f|{B}" and c("ps", "-q", "--filter", "label=a=c") == "" and c("ps", "-q", "-f", "label=a", "-f", "name=on") == i[:12]
@@ -216,10 +217,11 @@ def nets():
     ask = "import socket, sys; s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 3); print(s.recv(99).decode(), s.getsockname()[0])"
     assert c("network", "create", "inner") == "inner"; c("run", "-d", "--name", "web", "--network", "inner", "--network-alias", "www", "-p", "8080:80", "-p", "127.0.0.1:0:80", B, "python3.11", "-c", serve, "web"); c("run", "-d", "--name", "other", B, "python3.11", "-c", serve, "other"); until(lambda: c("logs", "web") == "on" == c("logs", "other"))
     for n in ("web", "www"): assert c("run", "--rm", "--network", "inner", B, "python3.11", "-c", ask, n, "80") == "web 172.18.0.3 172.18.0.3"
-    for w in (("--network", "inner", "other"), ("web",), ("--network", "none", "web"), ("172.18.0.2",)): c("run", "--rm", *w[:-1], B, "python3.11", "-c", ask, w[-1], "80", code=1)
+    for w in (("--network", "inner", "other"), ("web",), ("--network", "none", "web"), ("172.18.0.2",), ("172.17.0.1",), ("--network", "inner", "172.18.0.99")): t = time.time(); c("run", "--rm", *w[:-1], B, "python3.11", "-c", ask, w[-1], "80", code=1); assert time.time() - t < 1, w
     def get(port, ip="127.0.0.1"): s = socket.create_connection((ip, port), 3); return s.recv(99).decode()
     assert get(8080) == "web 172.18.0.1" and re.search(r"0.0.0.0:8080->80/tcp, 127.0.0.1:(\d+)->80/tcp", c("ps")); port = int(c("port", "web", "80").split("\n")[1].split(":")[1]); assert get(port) == "web 172.18.0.1"
     assert "ddress" in c("run", "--rm", "-p", "8080:80", B, "true", code=125, err=True) and "active endpoints" in c("network", "rm", "inner", code=1, err=True) and c("inspect", "-f", "{{.NetworkSettings.Networks.inner.IPAddress}}", "web") == "172.18.0.2"
+    assert c("run", "--rm", B, "python3.11", "-c", "import socket\nfor k in 1, 2:\n    try: socket.socket(10, k).connect(('2001:db8::1', 80)); print('?')\n    except OSError as e: print(e.errno)") == "101\n101"
     c("restart", "-t", "0", "web"); until(lambda: c("logs", "web") == "on\non"); assert get(8080) == "web 172.18.0.1"; c("rm", "-f", "web", "other")
     try: get(8080); assert False
     except ConnectionRefusedError: pass

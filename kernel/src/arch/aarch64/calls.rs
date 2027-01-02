@@ -48,7 +48,7 @@ pub fn call_number(n: usize) -> Option<Nr> {
         145 setreuid, 146 setuid, 147 setresuid, 148 getresuid, 149 setresgid, 150 getresgid, 151 setfsuid, 152 setfsgid,
         153 times, 154 setpgid, 155 getpgid, 156 getsid, 157 setsid, 158 getgroups, 159 setgroups, 160 uname, 161 sethostname,
         163 getrlimit, 164 setrlimit, 165 getrusage, 166 umask, 167 prctl, 168 getcpu, 169 gettimeofday, 172 getpid, 173 getppid,
-        174 getuid, 175 geteuid, 176 getgid, 177 getegid, 178 gettid, 179 sysinfo, 198 socket, 199 socketpair, 200 bind,
+        174 getuid, 175 geteuid, 176 getgid, 177 getegid, 178 gettid, 179 sysinfo, 194 shmget, 195 shmctl, 196 shmat, 197 shmdt, 198 socket, 199 socketpair, 200 bind,
         201 listen, 202 accept, 203 connect, 204 getsockname, 205 getpeername, 206 sendto, 207 recvfrom, 208 setsockopt,
         209 getsockopt, 210 shutdown, 211 sendmsg, 212 recvmsg, 213 readahead, 214 brk, 215 munmap, 216 mremap, 220 clone,
         221 execve, 222 mmap, 223 fadvise64, 226 mprotect, 227 msync, 228 mlock, 229 munlock, 230 mlockall, 231 munlockall,

@@ -42,7 +42,7 @@ pub struct Cell {
     /// The user that made it.
     owner: u32,
     /// The first of its people; what follows is their numbers from 0 on.
-    people: Option<u32>,
+    pub people: Option<u32>,
     /// Without people, the one user and group it knows: outside, inside.
     uid: (u32, u32),
     gid: (u32, u32),
@@ -109,6 +109,10 @@ pub fn sees(p: &Process) -> bool {
 pub fn meant(pid: i32) -> i32 {
     mine().filter(|c| pid == 1 && c.people.is_some()).map_or(pid, |c| c.first)
 }
+/// The other way round: how the caller sees a number of a process, thread or group.
+pub fn seen(pid: i32) -> i32 {
+    mine().filter(|c| pid == c.first && c.people.is_some()).map_or(pid, |_| 1)
+}
 
 // ---- users ----
 /// How the caller sees a user or group.
@@ -171,10 +175,10 @@ pub fn at(ip: &Ip) -> Option<(u16, Ip)> {
 pub fn of(owner: u32, ip: &Ip) -> Option<u16> {
     CELLS.lock().values().find(|c| c.owner == owner && c.nets.iter().any(|(_, a)| a == ip)).map(|c| c.id)
 }
-/// Has anybody this address? If the caller does not reach it, it is nobody's
-/// business outside of this machine.
+/// Is it an address of somebody here, or of a network the caller is in? If the caller
+/// does not reach it, it is nobody's business outside of this machine.
 pub fn taken(ip: &Ip) -> bool {
-    NETWORKED.get() > 0 && CELLS.lock().values().any(|c| c.nets.iter().any(|(_, a)| a == ip))
+    NETWORKED.get() > 0 && wire::is4(ip) && (mine().is_some_and(|c| c.nets.iter().any(|(_, a)| door(a) == door(ip))) || CELLS.lock().values().any(|c| c.nets.iter().any(|(_, a)| a == ip)))
 }
 /// Whoever comes from outside of a network comes from its first address. Nobody
 /// has that one. A network's addresses begin with the same two numbers.
@@ -262,6 +266,7 @@ impl Cell {
     pub fn over(&self) {
         let v = self.view.lock().take();
         drop(v);
+        crate::syscall::shm::cell_over(self.id);
         let c = CELLS.lock().remove(&self.id);
         NETWORKED.set(NETWORKED.get() - !self.nets.is_empty() as usize);
         drop(c);

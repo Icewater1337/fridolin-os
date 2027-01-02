@@ -48,7 +48,8 @@ pub fn listen(fd: usize, backlog: usize) -> Res {
 }
 pub fn connect(fd: usize, at: usize, len: usize) -> Res {
     let f = file(fd)?;
-    sock(&f)?.connect(&f, &address(at, len)?)
+    let (s, to) = (sock(&f)?, address(at, len)?);
+    crate::fs::epoll::moving(&f, || s.connect(&f, &to))
 }
 pub fn accept(fd: usize, at: usize, len: usize, flags: u32) -> Res {
     let f = file(fd)?;

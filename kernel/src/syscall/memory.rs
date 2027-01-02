@@ -5,7 +5,7 @@ use crate::mm::space::{Back, MapRequest, Tag, R, W};
 use crate::mm::{page_up, PAGE};
 
 /// Does the process stay within its limit with this much more?
-fn room(more: usize) -> Res<()> {
+pub fn room(more: usize) -> Res<()> {
     let limit = crate::proc::limit(9);
     if limit == u64::MAX {
         return Ok(());

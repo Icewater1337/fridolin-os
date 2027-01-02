@@ -163,7 +163,7 @@ fn create(a: Ask, words: Vec<str>, conn: i32) -> (Config, Options) needs { C, st
     if nets.is_empty() { nets.push("bridge") }
     for n in nets {
         if n == "none" { c.no_net = true; continue }
-        if n == "host" { continue }
+        if n == "host" { complain("--network host: it can call others, but nothing leads in. Use -p for that"); continue }
         if n.contains(":") { fail Bad { why: "--network $n does not exist here" } }
         let net = find_network(n)?
         c.links.push(Link { network: net.name.clone(), address: free_address(net)?, names: o.all("network-alias") })

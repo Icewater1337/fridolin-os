@@ -319,6 +319,17 @@ def waiting_with_edges():
     need(e.poll(0) == [(a.fileno(), select.EPOLLOUT)] and e.poll(0) == []); b.send(b"1"); need(e.poll(1) == [(a.fileno(), 5)] and e.poll(0) == [])
     b.send(b"2"); need(e.poll(1)[0][1] & 1); b.close(); need(e.poll(1)[0][1] & select.EPOLLHUP)
 @test
+def watched_before_connected():
+    # As nginx does it: the socket is watched first and connected then. What comes later must be heard of.
+    d = tempfile.mkdtemp()
+    for n, (family, kind) in enumerate([(socket.AF_INET, socket.SOCK_STREAM), (socket.AF_INET6, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_SEQPACKET)]):
+        for blocking in False, True:
+            l = socket.socket(family, kind); l.bind(f"{d}/{n}{blocking}" if family == socket.AF_UNIX else ("127.0.0.1" if family == socket.AF_INET else "::1", 0)); l.listen(); e = select.epoll()
+            c = socket.socket(family, kind); c.setblocking(blocking); e.register(c, select.EPOLLIN | select.EPOLLOUT | select.EPOLLRDHUP | select.EPOLLET); c.connect_ex(l.getsockname()); s, _ = l.accept()
+            need(e.poll(1) == [(c.fileno(), select.EPOLLOUT)] and e.poll(0) == [], (n, blocking)); s.send(b"1"); got = e.poll(1); need(got and got[0][1] & 1, (n, blocking, got))
+            need(c.recv(9) == b"1" and e.poll(0) == []); t = threading.Timer(.05, s.send, [b"2"]); t.start(); got = e.poll(2); need(got and got[0][1] & 1, (n, blocking, got)); t.join(); need(c.recv(9) == b"2")
+            s.close(); need(e.poll(1)[0][1] & select.EPOLLRDHUP); [x.close() for x in (e, c, l)]
+@test
 def terminals():
     import pty, tty, termios
     m, s = pty.openpty(); need(os.ttyname(s).startswith("/dev/pts/")); os.write(m, b"abc\x7fd\r"); need(os.read(s, 99) == b"abd\n")

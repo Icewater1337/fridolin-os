@@ -172,7 +172,9 @@ fn own(cell: u16) -> Res<()> {
 }
 /// Where a call to another machine leaves from, if it may.
 fn way_out(to: &Ip, from: Option<Ip>, card: Option<&str>) -> Res<wire::Route> {
-    if cell::mine().is_some_and(|c| !c.net) {
+    // A cell with addresses of its own has none of the long ones. Programs try those
+    // first if they seem to lead somewhere.
+    if cell::mine().is_some_and(|c| !c.net) || !wire::is4(to) && cell::addresses().is_some() {
         return Err(ENETUNREACH);
     }
     if cell::taken(to) {

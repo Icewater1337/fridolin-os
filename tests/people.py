@@ -4,7 +4,7 @@
 # which cells of the same user reach each other, and ports that lead into them;
 # going into one that runs; volumes of an ordinary user. Runs as root, needs an
 # empty disk, and another machine (net.py far) that calls.
-import ctypes, errno, fcntl, json, os, pty, signal, socket, stat, struct, subprocess, sys, termios, time, traceback
+import ctypes, errno, fcntl, json, os, pty, signal, socket, stat, struct, subprocess, sys, termios, threading, time, traceback
 C = ctypes.CDLL(None, use_errno=True)
 ARM = os.uname().machine == "aarch64"
 ME, D, E = os.path.abspath(__file__), "/tmp/people", errno
@@ -77,6 +77,17 @@ def root():
     while caps and open(f"/proc/{p}/status").read().split("Uid:\t")[1][:2] != "77": time.sleep(.01)
     os.kill(p, 15); assert os.waitpid(p, 0)[1] == 15
     # Number 1 is their first process.
+    me = (1, 1, 1, 1); assert (os.getpid(), os.getpgrp(), os.getsid(0), threading.get_native_id()) == me and os.getppid() == 0, (os.getpid(), os.getpgrp(), os.getsid(0), os.getppid())
+    l = {int(n) for n in os.listdir("/proc") if n.isdigit()}; assert min(l) == 1 and os.readlink("/proc/self") == "1" and os.readlink("/proc/thread-self") == "1/task/1" and "1" in os.listdir("/proc/1/task") and open("/proc/1/stat").read().split(") ")[1].split()[1:4] == ["0", "1", "1"] and "\nPid:\t1\n" in open("/proc/thread-self/status").read(), l
+    def kid():
+        assert os.getppid() == 1 and os.getpgrp() == 1 and os.getpid() != 1 and f"{os.getpid()} (" in open("/proc/self/stat").read(); f = open("/tmp/lock", "r+"); got = struct.unpack("hhqqi4x", fcntl.fcntl(f, fcntl.F_GETLK, struct.pack("hhqqi4x", fcntl.F_WRLCK, 0, 0, 0, 0))); assert got[4] == 1, got
+        os.setpgid(0, 0); assert os.getpgrp() == os.getpid(); os.setpgid(0, 1); assert os.getpgrp() == 1; signal.pthread_sigmask(signal.SIG_BLOCK, [10]); os.kill(1, 12); assert signal.sigwaitinfo([10]).si_pid == 1
+    f = open("/tmp/lock", "w"); fcntl.lockf(f, fcntl.LOCK_EX); signal.pthread_sigmask(signal.SIG_BLOCK, [12]); p = os.fork()
+    if p == 0:
+        try: kid(); os._exit(0)
+        except BaseException: traceback.print_exc(); os._exit(1)
+    i = signal.sigtimedwait([12], 10); assert i, "the child says nothing"; os.kill(i.si_pid, 10); assert os.waitpid(p, 0)[1] == 0; signal.raise_signal(12); assert signal.sigwaitinfo([12]).si_pid == 1; signal.pthread_kill(threading.get_ident(), 12); assert signal.sigwaitinfo([12]).si_pid == 1
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [12]); assert subprocess.check_output(["sh", "-c", "echo $PPID"], text=True) == "1\n"
     assert os.readlink("/proc/1/exe") == os.readlink("/proc/self/exe"); os.kill(1, 0); assert child(lambda: os.kill(1, 0)) == 0
     a, b = socket.socketpair(socket.AF_UNIX); assert struct.unpack("3i", b.getsockopt(1, 17, 12)) == (os.getpid(), 0, 0)
     open(D + "/shared/theirs", "w").write("hello"); os.chown(D + "/shared/theirs", 33, 44); os.chmod(D + "/shared/theirs", 0o600); os.mkdir(D + "/shared/dir", 0o700); open(D + "/shared/dir/x", "w").close()
@@ -98,6 +109,7 @@ def ask(ip, port, kind=1, wait=5):
 def caller():
     R, H = E.ECONNREFUSED, (E.EHOSTUNREACH, E.ENETUNREACH)
     assert ask("10.99.0.3", 80) == ("B 10.99.0.2 10.99.0.3:80 hi", "10.99.0.2") and ask("10.99.0.3", 80, 2) == ("B 10.99.0.2", "10.99.0.2"); no(lambda: ask("10.99.0.3", 81), R); no(lambda: ask("10.99.0.3", 82), R) # only for itself
+    for a in ("10.99.0.1", "10.99.7.7"): no(lambda: ask(a, 80), *H); no(lambda: ask(a, 80, 2), *H) # nobody has them, and nobody elsewhere is asked
     for a in ("10.99.0.4", "10.99.0.5"): no(lambda: ask(a, 80), *H); no(lambda: ask(a, 80, 2), *H) # of another network, of another user
     no(lambda: ask("127.0.0.1", 80), R); no(lambda: ask("10.99.0.2", 80), R); s = socket.socket(); s.bind(("10.99.0.2", 80)); s.listen(); c = socket.create_connection(("10.99.0.2", 80)); assert s.accept()[1][0] == "10.99.0.2"
     for a in ("10.99.0.3", "10.99.0.1", "10.9.0.1"): no(lambda: socket.socket().bind((a, 7)), E.EADDRNOTAVAIL)

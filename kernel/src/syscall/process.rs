@@ -95,7 +95,7 @@ pub fn wait4(pid: i32, status: usize, options: u32, ru: usize) -> Res {
         -1 => Who::Any,
         0 => Who::Group(sched::current().proc.pgid.get()),
         i32::MIN => return Err(ESRCH),
-        p if p < 0 => Who::Group(-p),
+        p if p < 0 => Who::Group(cell::meant(-p)),
         p => Who::Pid(p),
     };
     let Some(n) = proc::wait_child(who, options & 11 | proc::WEXITED)? else { return Ok(0) };
@@ -114,7 +114,7 @@ pub fn waitid(kind: i32, id: i32, info: usize, options: u32, ru: usize) -> Res {
     let who = match kind {
         0 => Who::Any,
         1 => Who::Pid(id),
-        2 => Who::Group(if id == 0 { sched::current().proc.pgid.get() } else { id }),
+        2 => Who::Group(if id == 0 { sched::current().proc.pgid.get() } else { cell::meant(id) }),
         3 => {
             let f = file(id as usize)?;
             let p = fs::events::pidfd_process(&f)?;
@@ -277,7 +277,7 @@ pub fn priority(kind: usize, id: i32, new: Option<i32>) -> Res {
     let me = sched::current().proc.clone();
     let hit: Vec<Arc<Process>> = match kind {
         0 => by_tid(id).into_iter().collect(),
-        1 => proc::all().into_iter().filter(|p| p.pgid.get() == if id == 0 { me.pgid.get() } else { id }).collect(),
+        1 => proc::all().into_iter().filter(|p| p.pgid.get() == if id == 0 { me.pgid.get() } else { cell::meant(id) }).collect(),
         2 => {
             let uid = if id == 0 { proc::cred().uid } else { cell::real_uid(id as u32).map_err(|_| ESRCH)? };
             proc::all().into_iter().filter(|p| p.leader().is_some_and(|l| l.cred.lock().uid == uid)).collect()
@@ -301,7 +301,7 @@ pub fn priority(kind: usize, id: i32, new: Option<i32>) -> Res {
 pub fn setpgid(pid: i32, pgid: i32) -> Res {
     let me = &sched::current().proc;
     let p = other(pid)?;
-    let pgid = if pgid == 0 { p.pid } else { pgid };
+    let pgid = if pgid == 0 { p.pid } else { cell::meant(pgid) };
     if pgid < 0 {
         return Err(EINVAL);
     }
@@ -331,7 +331,7 @@ pub fn setsid() -> Res {
     p.pgid.set(p.pid);
     let old = p.tty.lock().take();
     drop(old);
-    Ok(p.pid as usize)
+    Ok(cell::seen(p.pid) as usize)
 }
 pub fn set_ids(n: Nr, a: [usize; 6]) -> Res {
     let old = proc::cred();
@@ -462,7 +462,7 @@ pub fn capset(head: usize, data: usize) -> Res {
         user::put(head, 0x2008_0522u32)?;
         return Err(EINVAL);
     }
-    if who != 0 && who != sched::current().tid.get() as u32 {
+    if who != 0 && who != cell::seen(sched::current().tid.get()) as u32 {
         return Err(EPERM);
     }
     let v = user::get::<[u32; 6]>(data)?;

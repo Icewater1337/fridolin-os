@@ -49,9 +49,9 @@ jobs:
           grep -qw svm /proc/cpuinfo || { echo "::notice::not a processor of AMD"; exit 0; }
           make guest-check 2>&1 | tee out/check-amd64/guest.log; grep -q "GUEST PASS" out/check-amd64/guest.log
       # What we expect must be what a real Linux does.
-      - name: rights and odd addresses, on a real Linux
+      - name: rights, odd addresses and shared memory, on a real Linux
         if: ${{ always() && !inputs.only }}
-        run: cp -r tests /tmp/tests && sudo python3 /tmp/tests/rights.py && sudo python3 /tmp/tests/odd.py # where any user may read
+        run: cp -r tests /tmp/tests && sudo python3 /tmp/tests/rights.py && sudo python3 /tmp/tests/odd.py && sudo python3 /tmp/tests/shm.py # where any user may read
       - if: always()
         uses: actions/upload-artifact@v4
         with:

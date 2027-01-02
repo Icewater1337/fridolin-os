@@ -81,7 +81,7 @@ const ROOT: &[(&str, Fixed)] = &[
     ("cmdline", Fixed::Gen(|| if cell::here() == 0 { crate::CMDLINE.get().clone() + "\n" } else { String::from("\n") })),
     ("cpuinfo", Fixed::Gen(crate::arch::cpuinfo)),
     ("filesystems", Fixed::Str("nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n")),
-    ("loadavg", Fixed::Gen(|| format!("0.00 0.00 0.00 {}/{} {}\n", sched::running(cell::mine().map(|c| &**c)), proc::thread_count(), if cell::here() == 0 { proc::FORKS.get() as i32 } else { sched::current().proc.pid }))),
+    ("loadavg", Fixed::Gen(|| format!("0.00 0.00 0.00 {}/{} {}\n", sched::running(cell::mine().map(|c| &**c)), proc::thread_count(), if cell::here() == 0 { proc::FORKS.get() as i32 } else { cell::seen(sched::current().proc.pid) }))),
     ("meminfo", Fixed::Gen(meminfo)),
     ("stat", Fixed::Gen(stat)),
     ("uptime", Fixed::Gen(|| {
@@ -106,6 +106,9 @@ const ROOT: &[(&str, Fixed)] = &[
             ("overflowuid", Fixed::Str("65534\n")),
             ("overflowgid", Fixed::Str("65534\n")),
             ("pid_max", Fixed::Str("4194304\n")),
+            ("shmall", Fixed::Str("18446744073692774399\n")),
+            ("shmmax", Fixed::Str("18446744073692774399\n")),
+            ("shmmni", Fixed::Str("4096\n")),
             ("threads-max", Fixed::Str("30000\n")),
             ("version", Fixed::Str("#1\n")),
             ("yama", Fixed::Dir(&[("ptrace_scope", Fixed::Str("1\n"))])),
@@ -248,21 +251,25 @@ fn memory(p: &Arc<Process>, which: fn(&space::Layout) -> (usize, usize)) -> Vec<
 }
 fn maps(p: &Arc<Process>, detail: bool) -> Vec<u8> {
     let Some(s) = p.space() else { return Vec::new() };
-    let rows: Vec<(usize, space::Area, usize)> = {
+    // Of each area: its pages, and how many of its own it still shares after a fork.
+    let rows: Vec<(usize, space::Area, usize, usize)> = {
         let i = s.inner.lock();
         let mut v = Vec::new();
         for (a, x) in i.areas.iter() {
-            let mut n = 0;
+            let (mut n, mut both) = (0, 0);
             if detail {
-                i.pt.each(*a, x.end, |_, _| n += 1);
+                i.pt.each(*a, x.end, |_, e| {
+                    n += 1;
+                    both += (x.back.is_none() && frame::refs(crate::arch::pte::addr(*e)) > 1) as usize;
+                });
             }
-            v.push((*a, x.clone(), n));
+            v.push((*a, x.clone(), n, both));
         }
         v
     };
     let root = sched::current().place().root;
     let mut out = Vec::new();
-    for (start, a, pages) in rows {
+    for (start, a, pages, both) in rows {
         let f = |b: u8, c: char| if a.prot & b != 0 { c } else { '-' };
         let (off, dev, ino, name) = match &a.back {
             Some(b) => {
@@ -305,8 +312,8 @@ fn maps(p: &Arc<Process>, detail: bool) -> Vec<u8> {
         if detail {
             let kb = |n: usize| n * 4;
             let l = format!(
-                "Size:           {:>8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {:>8} kB\nPss:            {:>8} kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:  {:>8} kB\nAnonymous:      {:>8} kB\nSwap:                  0 kB\nVmFlags: rd\n",
-                (a.end - start) / 1024, kb(pages), kb(pages), kb(pages), if a.back.is_none() { kb(pages) } else { 0 }
+                "Size:           {:>8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {:>8} kB\nPss:            {:>8} kB\nShared_Clean:          0 kB\nShared_Dirty:   {:>8} kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:  {:>8} kB\nAnonymous:      {:>8} kB\nSwap:                  0 kB\nVmFlags: rd\n",
+                (a.end - start) / 1024, kb(pages), kb(pages - both / 2), kb(both), kb(pages - both), if a.back.is_none() { kb(pages) } else { 0 }
             );
             out.extend_from_slice(l.as_bytes());
         }
@@ -353,12 +360,12 @@ fn pid_stat(p: &Arc<Process>, t: &Arc<Thread>) -> String {
     let pend = crate::signal::pending_set(t);
     format!(
         "{} ({}) {} {} {} {} {} {} 4194304 0 0 0 0 {} 0 {} 0 20 0 {} 0 {} {} {} 18446744073709551615 {} {} {} 0 0 {} {} 0 0 0 0 0 {} 0 0 0 0 0 0 {} {} {} {} {} {} {} 0\n",
-        t.tid.get(),
+        cell::seen(t.tid.get()),
         String::from_utf8_lossy(&t.name.get()),
         letter(p, t),
-        p.parent_pid(),
-        p.pgid.get(),
-        p.sid.get(),
+        cell::seen(p.parent_pid()),
+        cell::seen(p.pgid.get()),
+        cell::seen(p.sid.get()),
         tty,
         group,
         cpu,
@@ -415,8 +422,8 @@ fn status(p: &Arc<Process>, t: &Arc<Thread>) -> String {
     let groups: Vec<String> = c.groups.iter().map(|g| format!("{} ", cell::gid(*g))).collect();
     format!(
         "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t256\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nVmData:\t{:>8} kB\nVmStk:\t    8192 kB\nVmExe:\t{:>8} kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t{}\nSigQ:\t0/32768\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n{}",
-        String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, p.pid, t.tid.get(), p.parent_pid(),
-        cell::uid(c.uid), cell::uid(c.euid), cell::uid(c.suid), cell::uid(c.fsuid), cell::gid(c.gid), cell::gid(c.egid), cell::gid(c.sgid), cell::gid(c.fsgid), groups.concat(), p.pid, t.tid.get(), p.pgid.get(), p.sid.get(),
+        String::from_utf8_lossy(&t.name.get()), t.place().umask, l, word, cell::seen(p.pid), cell::seen(t.tid.get()), cell::seen(p.parent_pid()),
+        cell::uid(c.uid), cell::uid(c.euid), cell::uid(c.suid), cell::uid(c.fsuid), cell::gid(c.gid), cell::gid(c.egid), cell::gid(c.sgid), cell::gid(c.fsgid), groups.concat(), cell::seen(p.pid), cell::seen(t.tid.get()), cell::seen(p.pgid.get()), cell::seen(p.sid.get()),
         n.size / 1024, n.size / 1024, n.peak * 4, n.rss * 4, n.rss * 4, n.data / 1024, (n.l.code.1 - n.l.code.0) / 1024,
         p.threads.lock().len(), own, shared, mask, ign, cat, c.inheritable, c.permitted, c.effective, c.bounding, c.ambient, t.no_new_privs.get() as u8, t.affinity.get() & smp::all_mask(), ranges(t.affinity.get() & smp::all_mask()), inside
     )
@@ -548,11 +555,11 @@ impl Inode for P {
     fn lookup(&self, name: &[u8]) -> Res<Arc<dyn Inode>> {
         match &self.node {
             Node::Root => match name {
-                b"self" => Ok(node(Node::Link(format!("{}", sched::current().proc.pid)), 3)),
+                b"self" => Ok(node(Node::Link(format!("{}", cell::seen(sched::current().proc.pid))), 3)),
                 b"sysrq-trigger" if cell::here() == 0 => Ok(Arc::new(Trigger)),
                 b"thread-self" => {
                     let t = sched::current();
-                    Ok(node(Node::Link(format!("{}/task/{}", t.proc.pid, t.tid.get())), 4))
+                    Ok(node(Node::Link(format!("{}/task/{}", cell::seen(t.proc.pid), cell::seen(t.tid.get()))), 4))
                 }
                 b"mounts" => Ok(node(Node::Link("self/mounts".into()), 5)),
                 _ => match number(name) {
@@ -621,7 +628,7 @@ impl Inode for P {
                 v.push(e("thread-self", S_IFLNK, 901));
                 v.push(e("mounts", S_IFLNK, 902));
                 for p in proc::all() {
-                    v.push(Entry { name: format!("{}", p.pid).into_bytes(), ino: p.pid as u64 * 100_000, mode: S_IFDIR });
+                    v.push(Entry { name: format!("{}", cell::seen(p.pid)).into_bytes(), ino: p.pid as u64 * 100_000, mode: S_IFDIR });
                 }
                 v
             }
@@ -634,7 +641,7 @@ impl Inode for P {
             Node::Pid(..) => pid_entries(self.ino),
             Node::Task(w) => {
                 let p = w.upgrade().ok_or(ENOENT)?;
-                let v: Vec<i32> = p.threads.lock().iter().map(|t| t.tid.get()).collect();
+                let v: Vec<i32> = p.threads.lock().iter().map(|t| cell::seen(t.tid.get())).collect();
                 v.iter().map(|t| Entry { name: format!("{}", t).into_bytes(), ino: *t as u64 * 100_000 + 50_000, mode: S_IFDIR }).collect()
             }
             Node::Fds(t) | Node::FdInfos(t) => {
@@ -709,7 +716,7 @@ impl Inode for P {
     }
 }
 fn zombie_stat(p: &Arc<Process>) -> Vec<u8> {
-    format!("{} (?) Z {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", p.pid, p.parent_pid(), p.pgid.get(), p.sid.get(), p.start / 10_000_000)
+    format!("{} (?) Z {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", cell::seen(p.pid), cell::seen(p.parent_pid()), cell::seen(p.pgid.get()), cell::seen(p.sid.get()), p.start / 10_000_000)
         .into_bytes()
 }
 fn pid_entries(ino: u64) -> Vec<Entry> {
@@ -798,6 +805,10 @@ impl Ops for Trigger {
         let b = buf.take_all()?;
         if b.first() == Some(&b'c') {
             panic!("somebody asked for it");
+        }
+        // What is said about calls: nothing, those that fail, or all.
+        if let Some(n @ b'0'..=b'2') = b.first() {
+            crate::syscall::TRACE.set((n - b'0') as u32);
         }
         Ok(b.len())
     }

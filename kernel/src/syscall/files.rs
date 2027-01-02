@@ -269,7 +269,7 @@ fn range_lock(f: &Arc<File>, cmd: i32, arg: usize) -> Res {
                     user::put(arg, [if c.write { 1i16 } else { 0 }, 0])?;
                     let len = if c.end >= i64::MAX as u64 { 0 } else { (c.end - c.start + 1) as i64 };
                     user::put(arg.wrapping_add(8), [c.start as i64, len])?;
-                    user::put(arg.wrapping_add(24), if c.pid < 0 || proc::process(c.pid).is_some() { c.pid } else { 0 })?;
+                    user::put(arg.wrapping_add(24), if c.pid < 0 || proc::process(c.pid).is_some() { cell::seen(c.pid) } else { 0 })?;
                 }
                 None => user::put(arg, 2i16)?,
             }
@@ -304,6 +304,12 @@ pub fn ioctl(fd: usize, cmd: u32, arg: usize) -> Res {
         0x5421 => {
             let on: i32 = user::get(arg)?;
             f.flags.set(f.flags.get() & !O_NONBLOCK | if on != 0 { O_NONBLOCK } else { 0 });
+            Ok(0)
+        }
+        // "Tell me by a signal": noted, as with fcntl. Nobody is told (docs/PLAN.md).
+        0x5452 if matches!(f.spot.inode.stat().mode & fs::S_IFMT, fs::S_IFIFO | fs::S_IFSOCK | fs::S_IFCHR) => {
+            let on: i32 = user::get(arg)?;
+            f.flags.set(f.flags.get() & !0o20000 | if on != 0 { 0o20000 } else { 0 });
             Ok(0)
         }
         0x5450 | 0x5451 => {

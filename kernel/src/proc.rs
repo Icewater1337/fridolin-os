@@ -64,6 +64,7 @@ pub mod cap {
     pub const SETPCAP: u32 = 8;
     pub const NET_BIND_SERVICE: u32 = 10;
     pub const NET_ADMIN: u32 = 12;
+    pub const IPC_OWNER: u32 = 15;
     pub const SYS_CHROOT: u32 = 18;
     pub const SYS_PTRACE: u32 = 19;
     pub const SYS_ADMIN: u32 = 21;
@@ -415,6 +416,8 @@ impl Process {
     pub fn parent_pid(&self) -> i32 {
         match self.parent.lock().upgrade() {
             Some(p) if cell::sees(&p) => p.pid,
+            // Among people, where the first is number 1, it is nobody, as in a container.
+            Some(_) if self.cell().is_some_and(|c| c.people.is_some()) => 0,
             None if self.cell().is_none() => 0,
             _ => 1,
         }
@@ -477,7 +480,7 @@ pub const PID_MAX: i32 = 4_194_304;
 
 /// Those the caller sees. For the kernel's own needs there are the three below.
 pub fn thread(tid: i32) -> Option<Arc<Thread>> {
-    any_thread(tid).filter(|t| cell::sees(&t.proc))
+    any_thread(cell::meant(tid)).filter(|t| cell::sees(&t.proc))
 }
 /// The first program ends everything in order: on SIGTERM for good, on SIGINT to start anew.
 pub fn ask_first(signo: i32) {
@@ -1071,6 +1074,7 @@ fn end_process(p: &Arc<Process>, status: i32) {
         println!("init ended with status {:#x}", status);
         arch::power_off(if status == 0 { 0 } else { 102 });
     }
+    crate::syscall::shm::tidy();
     signal::stop_timers(p);
     if p.locks.get() {
         crate::fs::locks::drop_process(p.pid);

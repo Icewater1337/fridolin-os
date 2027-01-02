@@ -425,7 +425,7 @@ fn as_person(mut words: Vec<str>, p: Person, rights: u64) {
 fn cell(c: Config) -> Start needs { C, std.sys.Fs } fails { Bad } {
     let at = place_of(c.id)
     let w: Vec<str> = ["users", "name", "c-${short(c.id)}", "with-parent", "host", c.host.clone()]
-    add(mut w, [if c.readonly { "ro-bind" } else { "bind" }, "$at/root", "/", "proc", "/proc", "dev", "/dev", "tmpfs", "/dev/shm"])
+    add(mut w, [if c.readonly { "ro-bind" } else { "bind" }, "$at/root", "/", "proc", "/proc", "ro-bind", "/sys", "/sys", "dev", "/dev", "tmpfs", "/dev/shm"])
     for f in ["hosts", "hostname", "resolv.conf"] { add(mut w, ["bind", "$at/$f", "/etc/$f"]) }
     let places = [p.clone() for p in c.places]
     let over: Vec<(str, Option<Place>)> = []
