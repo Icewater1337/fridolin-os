@@ -574,7 +574,7 @@ and without Docker. How to use it, what it can do and what not: [CONTAINERS.md](
 | Check | Result |
 | --- | --- |
 | All checks, ARM | 78 of 78 in 575 s |
-| All checks, x86-64 on GitHub's computers | 97 of 97: 83 on an Intel Xeon 6975P-C in 906 s, where the 14 with virtual machines of ours are not possible, and those 14 on an AMD EPYC 9V74 in 252 s. Claude Code 100 of 100 in a row |
+| All checks, x86-64 on GitHub's AMD EPYC 9V45 | 97 of 97 in 1,123 s, Claude Code 100 of 100 in a row. On an Intel Xeon 6975P-C 83 of 83; the other 14 need a processor of AMD |
 
 | Size and speed, on ARM | |
 | --- | --- |
