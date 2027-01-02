@@ -46,7 +46,7 @@ ignored. Two are our own: `--tasks N` and `--memory BYTES`.
 
 ## Cells with people
 
-Programs that are made for containers want to be root, make files for other users and
+[Containers](CONTAINERS.md) are such cells. Programs that are made for them want to be root, make files for other users and
 then become one of them. Such a cell begins with the word `users` and has 65,536 users of
 its own, 0 to 65,535.
 
@@ -56,7 +56,7 @@ its own, 0 to 65,535.
 | **What their root may do** | Chown, chmod, read, write and signal what is theirs; become one of them; use every port of the cell; change its root folder. The kernel asks for each of these whether it concerns one of them. Everything else that root may on a system is refused, **also where the kernel's question was forgotten**: the usual question always gets a no in a cell |
 | **Files of others** | Look like 65534's, and their mode counts as for a stranger. A program that runs as its owner does so only if the owner is one of them |
 | **From outside** | *U* may do with the files and programs of its people what root may do with everybody's, and nobody else may (but root) |
-| **Number 1** | Means the first process of the cell, as such programs say it. That process itself sees its real number |
+| **Number 1** | Is the first process of the cell, in the eyes of everybody in there, its own too: some images begin with a program that insists on it. All other numbers are the real ones |
 
 Words that only such a cell has:
 
@@ -64,7 +64,7 @@ Words that only such a cell has:
 | --- | --- |
 | `uid N`, `gid N`, `group N`, `rights BITS` | As whom the program starts, and which of root's rights there are at all |
 | `host NAME` | What the machine is called inside |
-| `network NAME ADDRESS` | An address like 10.88.0.5, also several. Cells of one user in the same network reach each other by it. Their user reaches them from outside, nobody else does |
+| `network NAME ADDRESS` | An address like 10.88.0.5, also several. Cells of one user in the same network reach each other by it. Their user reaches them from outside, nobody else does. An address of such a network that nobody has is refused, and never looked for elsewhere |
 | `join NUMBER` (first and instead of `users`) | Into one of the caller's cells that runs already. It gets no other walls than the cell has |
 
 **Ports from outside.** Whoever listens outside on a port can say, with an option of our
@@ -78,8 +78,8 @@ mount them on folders of its own (`/dev/store`).
 
 ## How it is built
 
-- **Numbers are the same inside and outside.** What is hidden is not renamed, it is not
-  found. Everything in the kernel that looks for something by a number or a name asks
+- **Numbers are the same inside and outside**, but for number 1 (`seen` and `meant`, one
+  function for each way). What is hidden is not renamed, it is not found. Everything in the kernel that looks for something by a number or a name asks
   `cell.rs` first. That is one question at each such place, and each new one must ask it.
 - **The view** (`fs/view.rs`) is a list of places, the last one counts. A folder that the
   cell got belongs to a mount of its own, so "above it" ends there.
@@ -106,7 +106,6 @@ cases while cells did their worst, once 231 ms.
 
 | Gap | Matters when |
 | --- | --- |
-| The first process of a cell with people has not number 1 in its own eyes | An image begins with a program that insists on it, as those with s6-overlay do |
 | Networks are for IPv4, and a port that leads into a cell for TCP | Something inside wants to be called by UDP |
 | Half of the free disk is per cell and counts from zero for a new one. A brain that fills its folder, run after run, comes closer and closer to the last sixteenth, but never into it | fridolin does not look at the size of a brain's folder. A limit per brain would be a volume of its own |
 | Numbers of processes are the machine's: from its own a cell can tell how many started meanwhile | Not known to help anybody |

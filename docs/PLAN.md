@@ -1,7 +1,7 @@
 # Plan: a native OS for fridolin
 
-1 January 2027. Status: **milestones 0 and 3 passed**. M1, M2, M4 and M4b (Windows) are
-built and tested in virtual machines; in each, something is still open that only a person can do (a
+2 January 2027. Status: **milestones 0 and 3 passed**. M1, M2, M4, M4b (Windows) and M4c
+(containers) are built and tested in virtual machines; in each, something is still open that only a person can do (a
 login with a real account, a week as a node, the real PC; see their results). Started on 28 December 2026, for one PC model (GMKtec
 EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its own
 (FRIDE-BUCKETS.md).
@@ -558,6 +558,69 @@ one of GitHub's.
   one of the made-up packets is SCTP's and ends too early. It does that before our system sees
   anything. The test's cable keeps such packets from it now; newer versions of QEMU do not mind.
 
+## Milestone 4c: containers, the result
+
+`containers run nginx`: images from Docker Hub run in cells of our own, with Docker's commands
+and without Docker. How to use it, what it can do and what not: [CONTAINERS.md](CONTAINERS.md).
+
+| Condition | Result |
+| --- | --- |
+| 1. Ready-made images | **Yes**: 35 images tried on ARM, 33 run as they are, and the seven of them that were tried on x86-64 too. Pi-hole needs one setting, which it names itself. Elasticsearch does not run: it insists on filters for calls, which our kernel does not have |
+| 2. Docker's commands | **Yes**, the usual ones. No `build` and no `compose` yet |
+| 3. Walls | **Yes**: a container reaches nothing of this computer, not even what Docker leaves open |
+| 4. Restart, killed service | **Yes**, checked each time |
+| 5. Light | **Yes**, see below |
+
+| Check | Result |
+| --- | --- |
+| All checks, ARM | 78 of 78 in 575 s |
+| All checks, x86-64 on GitHub's computers | 97 of 97: 83 on an Intel Xeon 6975P-C in 906 s, where the 14 with virtual machines of ours are not possible, and those 14 on an AMD EPYC 9V74 in 252 s. Claude Code 100 of 100 in a row |
+
+| Size and speed, on ARM | |
+| --- | --- |
+| On the disk | 870 KB for command, service and keeper |
+| In memory | nothing while no container runs, then 0.9 MB for the service and 1.0 MB for the keeper of each container. The smallest program in Go that waits like a keeper needs 3.3 MB |
+| A container, from the command to its end | 2.1 ms, a hundred in a row |
+| Thirty at once | 0.1 s to start, 0.1 s to remove |
+| A real image from Docker Hub | 2 to 5 s the first time |
+| Our code | 3,200 lines of Blood, 1,060 of Go for images, about 700 more in the kernel |
+
+**What Blood was like**
+
+- **It did the job.** No moment came at which we had to go back to Go. The trial (calls to the
+  system, sockets, children, C's structures, both processors) passed on the first day of trying.
+- **Good:** small programs without anything around them; it refuses what may go wrong, such as an
+  error nobody looks at, and says exactly where and often how to put it right; it makes programs
+  for both processors on either of them. Who touches files or calls the system has to say so in
+  each function's head, which shows at once what a function can do.
+- **Bad:** it is ten days old. Its own list of errors has about fifty that speak of wrong
+  machine code. We met none, in 3,200 lines and all checks. Its encryption is not checked by anybody.
+  Some ordinary things do not work yet, for example to keep a function that remembers something, or
+  to hand on one that can fail. Nobody else knows the language, so there is nobody to ask.
+- **Whether it was worth it:** yes, for one reason: there is a keeper for each container, and in Blood it
+  needs less than a third of the memory. In Go it would have been written faster.
+
+**What turned out different**
+
+- **epoll lost what came after a connection was made.** nginx watches a socket first and connects
+  it then. We noted where to listen when the watching began, and connecting changed that place. If
+  the answer took a moment, nginx waited for ever. It had been so since milestone 1; most programs
+  connect first, or the answer was there already. `calls` now tries it for each kind of socket,
+  and on a real Linux.
+- **Shared memory of the old kind** (System V) was missing. PostgreSQL wants a piece of it, to be
+  sure that it runs only once.
+- **Number 1.** We first thought it would do if number 1 *means* the first process. Programs that
+  are a small system themselves (s6, in all images of linuxserver.io) ask for their own number and
+  stop if it is another.
+- **A cell that has only short addresses must say so.** PHP tried the long one (IPv6) first, which
+  seemed to lead somewhere, and waited.
+- **Most mistakes were ours, not the language's**: files that only their owner could read, because
+  the service makes all files so; a keeper that listened a moment too late.
+
+**Known gaps** are in [CONTAINERS.md](CONTAINERS.md#known-gaps). One is the kernel's alone: programs
+that want to be told by a signal that data has come (`FIOASYNC`, `SIGIO`) may say so, but no signal
+comes. None of those we tried relies on it.
+
 ## What we take from Capybara
 
 [Capybara](https://github.com/adrianliechti/capybara) is an operating system
@@ -601,7 +664,7 @@ approach works.
 | Question | Choice | Why |
 | --- | --- | --- |
 | Kernel language | **Rust** | The kernel is the wall between secrets that must stay apart. Rust rules out most memory errors at compile time. Go in a kernel means giving up its memory management and goroutines and relying on Go internals that change between releases |
-| Everything above the kernel | **Go** | Same language as fridolin and FrIDE |
+| Everything above the kernel | **Go** | Same language as fridolin and FrIDE. One exception: the command and service for containers are in [Blood](https://blood-lang.org/), an experiment the owner asked for. They run without rights, so a young compiler can do no harm elsewhere |
 | Program interface | Linux's calls, plus a few of our own for cells, buckets and updates | Claude Code runs unchanged |
 | Processors | x86-64 first: it is the PC's, and a milestone passes only there. ARM second, from M0 on | A Mac with an M processor can only emulate x86-64, slowly. The ARM build runs there in a virtual machine at nearly full speed |
 | Where it runs | The GMKtec EVO-X1 Pro and virtual machines, from one image per processor type | Nothing else is supported at first. Virtual machines are a product target, not only a test tool |
@@ -742,12 +805,33 @@ How, decided on 30 December 2026:
 | Network | A small network of its own for each machine, in the keeper's cell: it answers as the router, and only plain streams go over its line to the service, which decides about each and makes the connection. (First the service was to be the router itself.) | A machine that has no way to a place cannot be tricked into one, and whatever packets it makes up, they stay in the empty cell |
 | Graphics | **None but the plain screen**: office, browser, administration; not games, not video work | A graphics card for one machine alone needs a second one, or parts of the PC that only it can show |
 
+**M4c: containers. Built on 2 January 2027, see the result above.** Wanted by the owner: Linux
+containers as with Docker, very light, and as an experiment in the new language Blood. First a
+trial whether Blood can do it at all; if it fails, the same in Go.
+*Done when*, on both processors:
+1. Ready-made images from Docker Hub run unchanged, among them some that start as root and
+   become another user, and some with a small system of their own.
+2. Docker's usual commands work, with its output and its codes.
+3. A container reaches nothing of this computer, and its program has no rights outside.
+4. They survive a restart of the system and a killed service.
+5. Nothing of it is in memory while no container runs, and less than 2 MB for each that does.
+
+How, decided on 1 January 2027:
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| The wall | Our cells, extended by users of their own | They hold the brains already. A virtual machine for each would cost memory and time, and needs an AMD processor |
+| Layers | A volume for each, a container is a copy of the last one | Our disk copies a volume in no time. Nothing has to be laid over each other while programs run |
+| Who keeps them | A service without rights, and a small keeper for each container | Docker's service is root, and so is everybody who may talk to it |
+| Downloads | Go, not Blood | They need encryption, and Blood's own says that nobody should rely on it yet |
+| Its name | `containers`, not `docker` | A program that finds `docker` expects all of it |
+
 **M5: the core moves in.** Only with an explicit yes from whoever runs that core.
 *Done when* the core has moved there and back once, a backup made there was
 restored elsewhere, and WhatsApp stayed paired.
 
-**Later:** service images (Postgres and similar, unpacked and run as cells,
-without Docker), Raspberry Pi, WiFi, Codex and Antigravity as add-ons.
+**Later:** building images and `compose` for [containers](CONTAINERS.md), so that FrIDE's stacks
+run here; Raspberry Pi, WiFi, Codex and Antigravity as add-ons.
 
 Size targets, checked from M1 on: kernel and our services under 20 MB; whole
 image with Claude Code, FrIDE and tools under 1.5 GB (today's core image is
@@ -809,7 +893,8 @@ programs arrive in memory with the kernel, and the serial port is the screen.
 | Data loss from a young file system | Backups off the machine from the first day; the core moves last |
 | It never ends: drivers, new hardware, upkeep | One supported PC model and virtual machines, nothing else |
 | Anthropic lists Linux, macOS and Windows as supported, not our system | We run their program unchanged, with the user's own login. Problems are ours to solve |
-| FrIDE stacks that need Docker do not run | Service images later; until then such tasks run on another node |
+| FrIDE stacks that need Docker do not run | Single containers run since M4c. Stacks also need `compose` and `build`; until then such tasks run on another node |
+| Blood, the language of the container program, is ten days old. It may change, or stop | One fixed version, checked by its sum. The program is 3,200 lines and could be written again in Go in a day; the walls and the downloads do not depend on it |
 
 **Nobody has to wait for this.** The Linux-based FridolinOS stick is finished
 and stays the way to use such a PC until M5.
