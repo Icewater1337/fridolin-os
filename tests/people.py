@@ -41,7 +41,7 @@ def start(words, argv, uid=LEADER, **keys):
 def inside(name, *args, words=(), uid=LEADER, **keys): return start([*USUAL, *words], ["python3", ME, name, *map(str, args)], uid, stdout=subprocess.PIPE, text=True, **keys)
 def well(p, last="fine\n"): out, _ = p.communicate(timeout=30); assert p.returncode == 0 and out.endswith(last), (p.returncode, out); return out
 def line(p, want): l = p.stdout.readline(); assert l == want + "\n", l
-def number(p): "of the cell"; return next(l.split()[0] for l in open("/proc/cells") if l.split()[1] == str(p.pid))
+def number(p, gone=None): "of the cell; gone when it has ended"; n = next((l.split()[0] for l in open("/proc/cells") if l.split()[1] == str(p.pid)), gone); assert n, "no cell"; return n
 def caps(): return {l.split(":")[0]: int(l.split()[1], 16) for l in open("/proc/self/status") if l.startswith("Cap")}
 
 # ---------------------------------------------------------------- inside
@@ -199,7 +199,7 @@ def joining():
     q = start(words, [*run, "on"], stdout=subprocess.PIPE, text=True); line(q, "fine"); p.kill(); assert p.wait() == -9 and q.wait(5) == -9 and len(open("/proc/cells").readlines()) == 1
     # Nobody gets in while it ends.
     for i in range(60):
-        p = start(USUAL, ["sh", "-c", "echo; sleep 0.0%d" % (i % 5)], stdout=subprocess.PIPE, text=True); line(p, ""); n = number(p) if os.path.exists(f"/proc/{p.pid}/exe") else 1; qs = [subprocess.Popen(["python3", ME, "try", str(n)], stderr=subprocess.DEVNULL) for _ in range(3)]; p.wait(); [q.wait(9) for q in qs]
+        p = start(USUAL, ["sh", "-c", "echo; sleep 0.0%d" % (i % 5)], stdout=subprocess.PIPE, text=True); line(p, ""); n = number(p, "1"); qs = [subprocess.Popen(["python3", ME, "try", str(n)], stderr=subprocess.DEVNULL) for _ in range(3)]; p.wait(); [q.wait(9) for q in qs]
     assert len(open("/proc/cells").readlines()) == 1, open("/proc/cells").read()
 def terminals():
     a, b = pty.openpty()
