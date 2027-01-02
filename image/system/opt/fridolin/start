@@ -8,9 +8,13 @@ fi
 export FRIDOLIN_HOME=/data/fridolin FRIDOLIN_CONFIG=/data/fridolin/config.json
 export FRIDOLIN_CONTAINER=1 HOME=/data/fridolin/home TZ=UTC LANG=C.UTF-8
 export PATH=/usr/local/bin:/usr/bin:/bin
-mkdir -p "$HOME"
-if [ ! -e "$FRIDOLIN_CONFIG" ]; then
-	/opt/fridolin/fridolin init --config "$FRIDOLIN_CONFIG" --data-dir "$FRIDOLIN_HOME" --claude-path /usr/local/bin/claude
-	python3 /opt/fridolin/first.py "$FRIDOLIN_CONFIG"
+if [ -e /data/node/node.json ]; then
+	export HOME=/data/home # a node: its core, if it is here, came by a move
+else
+	mkdir -p "$HOME"
+	if [ ! -e "$FRIDOLIN_CONFIG" ]; then
+		/opt/fridolin/fridolin init --config "$FRIDOLIN_CONFIG" --data-dir "$FRIDOLIN_HOME" --claude-path /usr/local/bin/claude
+		python3 /opt/fridolin/first.py "$FRIDOLIN_CONFIG"
+	fi
 fi
 exec /opt/fridolin/fridolin "$@"

@@ -8,5 +8,13 @@ fi
 # Its home, with the logins of Claude Code, is not in its own folder: that one is
 # hidden from the sessions it runs.
 export HOME=/data/home TZ=UTC LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin
+# The core can move here. Then the node runs it as its child, with this data.
+export FRIDOLIN_BOX_CORE=1 FRIDOLIN_HOME=/data/fridolin FRIDOLIN_CONFIG=/data/fridolin/config.json FRIDOLIN_CONTAINER=1
 cd "$HOME" 2>/dev/null || cd / # it is there once the machine has joined
+# Who joined before the core could move here has not said yet that this is a whole
+# machine, where the core must not open its page to the local network.
+j=/data/node/node.json
+if [ "${1:-}" = run ] && [ -e $j ] && jq -e '.box and (.box.system | not)' $j >/dev/null; then
+	jq '.box.system = "fridolin-os"' $j >$j.new && chmod 600 $j.new && mv $j.new $j
+fi
 exec /opt/fridolin/fridolin node "$@" --state-dir /data/node

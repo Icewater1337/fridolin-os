@@ -2,29 +2,71 @@
 # Makes this machine a node of a fridolin core that runs elsewhere, instead of a
 # core. Also called fridolin-join.
 # usage: fridolin-join CODE CORE [NAME]
+#        fridolin-join --own [NAME]
 # CODE and CORE are in the message that "!join" brings, behind --code and --core.
+# With --own the machine keeps the core that runs here and becomes its first node;
+# only then can that core move to another machine.
 # The machine gets an address of its own in the core's Tailscale network: open
 # the link it shows and sign in there. What a node offers does nothing until it
-# is approved on the core.
+# is approved on the core. Later the core itself can move here: !movecore NAME
 set -eu
-[ $# -ge 2 ] || { sed -n '2,9s/^# //p' "$0"; exit 2; }
-code=$1 core=$2 name=${3:-fridolin-os}
+own=
+case "${1:-}" in
+--own) own=yes name=${2:-fridolin-os} ;;
+"" | -*) set -- ;;
+*) code=$1 core=${2:-} name=${3:-fridolin-os} ;;
+esac
+[ $# -ge 2 ] || [ "$own" ] || { sed -n '2,12s/^# //p' "$0"; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "only as root"; exit 1; }
 grep -q ' /data ' /proc/mounts || { echo "this machine has no disk to keep that on"; exit 1; }
 if [ -e /data/node/node.json ]; then echo "it is a node already: fridolin-node status"; exit 1; fi
-for d in node home work shared backups; do install -d -o fridolin -g fridolin -m 700 /data/$d; done
+for d in node work shared backups; do install -d -o fridolin -g fridolin -m 700 /data/$d; done
+c=/data/fridolin/config.json log=/data/system/log/fridolin.log
+if [ "$own" ]; then
+	[ -e $c ] || { echo "no core has run here yet"; exit 1; }
+	if ! jq -e '.nodes.enabled and .core.tailnet.enabled' $c >/dev/null; then
+		jq '.nodes.enabled = true | .core.tailnet.enabled = true' $c >$c.new
+		chown fridolin:fridolin $c.new && chmod 600 $c.new && mv $c.new $c
+		echo "The core joins your Tailscale network first."
+		n=$(wc -l <$log); sys stop fridolin; sys start fridolin
+		shown=
+		until tail -n "+$((n + 1))" $log | grep -q 'Tailnet: dashboard at'; do
+			link=$(tail -n "+$((n + 1))" $log | sed -n 's/.*go to: \(http[^ ]*\).*/\1/p' | tail -1)
+			if [ "$link" != "$shown" ]; then shown=$link; echo "Open this link and sign in: $link"; fi
+			sleep 1
+		done
+	fi
+	j=$(fridolin nodes join-code --json) code=$(echo "$j" | jq -r .code) core=$(echo "$j" | jq -r .core)
+else
+	install -d -o fridolin -g fridolin -m 700 /data/home
+fi
 /opt/fridolin/node tailnet --name "$name"
-/opt/fridolin/node join "$code" --core "$core" --name "$name" --box --box-no-fride \
+/opt/fridolin/node join "$code" --core "$core" --name "$name" --box --box-system fridolin-os --box-no-fride \
 	--allow uname --allow uptime= --allow df \
 	--root /data/shared:rw --backup-root /data/backups --workstation --workstation-root /data/work
-# From now on: a node, no core. These files take the place of the system's own.
+# From now on the node always runs, and a core only as its child. These files take the
+# place of the system's own.
 mkdir -p /data/system/services
-printf 'run /opt/fridolin/start run --container --no-whatsapp\nuser fridolin\noff yes\n' >/data/system/services/fridolin
+old=/data/system/services/fridolin
+sets=$([ ! -e $old ] || sed -n 's/^set \{1,\}//p' $old)
+printf 'run /opt/fridolin/start run --container --no-whatsapp\nuser fridolin\noff yes\n' >$old
 {
-	printf '# a node of the core at %s\nrun    /opt/fridolin/node run\nuser   fridolin\nfolder /data/node\nneeds  data network time\ngrace  30\n' "$core"
+	printf '# a node of the core at %s\nrun    /opt/fridolin/node run\nuser   fridolin\nfolder /data/node\nneeds  data network time\ngrace  45\n' "$core"
 	[ -z "${TS_CONTROL_URL:-}" ] || echo "set    TS_CONTROL_URL=$TS_CONTROL_URL"
+	[ -z "$own" ] || [ -z "$sets" ] || echo "$sets" | sed 's/^/set    /'
 } >/data/system/services/node
 sync
 sys stop fridolin
+if [ "$own" ]; then
+	# Claude Code's login and the rest of its home stay with the machine, and the core's
+	# data with the core.
+	if [ -e /data/fridolin/home ] && [ ! -e /data/home ]; then mv /data/fridolin/home /data/home; fi
+	install -d -o fridolin -g fridolin -m 700 /data/home
+	/opt/fridolin/node core-host adopt
+else
+	# What a core of this machine had before lies beside the new, empty folder.
+	if [ -e /data/fridolin ]; then mv /data/fridolin "/data/fridolin-before-$(date +%s)"; fi
+	install -d -o fridolin -g fridolin -m 700 /data/fridolin
+fi
 sys load
 echo "This machine is a node now. Approve it on the core: !approve in your chat, or on the page Nodes."

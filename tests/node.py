@@ -5,65 +5,14 @@
 # computer: tests/node.py ARCH [MINUTES] (make fridolin-node). With MINUTES it
 # goes on that long, pulls a plug or stands still now and then, and shows memory.
 # The core is unpaired and empty, the AI is the fake one.
-import base64, http.client, json, os, random, re, signal, socket, subprocess, sys, threading, time
-os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/.."); arch = sys.argv[1]; minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 0
-folder = os.environ.get("FOLDER", f"out/node-{arch}"); image = os.environ.get("IMAGE", f"out/system-{arch}.img"); os.makedirs(folder, exist_ok=True); slow = 1 if arch == "arm64" else 6 # emulated on the Mac
+import base64, http.client, json, os, random, re, sys, threading, time
+from fleet import *
+minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 0; token = ""; PORT = 0
 PACE = float(os.environ.get("PACE", 1)) # 0: one round right after the other
-helpers = []; machines = {}; token = ""; PORT = 0
-
-def helper(*command):
-    p = subprocess.Popen(command, stdout=subprocess.PIPE, text=True); helpers.append(p); port = p.stdout.readline().strip()
-    threading.Thread(target=lambda: [0 for _ in p.stdout], daemon=True).start(); return port
-ai = helper(sys.executable, "tests/claude-run/mock.py", "0"); net = helper("out/tailnet-for-tests")
-SETTINGS = f"TS_CONTROL_URL=http://10.0.2.2:{net} ANTHROPIC_BASE_URL=http://10.0.2.2:{ai} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1".split()
-
-# Nothing of a test goes to anybody outside.
-ALONE = "echo 127.0.0.1 acme-v02.api.letsencrypt.org api.anthropic.com platform.claude.com console.anthropic.com claude.ai statsig.anthropic.com >>/etc/hosts"
-
-def end(why=""):
-    for m in machines.values(): m.plug()
-    for p in helpers: p.kill()
-    if why:
-        for m in machines.values(): print(f"--- {m.name}\n" + "\n".join(l[:300] for l in m.said[-40:]))
-        print("NODE FAIL", why)
-    sys.stdout.flush(); os._exit(bool(why))
-
-signal.signal(signal.SIGTERM, lambda *_: end("stopped"))
-
-class Machine:
-    def __init__(self, name, job, card="user", new=False):
-        self.name = name; self.said = []; self.began = time.time(); disk = f"{folder}/{name}.disk"
-        if new:
-            with open(disk, "wb") as f: f.truncate(4 << 30)
-        self.p = subprocess.Popen(["out/vm", "-arch", arch, "-mem", "3G", "-image", image, "-net", card, "-disk", disk, "-monitor", f"unix:{folder}/{name}.monitor,server,nowait", "-up", "-job", job],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-        machines[name] = self; self.log = open(f"{folder}/{name}.log", "w" if new else "a"); self.reader = threading.Thread(target=self.listen, daemon=True); self.reader.start()
-    def listen(self):
-        for l in self.p.stdout:
-            l = l.decode(errors="replace").rstrip(); self.said.append(l); self.log.write(l + "\n"); self.log.flush()
-            # Somebody opens the link and signs in.
-            for link in re.findall(r"http://10\.0\.2\.2:\d+(/auth/\S+)", l):
-                c = http.client.HTTPConnection("127.0.0.1", int(net), timeout=10); c.request("GET", "/yes" + link); c.getresponse().read()
-    def wait_for(self, pattern, most=60):
-        stop = time.time() + most * slow; n = 0
-        while time.time() < stop and (self.p.poll() is None or n < len(self.said)):
-            while n < len(self.said):
-                if m := re.search(pattern, self.said[n]): return m
-                n += 1
-            time.sleep(.02)
-        end(f"{self.name} never said {pattern}")
-    def stand_still(self, seconds):
-        "what happens to it when its computer sleeps"
-        with socket.socket(socket.AF_UNIX) as m: m.connect(f"{folder}/{self.name}.monitor"); m.sendall(b"stop\n"); time.sleep(seconds); m.sendall(b"cont\n"); time.sleep(.5)
-    def plug(self):
-        "pulls it: no goodbye"
-        try: os.killpg(self.p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError): pass
-        self.p.wait(); self.reader.join(10)
 
 def core(new=False):
     global PORT
-    with socket.socket() as f: f.bind(("127.0.0.1", 0)); PORT = f.getsockname()[1]
+    PORT = free_port()
     set_up = "import json\nn='/data/fridolin/config.json'\nc=json.load(open(n))\nc['nodes']={**c.get('nodes',{}),'enabled':True}\nc['allowed_numbers']=['15550100001@s.whatsapp.net']; c['debounce']={'quiet_ms':0}; c['policy']={**c.get('policy',{}),'max_runs_per_hour':9999}; c['core']={**c.get('core',{}),'tailnet':{'enabled':True}}\njson.dump(c,open(n,'w'),indent=1)"
     job = f"""{ALONE}
 sys stop fridolin
@@ -92,15 +41,6 @@ def call(method, may_fail=False, **params):
         if may_fail: return None
         end(f"{method} {str(params)[:200]}: {s} {b[:500]}")
     return json.loads(b)["result"]
-def until(what, f, most=60):
-    t = time.time()
-    while time.time() < t + most * slow:
-        if v := f(): return v, time.time() - t
-        time.sleep(.05)
-    end(what)
-def expect(ok, what):
-    print("ok   " if ok else "WRONG", what, flush=True)
-    if not ok: end(what)
 
 LOGIN = json.dumps({"env": {"ANTHROPIC_API_KEY": "dummy-not-a-key", **dict(x.split("=", 1) for x in SETTINGS[1:])}}) # the node's own, as somebody would set it up there
 NODE = ALONE + "; tail -n 0 -F /data/system/log/node.log 2>/dev/null & while sleep 5; do set -- $(ps -eo rss,args | awk '/[f]ridolin node run/{if ($1 > a) a = $1} {s += $1} END{print a, s}'); echo \"state agent $1 KB, all programs $2 KB, files in memory $(du -skxc /tmp /run /var /root /home /etc 2>/dev/null | tail -1 | cut -f1) KB, $(awk '/^(MemFree|Cached|Slab)/{printf \"%s %d MB, \", $1, $2 / 1024}' /proc/meminfo) cells $(tail -n +2 /proc/cells | wc -l)\"; done"

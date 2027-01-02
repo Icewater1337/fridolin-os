@@ -7,6 +7,7 @@
 # make fridolin-inside  fridolin's own tests and its brains in cells, inside it
 # make fride-check      FrIDE with buckets, inside it (x86-64)
 # make fridolin-node    a core and a node, two machines, all by themselves
+# make fridolin-move    the core moves: from Docker to this system, between two with it, and back
 # ARCH=arm64 builds for ARM instead of x86-64 (needs no emulation on a Mac).
 ARCH ?= amd64
 RUNS ?= 3
@@ -118,7 +119,7 @@ out/system-$(ARCH).tar: image/Dockerfile | out
 	docker build --platform linux/$(ARCH) --target system --output type=tar,dest=$@ image
 
 out/fridolin-$(ARCH): FORCE | out
-	cd $(FRIDOLIN) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X $$(go list -m)/internal/version.version=$$(git describe --tags --always)" -o $(CURDIR)/$@ ./cmd/fridolin
+	cd $(FRIDOLIN) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -buildvcs=false -ldflags "-s -w -X $$(go list -m)/internal/version.version=$$(git describe --tags --always --abbrev=8)" -o $(CURDIR)/$@ ./cmd/fridolin
 
 # FrIDE, built from what a checkout knows of its repository's main branch. FRIDE
 # names another place, also in local.mk, a file for this computer only.
@@ -166,6 +167,12 @@ $(TESTS)/list: $(SOURCE)/version
 fridolin-node: system out/tailnet-for-tests
 	python3 tests/node.py $(ARCH) $(MINUTES)
 
+# Two parts that do not need each other. The second waits 18 minutes for a move that was
+# broken off; OWN= leaves it out.
+OWN ?= yes
+fridolin-move: system out/tailnet-for-tests
+	python3 tests/move.py $(ARCH) & p=$$!; r=0; $(if $(OWN),python3 tests/move.py $(ARCH) own || r=1;) wait $$p || r=1; exit $$r
+
 # Tailscale's own test server, built with the versions that fridolin uses.
 out/tailnet-for-tests: tests/tailnet/main.go $(SOURCE)/version
 	mkdir -p $(SOURCE)/cmd/tailnet-for-tests && cp tests/tailnet/main.go $(SOURCE)/cmd/tailnet-for-tests/
@@ -206,4 +213,4 @@ lint:
 # Large, and used again.
 .SECONDARY:
 FORCE:
-.PHONY: all key system guest-check fride-check fridolin fridolin-check fridolin-inside fridolin-node node run check lint FORCE
+.PHONY: all key system guest-check fride-check fridolin fridolin-check fridolin-inside fridolin-node fridolin-move node run check lint FORCE
