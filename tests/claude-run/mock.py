@@ -22,6 +22,13 @@ def asked(messages):
             if x.get("type")=="text" and (r:=re.findall(r"please call: (\w+) (.*?) :done",x["text"],re.S)): return r[-1],None
             if x.get("type")=="text" and (r:=re.findall(r"please run: (.*?) :end",x["text"],re.S)): return r[-1],None
     return None,None
+# FrIDE's orchestrator wants its answer in a shape of its own. "please decide: {...} :so" in
+# the last thing it was told is that answer; without one there is nothing to say or to do.
+# Claude Code may put a word of its own, as "system", after it.
+def last(messages): return next((m["content"] for m in reversed(messages) if m["role"]=="user"),"")
+def decided(messages):
+    c=last(messages); t=c if isinstance(c,str) else "".join(x.get("text","") for x in c if x.get("type")=="text")
+    r=re.findall(r"please decide: (.*?) :so",t,re.S); return words(r[-1]) if r else {"say":"","needsUser":False,"actions":[]}
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
     def log_message(self,*a): pass
@@ -36,7 +43,9 @@ class H(http.server.BaseHTTPRequestHandler):
         tools=[t.get("name") for t in d.get("tools",[])]
         place=re.search(r"work in (/work/\w+)",s); place=place.group(1) if place else "/work"
         run,said=asked(d.get("messages",[]))
-        if isinstance(run,tuple):
+        if "StructuredOutput" in tools and not (isinstance(c:=last(d["messages"]),list) and c[-1].get("type")=="tool_result"): blocks=[("tool_use","t%d"%time.time_ns(),"StructuredOutput",decided(d["messages"]))]; stop="tool_use"
+        elif "StructuredOutput" in tools: blocks=[("text","so be it")]; stop="end_turn"
+        elif isinstance(run,tuple):
             name=next((t for t in tools if t.endswith("__"+run[0])),None)
             if name: blocks=[("tool_use","t%d"%time.time_ns(),name,words(run[1]))]; stop="tool_use"
             elif "ToolSearch" in tools and s.count('"search')<4: blocks=[("tool_use","search%d"%time.time_ns(),"ToolSearch",{"query":run[0],"max_results":3})]; stop="tool_use" # it brings the tool

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Lets the core hand coding work to the FrIDE of this machine. Also called
+# fridolin-fride; "fridolin-join" does it once for every node, and again is no harm.
+# What the core gets there: FrIDE's own tasks, and the buckets that you open to it, no
+# others: fride bucket companion NAME on. On the core you approve it with the node.
+set -eu
+[ "$(id -u)" = 0 ] || { echo "only as root"; exit 1; }
+[ -e /data/node/node.json ] || { echo "this machine is no node yet: fridolin-join"; exit 1; }
+mine=/data/system/services/fride at=http://127.0.0.1:17777
+if ! grep -qs '^run .*--under-fridolin' $mine; then
+	mkdir -p /data/system/services
+	from=$mine; [ -e $mine ] || from=/etc/system/services/fride
+	sed 's|^\(run .*/opt/fride/start serve\)|\1 --under-fridolin|' $from >$mine.new
+	mv $mine.new $mine
+	sys load
+	sys restart fride
+fi
+n=0
+until curl -fs -o /dev/null $at/api/places; do
+	n=$((n + 1)); [ $n -lt 600 ] || { echo "FrIDE does not answer: sys log fride"; exit 1; }
+	sleep .1
+done
+# A code that works once. It goes through this shell and no file.
+code=$(/opt/fride/start pair-companion --json | jq -r .code)
+/usr/lib/fridolin-os/fridolin/node fride pair --url $at --code "$code"

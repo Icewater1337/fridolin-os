@@ -109,7 +109,11 @@ format vda [erase]      open vda      close vda [drop]      check vda [data]
 unlock vda FIRST KEY    lock vda      (encryption: makes the disk vda-clear, or ends it)
 create vda:data         snapshot vda:data vda:data@monday   delete vda:data@monday
 copy vda:data@monday vda:other        mount vda:data /data  unmount /data
+show /data/a/folder /opt/b            hide /opt/b
 ```
+
+`show` puts a folder of a disk over another one, for reading only; what was there comes back with
+`hide`. fridolin's published versions lie over the one of the system that way.
 
 `format` refuses a disk that is not empty, unless told `erase`. `check` compares
 everything with everything; with `data` it also reads all contents.

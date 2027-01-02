@@ -3,7 +3,8 @@
 # Code in two buckets at the same time, neither finds the other, and a bucket that
 # crashes leaves the other one, FrIDE and above all fridolin as they were.
 # usage: two-buckets.py AI, the host:port of the fake server (tests/claude-run/mock.py)
-import base64, http.client, json, os, re, socket, struct, subprocess, sys, threading, time
+import http.client, json, os, re, subprocess, sys, threading, time
+from tab import Tab
 AI, FRIDE, CORE = sys.argv[1], 17777, 18765; IDS = ("private", "work"); T0 = time.monotonic()
 def need(ok, what="", *more):
     if not ok: raise AssertionError(" ".join(map(str, (what,) + more)))
@@ -26,31 +27,7 @@ def sh(i, script, *a, ok=True, most=120):
     p = subprocess.run(AS + ["sbx", "exec", machine(i), "sh", "-c", script, "x", *a], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=most)
     if ok: need(p.returncode == 0, i, script[:80], p.returncode, p.stderr[-500:])
     return p.stdout
-class Terminal:
-    "one of FrIDE's tabs, as the browser has it: a websocket"
-    def __init__(self, i, task, kind):
-        ident = call("POST", f"/api/node/@{i}/tasks/{task}/terminals", {"kind": kind})["id"]; self.seen = ""; self.s = socket.create_connection(("127.0.0.1", FRIDE))
-        self.s.sendall(f"GET /ws/term?node=@{i}&id={ident} HTTP/1.1\r\nHost: 127.0.0.1:{FRIDE}\r\nOrigin: http://127.0.0.1:{FRIDE}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n".encode())
-        self.f = self.s.makefile("rb"); need(b" 101 " in self.f.readline(), "no terminal")
-        while self.f.readline().strip(): pass
-        threading.Thread(target=self.listen, daemon=True).start(); self.put({"type": "resize", "cols": 160, "rows": 50})
-    def listen(self):
-        try:
-            while h := self.f.read(2):
-                n = h[1] & 127; n = struct.unpack(">H", self.f.read(2))[0] if n == 126 else struct.unpack(">Q", self.f.read(8))[0] if n == 127 else n; b = self.f.read(n)
-                if h[0] & 15 in (0, 1, 2): self.seen += b.decode(errors="replace")
-                elif h[0] & 15 == 9: self.frame(10, b)
-        except (OSError, ValueError, struct.error): pass
-    def frame(self, kind, b): self.s.sendall(bytes([128 | kind]) + (bytes([128 | len(b)]) if len(b) < 126 else bytes([254]) + struct.pack(">H", len(b))) + bytes(4) + b)
-    def put(self, m): self.frame(1, json.dumps(m).encode())
-    def type(self, t): self.put({"type": "data", "data": t})
-    def text(self): return re.sub(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.", " ", self.seen)
-    def wait(self, pattern, most=120):
-        end = time.monotonic() + most
-        while time.monotonic() < end:
-            if m := re.search(pattern, self.text(), re.S): return m
-            time.sleep(.1)
-        raise AssertionError(f"the terminal never showed {pattern!r}: {self.text()[-1500:]}")
+def Terminal(i, task, kind): return Tab(FRIDE, f"@{i}", call("POST", f"/api/node/@{i}/tasks/{task}/terminals", {"kind": kind})["id"])
 
 # fridolin is asked all the time, from now to the end.
 class Watch(threading.Thread):

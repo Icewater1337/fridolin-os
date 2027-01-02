@@ -26,7 +26,8 @@ not touched; it gets one more node, as from any other computer.
    It shows a link of Tailscale. Open it in your browser and sign in: the machine gets an
    address of its own in your network. The code works for ten minutes; if that was too
    short, take a new one and repeat the line.
-4. Answer fridolin's message in WhatsApp with `!approve`.
+4. Answer fridolin's message in WhatsApp with `!approve`, once the window says "This
+   machine is a node now".
 
 For Claude Code on the node, sign in once, in the same window:
 
@@ -46,11 +47,36 @@ not encrypted.** A machine that is [installed](INSTALL.md) from the stick can en
 | Files | `/data/shared`, reading and writing |
 | Backups | in `/data/backups` |
 | Claude Code and a shell | in `/data/work`, each in a [cell](CELLS.md) |
+| FrIDE | Coding work, and its questions and news back in your chat. Of FrIDE's [buckets](BUCKETS.md) only those that you [open](#coding-work-in-a-bucket) |
 
 More or less of it: `fridolin-node help`. fridolin asks you again when it is more.
 
 `sys` shows how it is, `sys log node` what it said last, `fridolin-node status` what it
 offers. `!revoke` on the core sends it away.
+
+## Coding work in a bucket
+
+FrIDE comes with the system and is connected to the node by `fridolin-join`. A machine that
+joined before it did that is connected with `fridolin-fride`.
+
+A bucket is closed to fridolin until you open it, in FrIDE in the bucket's settings or at the
+console:
+
+```
+fride bucket companion NAME on
+```
+
+Then tell fridolin what you want and in which bucket. It hands the work to FrIDE there, its
+questions come to your chat, and so does the end.
+
+- A bucket that sleeps wakes up for work, and for nothing else. Asked how the work is doing,
+  fridolin says what it heard last and lets the bucket sleep.
+- fridolin sees only what it started itself. Of a closed bucket it does not learn even the name.
+- The work stays in the bucket. It does not move to another computer and no copy of it goes to
+  the core. When fridolin closes it, FrIDE keeps it in the bucket for 30 more days.
+- Claude Code asks once in each bucket whether it may trust the folder. Answer that in FrIDE, in
+  the tab of the first task; fridolin tells you that it waits.
+- Repositories are added in FrIDE. fridolin cannot do that here.
 
 ## Newer versions of fridolin
 
@@ -122,13 +148,15 @@ a move needs. Keys that the core needs on the machine: `fridolin-node secrets se
 
 ## How it is tested
 
-`make fridolin-node` starts two machines: a core of its own, empty and without WhatsApp,
+`make fridolin-node` starts two machines, twice: a core of its own, empty and without WhatsApp,
 and a node. They see each other only over a Tailscale network that runs on the
 computer. Somebody signs in at the link, the node is approved, and then everything in
 the table above is used, by the core's brain where only that may. Both plugs are
 pulled, and the node stands still for a while as when the computer sleeps; everything comes
 back by itself, with the right time. With `MINUTES=60` it goes on that long and does one of
-these every 5 to 15 minutes. Nothing of it goes to anybody outside.
+these every 5 to 15 minutes. The second pair does coding work in a bucket: the core hands it
+over, is asked, answers, Claude Code commits there, and the core closes it. What is not open to it
+is refused. Nothing of it goes to anybody outside.
 
 `make fridolin-move` lets a core move: from an ordinary computer with Docker to this system and
 back, and between two machines with it. The plug of the core's machine is pulled, and that of the

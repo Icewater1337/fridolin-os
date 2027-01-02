@@ -151,7 +151,7 @@ reads it from its disk instead.
   it is empty), starts the services in `/etc/system/services` and
   `/data/system/services`, starts them again when they end, and keeps what they
   say. One that is needed only now and then waits asleep until somebody opens its
-  socket (`call` in its file). `sys` shows and changes all that; `sys off` switches off in order.
+  socket (`call` in its file) or a file appears (`when`). `sys` shows and changes all that; `sys off` switches off in order.
 
 **What turned out different**
 

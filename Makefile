@@ -166,8 +166,9 @@ $(TESTS)/list: $(SOURCE)/version
 	cd $(SOURCE) && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go test -p 4 -c -vet=off -ldflags "-s -w" -o $(CURDIR)/$(TESTS)/ $(PACKAGES) > /dev/null
 	cd $(SOURCE) && go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' $(PACKAGES) | sed 's#.*/fridolin/##' | grep . | grep -v archtest > $(CURDIR)/$(TESTS)/list
 
+# Two parts that do not need each other.
 fridolin-node: system out/tailnet-for-tests
-	python3 tests/node.py $(ARCH) $(MINUTES)
+	python3 tests/node.py $(ARCH) coding & p=$$!; r=0; python3 tests/node.py $(ARCH) $(MINUTES) || r=1; wait $$p || r=1; exit $$r
 
 fridolin-published: system out/tailnet-for-tests
 	python3 tests/published.py $(ARCH) $(VERSION_OF_FRIDOLIN)

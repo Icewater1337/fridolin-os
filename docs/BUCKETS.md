@@ -43,6 +43,11 @@ sbx ls
 `sbx exec -i NAME bash` runs something in a bucket, `sbx policy ls` shows what each may
 reach, `sys log buckets` what was refused. Only root and FrIDE's user can do that.
 
+**fridolin and a bucket.** Your core can hand work to a bucket that you open to it
+([NODE.md](NODE.md#coding-work-in-a-bucket)). Every other bucket stays closed, and the core does not
+learn that it exists. FrIDE outside the bucket takes what the one inside answers as data, never as
+an order, and passes on only what belongs to the core's own work.
+
 **Where there are none.** Buckets need a processor with AMD-V. On ARM and on Intel there
 are none, and FrIDE says so. If the system runs in a virtual machine, that one's host has to
 allow machines within it (QEMU: `-cpu host` with KVM on AMD). FrIDE itself works without.

@@ -44,6 +44,8 @@ fi
 /usr/lib/fridolin-os/fridolin/node join "$code" --core "$core" --name "$name" --box --box-system fridolin-os --box-no-fride \
 	--allow uname --allow uptime= --allow df \
 	--root /data/shared:rw --backup-root /data/backups --workstation --workstation-root /data/work
+# FrIDE, for the coding work: before the node first says what it offers. Without it the machine is a node all the same.
+/usr/lib/fridolin-os/fridolin/fride || echo "FrIDE is not connected. Later: fridolin-fride"
 # From now on the node always runs, and a core only as its child. These files take the
 # place of the system's own.
 mkdir -p /data/system/services
