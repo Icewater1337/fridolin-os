@@ -4,7 +4,8 @@
 (containers) are built and tested in virtual machines; in each, something is still open that only a person can do (a
 login with a real account, a week as a node, the real PC; see their results). Started on 28 December 2026, for one PC model (GMKtec
 EVO-X1 Pro) and for virtual machines. The FrIDE side is a plan of its own
-(FRIDE-BUCKETS.md).
+(FRIDE-BUCKETS.md). Since 2 January 2027 five more steps stand between the containers and the
+PC, M4d to M4h: what fridolin's core idea needs here and the first plan had left out.
 
 ## The short version
 
@@ -719,19 +720,35 @@ two slots. fridolin updates itself as it does on other machines. This
 fixes the problem from the Linux-based FridolinOS, where a core move would
 have been refused because of different versions.
 
+## fridolin's core idea, and what it asks of this system
+
+fridolin is an assistant with a computer of its own, the core. On the other computers it has
+nodes, its hands there. And the core can move, with everything it knows, to one of these nodes
+when its owner wants that. Much of what it does is writing programs. So here:
+
+1. **Every computer with this system runs the node, always.** The core is a role that a node
+   takes on and gives away again. The node starts it as its own child.
+2. **Only what is fridolin's moves:** its data, its memory, its secrets. Buckets, containers and
+   Windows machines stay on their computer, and the core reaches them through the node there.
+3. **Other computers keep the system they have.** The core moves between them and this one in
+   both directions.
+
 ## What changes in fridolin
 
-Small, and each a normal pull request to `main` once milestone 2 needs it:
+Each is a normal pull request there, and nothing changes for a fridolin on another system:
 
 1. Nothing for cells: our `bwrap` makes them (this was a pull request in the
    first plan).
-2. The host secrets store of the new system (`internal/hostsecrets`).
-   And "Update" on the page Nodes: here it has to call `sys update` with the address of a
-   signed file, because fridolin comes with the system.
-3. Running as a core without a container: service handling, `core`
-   commands and the move (`internal/cli/core.go`, `internal/nodeagent/coremove_native.go`).
-4. FrIDE buckets instead of FrIDE instances: see the FrIDE plan. FrIDE itself needs
-   nothing for our buckets.
+2. Nothing for the host's secrets either: the node keeps them in sealed files of its own, as
+   fridolin's nodes in containers do. (The first plan wanted a new store.)
+3. Nothing large for a core without a container. The first plan was wrong there: a node in a
+   container already runs the core as its child, without Docker. A node here is the same, with
+   one difference that fridolin has to know: there is no container around it. Its ports are not
+   published by anybody, and its addresses are the local network's, so the core must not open
+   its page there (`box.system` in the node's settings).
+4. "Update" on the page Nodes: a service of ours takes the request that the node writes down
+   (M4e).
+5. FrIDE's buckets as a place for fridolin's tasks (M4f).
 
 Tailscale needs no driver: fridolin already carries its own copy inside
 (`internal/tailnet`), as nodes in a box use it today.
@@ -826,12 +843,43 @@ How, decided on 1 January 2027:
 | Downloads | Go, not Blood | They need encryption, and Blood's own says that nobody should rely on it yet |
 | Its name | `containers`, not `docker` | A program that finds `docker` expects all of it |
 
+**M4d: the core moves by itself.** From here to M4h the order of 2 January 2027.
+*Done when*, in virtual machines, with an empty core without WhatsApp:
+1. The core moves from one computer with this system to another and back, asked for in the chat
+   and confirmed there by its owner, with its data, its memory and its secrets.
+2. The same from an ordinary computer, where the core runs in Docker, to this system and back.
+3. A move that fails (the plug of the new place is pulled in the middle) ends with the core
+   running at the old place. There are never two.
+4. The core's page is not reachable from the local network, before or after.
+
+**M4e: fridolin updates itself.** It changes many times a day, and a move needs the same
+version on both sides. So it cannot wait for a new version of this system.
+*Done when*:
+1. fridolin comes from its own published package, unchanged, with all its tools.
+2. "Update" on the page Nodes brings this computer to the core's version, after checking who
+   made the package. Nothing of this system is replaced by it.
+3. A version that does not start goes back to the one before by itself, also after a pulled plug.
+
+**M4f: fridolin gives tasks to buckets.** FrIDE's buckets are where unknown code belongs.
+*Done when* the core, here or elsewhere, starts a task in a bucket of this computer, hears its
+questions and its end, and reaches nothing in a bucket that was not allowed for it.
+
+**M4g: buckets for real projects.**
+*Done when* in a bucket
+1. compilers and packages can be installed, and are still there after a restart,
+2. containers run, with `compose` and with images built there,
+3. projects of the usual kinds (Go, Node, Python, Rust, C) build and pass their own tests.
+
+**M4h: fridolin looks after the computer.**
+*Done when* fridolin can see and, with its owner's approval where something could be lost,
+start, stop and change what runs here: containers, Windows machines, buckets, the system's own
+update, a restart. Each such right is one that the owner gave to the node, and can take back.
+
 **M5: the core moves in.** Only with an explicit yes from whoever runs that core.
 *Done when* the core has moved there and back once, a backup made there was
 restored elsewhere, and WhatsApp stayed paired.
 
-**Later:** building images and `compose` for [containers](CONTAINERS.md), so that FrIDE's stacks
-run here; Raspberry Pi, WiFi, Codex and Antigravity as add-ons.
+**Later:** Raspberry Pi, WiFi, Codex and Antigravity as add-ons.
 
 Size targets, checked from M1 on: kernel and our services under 20 MB; whole
 image with Claude Code, FrIDE and tools under 1.5 GB (today's core image is
@@ -893,7 +941,7 @@ programs arrive in memory with the kernel, and the serial port is the screen.
 | Data loss from a young file system | Backups off the machine from the first day; the core moves last |
 | It never ends: drivers, new hardware, upkeep | One supported PC model and virtual machines, nothing else |
 | Anthropic lists Linux, macOS and Windows as supported, not our system | We run their program unchanged, with the user's own login. Problems are ours to solve |
-| FrIDE stacks that need Docker do not run | Single containers run since M4c. Stacks also need `compose` and `build`; until then such tasks run on another node |
+| FrIDE stacks that need Docker do not run | Single containers run since M4c. `compose` and building images come with M4g, inside the buckets, where such projects are; until then such tasks run on another node |
 | Blood, the language of the container program, is ten days old. It may change, or stop | One fixed version, checked by its sum. The program is 3,200 lines and could be written again in Go in a day; the walls and the downloads do not depend on it |
 
 **Nobody has to wait for this.** The Linux-based FridolinOS stick is finished
