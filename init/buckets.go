@@ -230,8 +230,9 @@ func sbxMain(args []string) int {
 			c.(*net.UnixConn).CloseWrite()
 		}()
 	}
-	code := 255
+	code, ended := 255, false
 	err = eachPart(c, func(kind byte, b []byte) error {
+		ended = ended || kind >= partEnd
 		switch kind {
 		case partOut:
 			_, err := os.Stdout.Write(b)
@@ -249,7 +250,8 @@ func sbxMain(args []string) int {
 		}
 		return nil
 	})
-	if err != nil {
+	// A command that ends without having read all of its input is no broken line.
+	if err != nil && !ended {
 		return complain("sbx: " + err.Error())
 	}
 	if code == 255 {

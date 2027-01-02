@@ -1,5 +1,6 @@
 //! The program image that `tools/mkimage` writes. Layout, all numbers
-//! little-endian: "FOSIMG1\0", count u64, then per entry
+//! little-endian: "FOSIMG1\0", count u32, a number u32 that no other image has (from a
+//! checksum over everything), then per entry
 //!   kind u8, pad u8, path length u16, mode u32, uid u32, gid u32,
 //!   mtime i64 (seconds), size u64, offset u64, device u64, path bytes, and
 //!   for links their target (size bytes); padded to 8 bytes.
@@ -38,6 +39,12 @@ struct Image {
 }
 const RECENT: u32 = 1 << 31;
 static IMAGE: Global<Option<Image>> = Global::new(None);
+static ID: Var<u32> = Var::new(0);
+
+/// Which image this is.
+pub fn id() -> u32 {
+    ID.get()
+}
 
 fn image() -> Option<&'static Image> {
     IMAGE.get().as_ref()
@@ -192,7 +199,9 @@ pub fn load(root: &Arc<Ram>, loaded: &'static [u8]) -> Result<(), String> {
     let u16at = |o: usize| u16::from_le_bytes(img[o..o + 2].try_into().unwrap());
     let u32at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
     let u64at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
-    let count = u64at(8);
+    let count = u32at(8);
+    // The option is for tests: what is on a disk from before is then of another one.
+    ID.set(crate::option("image").and_then(|n| n.parse().ok()).unwrap_or(u32at(12)));
     let mut at = 16;
     let root: Arc<dyn Inode> = root.clone();
     let mut last: (Vec<u8>, Arc<dyn Inode>) = (Vec::new(), root.clone());

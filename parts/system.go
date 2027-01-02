@@ -68,7 +68,7 @@ func WriteSystem(w io.Writer, s System, kernel []byte, image io.ReaderAt, length
 	if string(head[:8]) != "FOSIMG1\x00" {
 		return errors.New("that is no program image")
 	}
-	table, err := tableLength(image, int(le.Uint64(head[8:])))
+	table, err := tableLength(image, int(le.Uint32(head[8:])))
 	if err != nil {
 		return err
 	}

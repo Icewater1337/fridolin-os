@@ -43,7 +43,7 @@ def running_things():
     need(sh("one", "pgrep -x yes; true") == "", "it talks to nobody for ever")
     t = time.monotonic(); need(sh("one", "sleep 60 & echo done") == "done\n"); need(time.monotonic() - t < 10, "waited for what stays")
     t = [threading.Thread(target=lambda i=i: res.append(sh("one", 'echo "$1"; sleep .2', str(i)) == f"{i}\n")) for i in range(20)]; res = []; [x.start() for x in t]; [x.join() for x in t]; need(res == [True] * 20, res)
-    need(sh("one", "stat -c '%a %U' /tmp ~") == "1777 root\n755 agent\n"); need(sh("one", "sudo -n id -u; sudo sh -c 'echo x > /etc/of-root'; stat -c %U /etc/of-root") == "0\nroot\n")
+    need(sh("one", "stat -c '%a %U' /tmp ~") == "1777 root\n755 agent\n"); need(sh("one", "sudo -n id -u; sudo sh -c 'echo x > /etc/of-root; echo echo I stay > /usr/bin/of-root; chmod 755 /usr/bin/of-root'; stat -c %U /etc/of-root") == "0\nroot\n")
 @test
 def two_know_nothing_of_each_other():
     sh("one", "echo secret-of-one > ~/mine; echo x > /tmp/x"); need(sh("two", "ls -A ~ /tmp; cat ~/mine 2>&1; true").find("secret-of-one") < 0)
@@ -141,7 +141,7 @@ def one_that_is_deaf():
 @test
 def what_stays():
     sh("one", "echo kept > ~/kept; mkdir -p ~/d; head -c 30000000 /dev/zero > ~/d/big"); t = time.monotonic(); sbx("stop", "one"); a = time.monotonic(); need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["stopped", "running"])
-    b = time.monotonic(); need(sh("one", "cat ~/kept ~/mine; stat -c %s ~/d/big; ls /tmp") == "kept\nsecret-of-one\n30000000\n"); print(f"     switched off in {a - t:.1f} s, on in {time.monotonic() - b:.1f} s")
+    b = time.monotonic(); need(sh("one", "cat ~/kept ~/mine; stat -c %s ~/d/big; ls /tmp") == "kept\nsecret-of-one\n30000000\n"); need(sh("one", "cat /etc/of-root; /usr/bin/of-root") == "x\nI stay\n" and sh("two", "ls /etc/of-root 2>&1; true").count("No such") == 1, "what root installs"); print(f"     switched off in {a - t:.1f} s, on in {time.monotonic() - b:.1f} s")
     # The keeper of one is killed: the other does not notice, and what was safe is there.
     sh("one", "echo safe > ~/safe; sync"); os.kill(keeper("one"), 9); time.sleep(.5)
     need([r["status"] for r in json.loads(sbx("ls", "--json"))] == ["stopped", "running"]); need(sh("two", "echo here") == "here\n"); need(sh("one", "cat ~/safe ~/kept") == "safe\nkept\n")

@@ -253,6 +253,30 @@ pub fn hide(at: &Spot) -> Res<()> {
     take_out(&at.mnt);
     Ok(())
 }
+/// Makes what is mounted at a place the root of everything, for the caller and whoever it
+/// starts from now on. What was mounted in the old root is in the new one.
+pub fn become_root(at: &Spot) -> Res<()> {
+    let old = ROOT.get().clone().ok_or(EINVAL)?;
+    let place = crate::sched::current().place.lock().clone();
+    if !at.is_root() || at.mnt.cell != 0 || *at == old || place.lock().root != old {
+        return Err(EINVAL);
+    }
+    at.mnt.detach();
+    for (dir, name, m) in old.mnt.children() {
+        if Arc::ptr_eq(&dir, &old.d) && m.detach() {
+            at.mnt.attach(&at.d, name, &m);
+        }
+    }
+    *ROOT.get() = Some(at.clone());
+    take_out(&old.mnt);
+    take_out(&at.mnt);
+    MOUNTS.lock().insert(0, at.mnt.clone()); // the first is the root (procfs)
+    let mut p = place.lock();
+    let before = (core::mem::replace(&mut p.root, at.clone()), core::mem::replace(&mut p.cwd, at.clone()));
+    drop(p);
+    drop(before);
+    Ok(())
+}
 fn put(at: &Spot, m: Arc<Mount>) {
     let (dir, name) = match (at.is_root(), at.mnt.on()) {
         (true, Some(on)) => on,

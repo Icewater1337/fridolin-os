@@ -58,12 +58,12 @@ class Said:
         self.p.wait(); self.reader.join(10)
 
 class Machine(Said):
-    def __init__(self, name, job, card="user", new=False, more=()):
+    def __init__(self, name, job, card="user", new=False, more=(), memory="3G"):
         disk = f"{folder}/{name}.disk"
         if new:
             with open(disk, "wb") as f: f.truncate(4 << 30)
         if len(job) > 1200: jobs[name] = job; job = f"until curl -fs -o /tmp/job http://10.0.2.2:{shelf.server_address[1]}/{name}; do sleep .1; done; . /tmp/job"
-        self.begin(name, ["out/vm", "-arch", arch, "-mem", "3G", "-image", image, "-net", card, "-disk", disk, "-monitor", f"unix:{folder}/{name}.monitor,server,nowait", "-up", *more, "-job", job], new)
+        self.begin(name, ["out/vm", "-arch", arch, "-mem", memory, "-image", image, "-net", card, "-disk", disk, "-monitor", f"unix:{folder}/{name}.monitor,server,nowait", "-up", *more, "-job", job], new)
     def stand_still(self, seconds):
         "what happens to it when its computer sleeps"
         with socket.socket(socket.AF_UNIX) as m: m.connect(f"{folder}/{self.name}.monitor"); m.sendall(b"stop\n"); time.sleep(seconds); m.sendall(b"cont\n"); time.sleep(.5)

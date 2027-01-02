@@ -52,7 +52,7 @@ c.wait_for(r"(?i)tailnet.*(test\.ts\.net|100\.64\.)")
 s, b = ask("POST", "/api/nodes/join-code"); j = json.loads(b); expect(s == 200 and j["code"].startswith("fj-"), f"a code to join: the core is {j.get('core')}")
 # What arrives at the node's port 17778 goes to its FrIDE, which only listens inside.
 FRIDE = free_port()
-def node(job, new=False): return Machine("node", job, f"user,hostfwd=tcp:127.0.0.1:{FRIDE}-:17778", new, ("-append", "window=17778:17777"))
+def node(job, new=False): return Machine("node", job, f"user,hostfwd=tcp:127.0.0.1:{FRIDE}-:17778", new, ("-append", "window=17778:17777"), "6G" if CODING and arch == "amd64" else "3G") # a bucket with a wall needs 2 GB of it
 n = node(f"{ALONE}; export {' '.join(SETTINGS)}; install -d -o fridolin -g fridolin /data/home /data/home/.claude; echo '{LOGIN}' >/data/home/.claude/settings.json; fridolin-join {j['code']} {j['core']} box-of-ours || echo JOIN FAIL; sys; {NODE}", new=True)
 until("the node does not come", the_node, 120); ident = the_node()["id"]; expect(True, f"the node asks to join after {time.time() - n.began:.1f} s")
 n.wait_for("This machine is a node now")

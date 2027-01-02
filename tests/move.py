@@ -113,7 +113,7 @@ if not OWN:
 else:
     other = home("other-home", code()); other.wait_for("This machine is a node now", 120); approve("other-home"); move("other-home"); move("new-home"); pulled()
     # The new place's plug is pulled in the middle of a move: the core is where it was.
-    ask_to_move("other-home"); heard("is ready. Stopping the core"); other.plug(); t = time.time()
+    before = len(one.said); ask_to_move("other-home"); one.wait_for("is ready. Stopping the core", 120, before); other.plug(); t = time.time() # in its log: the core is gone a moment later
     until("the core does not come back", lambda: ask("GET", "/health")[0] == 200 and heard(r"runs on \*new-home\* again|did not say", most=900), 1200); expect("runs on *new-home* again" in heard(r"runs on \*new-home\* again|did not say")["text"], f"a move to a place whose plug is pulled: the core is back at the old one after {time.time() - t:.0f} s")
     expect("remember this" in brain("cat note"), "and it remembers")
     other = home("other-home"); until("other-home is not back", lambda: nodes().get("other-home", {}).get("online"), 180); expect(ask("GET", "/health", where="other-home")[0] == 0, "the other one comes back as a node, without a core")

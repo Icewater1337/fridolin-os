@@ -32,14 +32,19 @@ func store(command string) error {
 
 func openData() { openDisk([]place{{"data", "/data"}}) }
 func openDisk(want []place) {
+	if openStore() {
+		mountAll(want)
+	}
+}
+func openStore() bool {
 	if _, err := os.Stat("/dev/" + dataDisk); err != nil {
 		say("no disk: everything is gone after switching off")
-		return
+		return false
 	}
 	var err error
 	if dataStore, err = unlock(dataDisk); err != nil {
 		say("the disk is left alone: %v", err)
-		return
+		return false
 	}
 	if dataStore == dataDisk && ownSlot() >= 0 {
 		say("the data is not encrypted")
@@ -50,17 +55,20 @@ func openDisk(want []place) {
 		switch e := store("format " + dataStore); {
 		case errors.Is(e, syscall.EEXIST):
 			say("the disk holds something that is not ours, or is damaged. It is left alone (%v)", err)
-			return
+			return false
 		case e != nil:
 			say("the disk cannot be formatted: %v", e)
-			return
+			return false
 		}
 		say("the empty disk is formatted")
 		if err = store("open " + dataStore); err != nil {
 			say("the disk cannot be opened: %v", err)
-			return
+			return false
 		}
 	}
+	return true
+}
+func mountAll(want []place) {
 	for _, p := range want {
 		v := dataStore + ":" + p.volume
 		if p.volume == scratch {
@@ -87,6 +95,10 @@ func closeData() {
 	os.Chdir("/")
 	endFridolin()
 	for _, p := range slices.Backward(places) {
+		if p.at == "/" { // in a bucket: what still runs is in there
+			syscall.Sync()
+			return
+		}
 		if err := store("unmount " + p.at); err != nil {
 			say("the disk is still in use: %v", err)
 		}

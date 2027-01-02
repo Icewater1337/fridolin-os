@@ -25,7 +25,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use file::{FdTable, File, Ops};
-pub use mount::{hide, label, mount, show, unmount, Mount, Spot, ANYWHERE, MOUNTS};
+pub use mount::{become_root, hide, label, mount, show, unmount, Mount, Spot, ANYWHERE, MOUNTS};
 
 pub type Name = Vec<u8>;
 

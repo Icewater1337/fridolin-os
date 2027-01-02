@@ -46,6 +46,11 @@ the root of a tree; the last step is one block that names the new root.
 - **Snapshots** cost nothing to make: blocks know in which state they were made,
   so it is known which a snapshot still needs. A **copy** is a new volume that
   starts as a snapshot is. That is what buckets will use.
+- **Borrowed contents.** A file can have those of a file of the system's image, without a copy
+  (`ioctl` 0xf701): it then is a number of a page in there. Whoever reads or runs it gets the
+  image's own pages, which all share. Before the first change it gets all of them as its own. The
+  number says which image it is, so after an update nobody gets wrong contents, only an error,
+  until `init/system.go` has given it new ones.
 - **Memory.** Files are read into pages that programs can map directly. A write
   through a mapped page is noticed the first time, and the page is made read-only
   again when it is saved. When memory runs low, pages that can be read again go
@@ -110,6 +115,7 @@ unlock vda FIRST KEY    lock vda      (encryption: makes the disk vda-clear, or 
 create vda:data         snapshot vda:data vda:data@monday   delete vda:data@monday
 copy vda:data@monday vda:other        mount vda:data /data  unmount /data
 show /data/a/folder /opt/b            hide /opt/b
+root /place                 (what is mounted there becomes the root of everything: a bucket's system)
 ```
 
 `show` puts a folder of a disk over another one, for reading only; what was there comes back with
@@ -119,7 +125,7 @@ show /data/a/folder /opt/b            hide /opt/b
 everything with everything; with `data` it also reads all contents.
 
 The checks: `store` (random changes against a model), `cuts` (power cuts),
-`volumes` (snapshots, copies, a full disk), `sealed` (encryption, against what Node's
+`volumes` (snapshots, copies, a full disk), `lent` (borrowed contents), `sealed` (encryption, against what Node's
 own computes), `damage` and `damage-in` (flipped
 bits, with and without checksums), `big` (more data than memory), and the usual
 programs with their files on such a disk (`store-git`, `store-python`, ...).

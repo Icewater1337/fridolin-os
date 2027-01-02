@@ -139,6 +139,12 @@ impl Ram {
         }
         f
     }
+    /// A file whose contents are those of the image, unchanged: its first page there, and
+    /// how long it is.
+    pub fn borrowed(&self) -> Option<(u64, u64)> {
+        let d = self.data().ok()?.lock();
+        (d.pages.is_empty() && d.base.1 > 0 && d.base.1 == d.len.div_ceil(PAGE as u64)).then(|| (d.base.0, d.len))
+    }
     pub fn dir_size(&self) -> usize {
         match &self.kind {
             Kind::Dir(e) => e.lock().len(),

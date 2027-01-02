@@ -41,6 +41,8 @@ func main() {
 		os.Exit(bucketsMain(os.Args[1:]))
 	case "sbx":
 		os.Exit(sbxMain(os.Args[1:]))
+	case "as-bucket":
+		os.Exit(asBucketMain(os.Args[1:]))
 	case "sudo":
 		os.Exit(sudoMain(os.Args[1:]))
 	case "images":

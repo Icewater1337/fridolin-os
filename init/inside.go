@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -117,7 +118,18 @@ func bucketInside() {
 // mountHome has the home folder on the disk, and one for things that nobody
 // misses after switching off.
 func mountHome() {
-	openDisk([]place{{"home", agentHome}, {scratch, "/tmp"}})
+	if openStore() {
+		mountAll([]place{{systemVolume, "/system"}})
+		ownSystem()
+		mountAll([]place{{"home", agentHome}, {scratch, "/tmp"}})
+	}
+	// What only counts while it runs. Its folders stay: packages make some once.
+	filepath.WalkDir("/run", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			os.Remove(p)
+		}
+		return nil
+	})
 	fresh := true
 	if l, err := os.ReadDir(agentHome); err == nil && len(l) > 0 {
 		fresh = false
@@ -149,10 +161,7 @@ func settle(w wish) []string {
 	os.WriteFile("/etc/hostname", []byte(w.Name+"\n"), 0o644)
 	os.WriteFile("/etc/hosts", []byte("127.0.0.1 localhost "+w.Name+" gateway.docker.internal\n::1 localhost\n"), 0o644)
 	os.WriteFile(ownCA, []byte(w.CA), 0o644)
-	if f, err := os.OpenFile(ownBundle, os.O_APPEND|os.O_WRONLY, 0); err == nil {
-		io.WriteString(f, "\n"+w.CA)
-		f.Close()
-	}
+	trust(w.CA)
 	env := []string{
 		"PATH=" + agentHome + "/.local/bin:" + path, "HOME=" + agentHome, "USER=" + agentName, "LOGNAME=" + agentName,
 		"SHELL=/bin/bash", "LANG=C.UTF-8", "XDG_RUNTIME_DIR=/run/user/1000", "NPM_CONFIG_PREFIX=" + agentHome + "/.local",

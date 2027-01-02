@@ -25,6 +25,7 @@ cuts           @CUTTIME@ cutdisk kernel:trim=0 python3 /tests/cuts.py @CUTS@
 ends            60   cpus=4 disk python3 /tests/ends.py
 volumes        150   cutdisk kernel:trim=0 python3 /tests/volumes.py 30
 shown           60   disk python3 /tests/shown.py
+lent            90   cpus=4 disk python3 /tests/lent.py
 pieces         150   disk kernel:trim=0 python3 /tests/pieces.py 30
 killed         150   cpus=4 disk python3 /tests/killed.py 30
 damage         150   cutdisk python3 /tests/damage.py 60
@@ -71,6 +72,7 @@ update-cuts    240   host: python3 tests/install.py @ARCH@ cuts nvme 512
 screen         120   amd64 host: python3 tests/screen.py @ARCH@
 typing          90   python3 /tests/keyboard.py
 console        240   host: python3 tests/console.py @ARCH@
+own            300   host: python3 tests/own.py @ARCH@
 package        300   host: python3 tests/package.py @ARCH@
 package-cuts   300   host: python3 tests/package.py @ARCH@ cuts
 git            100   /tests/git.sh

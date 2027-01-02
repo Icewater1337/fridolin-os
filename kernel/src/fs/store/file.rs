@@ -37,6 +37,7 @@ pub struct Meta {
     pub uid: u32,
     pub gid: u32,
     pub nlink: u32,
+    /// A device's number. For a file with contents: whose they are (`lent`).
     pub rdev: u64,
     pub size: u64,
     pub blocks: u64,
@@ -251,6 +252,80 @@ impl Ino {
         m.ctime = time::real();
         drop(m);
         self.touch();
+    }
+
+    // ---- contents that are the system's ----
+    // A file can have those of a file of the system's image, without a copy: then it
+    // has no pages of its own, only the number of the image and that of its first page
+    // in there. Whoever changes something gets all of them copied before.
+    /// That first page, if it is so.
+    fn lent(&self) -> Res<Option<u64>> {
+        match self.lender() {
+            None => Ok(None),
+            Some((id, first)) if id == image::id() => Ok(Some(first as u64)),
+            Some(_) => Err(EIO), // of a system that is no longer here
+        }
+    }
+    /// The image, and the page in it.
+    pub fn lender(&self) -> Option<(u32, u32)> {
+        let m = self.meta.lock();
+        (m.mode & S_IFMT == S_IFREG && m.rdev != 0).then(|| ((m.rdev >> 32) as u32, m.rdev as u32))
+    }
+    /// Gives an empty file the contents of one of the image, or one of an image that is
+    /// gone those of the one that is here.
+    pub fn lend(&self, first: u64, len: u64) -> Res<()> {
+        self.regular()?;
+        self.vol.store.room(0, false)?;
+        let _turn = self.turn.take();
+        if self.lender().is_none() && self.meta.lock().size != 0 || first > u32::MAX as u64 || image::id() == 0 {
+            return Err(EINVAL);
+        }
+        self.drop_pages(0, NEVER, false)?;
+        self.vol.store.still();
+        let mut m = self.meta.lock();
+        (m.rdev, m.size) = ((image::id() as u64) << 32 | first, len);
+        drop(m);
+        self.touch();
+        Ok(())
+    }
+    /// From here on the contents are its own, at most the first `len` bytes of them.
+    /// Holds `turn`. When it returns nothing has slept since the last look at `still`.
+    fn own(&self, len: u64) -> Res<()> {
+        if self.lender().is_none() {
+            return Ok(());
+        }
+        let old = self.meta.lock().size;
+        let len = len.min(old);
+        // Of a system that is gone only the empty beginning is left.
+        let first = if len == 0 { self.lent().unwrap_or(None) } else { self.lent()? };
+        for idx in 0..len.div_ceil(P) {
+            if self.has(idx) {
+                continue;
+            }
+            self.vol.store.room(1, true)?;
+            let n = first.ok_or(EIO)? + idx;
+            let from = loop {
+                match image::page(n) {
+                    Some(f) => break f,
+                    None => image::bring(n)?,
+                }
+            };
+            let f = self.frame()?;
+            bytes(&f).copy_from_slice(bytes(&from));
+            self.vol.store.still();
+            self.insert(idx, f);
+            self.change(idx);
+        }
+        self.vol.store.still();
+        let mut m = self.meta.lock();
+        (m.rdev, m.size) = (0, len);
+        drop(m);
+        self.touch();
+        self.clean_end();
+        // Who has the old pages mapped asks for them again, and gets these.
+        let all: Vec<(u64, usize)> = first.map_or(Vec::new(), |n| (0..old.div_ceil(P)).filter_map(|i| image::page(n + i).map(|f| (i, f.pa()))).collect());
+        space::let_go(self, &all);
+        Ok(())
     }
 
     // ---- pages ----
@@ -640,6 +715,7 @@ impl Inode for Ino {
     fn stat(&self) -> Stat {
         let m = *self.meta.lock();
         let unsaved = self.pages.lock().changed.len() as u64;
+        let lent = self.lender().is_some();
         Stat {
             dev: self.vol.dev,
             ino: self.ino,
@@ -647,9 +723,10 @@ impl Inode for Ino {
             nlink: m.nlink,
             uid: m.uid,
             gid: m.gid,
-            rdev: m.rdev,
+            rdev: if lent { 0 } else { m.rdev },
             size: if m.mode & S_IFMT == S_IFDIR { P } else { m.size },
-            blocks: (m.blocks + unsaved) * 8,
+            // Programs take a file with fewer blocks than it is long for one with holes.
+            blocks: if lent { m.size.div_ceil(P) * 8 } else { (m.blocks + unsaved) * 8 },
             atime: m.atime,
             mtime: m.mtime,
             ctime: m.ctime,
@@ -829,12 +906,22 @@ impl Inode for Ino {
                 break;
             }
             let idx = at / P;
-            let page = self.pages.lock().map.get_mut(&idx).map(|p| {
-                p.recent = true;
-                p.frame.clone()
-            });
+            let lent = match self.lent() {
+                Err(e) if at == off => return Err(e),
+                Err(_) => break,
+                Ok(l) => l.map(|n| n + idx),
+            };
+            let page = match lent {
+                Some(n) => image::page(n),
+                None => self.pages.lock().map.get_mut(&idx).map(|p| {
+                    p.recent = true;
+                    p.frame.clone()
+                }),
+            };
             let Some(page) = page else {
-                let r = {
+                let r = if let Some(n) = lent {
+                    image::bring(n)
+                } else {
                     let _turn = self.turn.take();
                     if self.has(idx) {
                         continue;
@@ -889,6 +976,7 @@ impl Inode for Ino {
         self.vol.store.room(1, false)?;
         let _turn = self.turn.take();
         self.clean_end();
+        self.own(len)?;
         let old = self.meta.lock().size;
         self.vol.store.still();
         if len < old {
@@ -917,6 +1005,7 @@ impl Inode for Ino {
         self.regular()?;
         self.vol.store.room(2, false)?;
         let _turn = self.turn.take();
+        self.own(u64::MAX)?;
         let size = self.meta.lock().size;
         let end = off.saturating_add(len).min(size.next_multiple_of(P));
         if off >= end {
@@ -951,6 +1040,9 @@ impl Inode for Ino {
         if idx >= self.meta.lock().size.div_ceil(P) {
             return Err(EINVAL);
         }
+        if let Some(n) = self.lent()? {
+            return if write { Err(EAGAIN) } else { image::page(n + idx).ok_or(EAGAIN) };
+        }
         if write && self.vol.store.collecting.get() {
             return Err(EAGAIN);
         }
@@ -970,11 +1062,15 @@ impl Inode for Ino {
         Ok(f)
     }
     fn bring(&self, idx: u64, write: bool) -> Res<()> {
+        if let Some(n) = self.lent()?.filter(|_| !write) {
+            return image::bring(n + idx);
+        }
         if write {
             self.vol.store.room(1, true)?;
             self.vol.store.still();
         }
         let _turn = self.turn.take();
+        self.own(u64::MAX)?;
         if self.has(idx) {
             return Ok(());
         }
@@ -983,6 +1079,9 @@ impl Inode for Ino {
     fn cached_page(&self, idx: u64) -> Option<Frame> {
         if idx >= self.meta.lock().size.div_ceil(P) {
             return None;
+        }
+        if let Some(n) = self.lent().ok()? {
+            return image::page(n + idx);
         }
         self.pages.lock().map.get(&idx).map(|p| p.frame.clone())
     }
@@ -1057,6 +1156,7 @@ impl Ino {
         }
         self.vol.store.room(got / PAGE + 2, true)?;
         let _turn = self.turn.take();
+        self.own(u64::MAX)?;
         self.clean_end();
         let size = self.meta.lock().size;
         let off = if off == END { size } else { off };

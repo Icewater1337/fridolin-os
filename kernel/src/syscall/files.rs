@@ -312,6 +312,22 @@ pub fn ioctl(fd: usize, cmd: u32, arg: usize) -> Res {
             f.flags.set(f.flags.get() & !0o20000 | if on != 0 { 0o20000 } else { 0 });
             Ok(0)
         }
+        // Ours, for the disk of a bucket (init/system.go): this file gets the contents of a
+        // file of the system without a copy; and whose contents it has.
+        0xf701 if f.spot.inode.stored().is_some() => {
+            proc::right_here(cap::SYS_ADMIN)?;
+            let from = file(arg)?;
+            let (first, len) = from.spot.inode.ram().and_then(|r| r.borrowed()).ok_or(EINVAL)?;
+            f.spot.writable()?;
+            f.spot.inode.stored().ok_or(EINVAL)?.lend(first, len).map(|()| 0)
+        }
+        0xf702 => {
+            let i = &f.spot.inode;
+            let of_image = || i.ram().and_then(|r| r.borrowed()).map(|(first, _)| (fs::image::id(), first as u32));
+            let (id, first) = i.stored().map_or_else(of_image, |s| s.lender()).unwrap_or((0, 0));
+            user::put(arg, [id, first])?;
+            Ok(0)
+        }
         0x5450 | 0x5451 => {
             *sched::current().files().lock().cloexec(fd as i32)? = cmd == 0x5451;
             Ok(0)

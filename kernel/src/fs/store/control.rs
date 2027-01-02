@@ -160,6 +160,13 @@ fn run(line: &str) -> Res<()> {
         }
         ["show", from, place] => show(&at(from)?, &at(place)?),
         ["hide", place] => hide(&at(place)?),
+        ["root", place] => {
+            let d = at(place)?;
+            if !d.inode.stored().is_some_and(|i| i.vol.mounted_at(&d)) {
+                return Err(EINVAL);
+            }
+            become_root(&d)
+        }
         ["check", d] => store(d)?.check(false).map(|_| ()),
         ["check", d, "data"] => store(d)?.check(true).map(|_| ()),
         _ => Err(EINVAL),

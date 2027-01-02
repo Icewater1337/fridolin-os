@@ -25,6 +25,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"flag"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"log"
@@ -313,10 +314,9 @@ func main() {
 	}
 	f, err := os.Create(*out + ".new")
 	check(err)
-	w := bufio.NewWriterSize(f, 1<<20)
 	le := binary.LittleEndian
 	b := append([]byte("FOSIMG1\x00"), make([]byte, 8)...)
-	le.PutUint64(b[8:], uint64(len(names)))
+	le.PutUint32(b[8:], uint32(len(names)))
 	for _, p := range names {
 		e := tree[p]
 		h := make([]byte, 48)
@@ -335,6 +335,8 @@ func main() {
 		}
 		b = append(b, h...)
 	}
+	sum := crc32.New(crc32.MakeTable(crc32.Castagnoli)) // over everything: which image it is
+	w := bufio.NewWriterSize(io.MultiWriter(f, sum), 1<<20)
 	_, err = w.Write(b)
 	check(err)
 	pos := uint64(len(b))
@@ -372,6 +374,8 @@ func main() {
 		pad()
 	}
 	check(w.Flush())
+	_, err = f.WriteAt(le.AppendUint32(nil, max(sum.Sum32(), 1)), 12)
+	check(err)
 	check(f.Close())
 	check(os.Rename(*out+".new", *out))
 	log.SetFlags(0)
